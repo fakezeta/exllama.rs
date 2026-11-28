@@ -15,7 +15,7 @@ use std::sync::Arc;
 use candle_core::{DType, Device, Tensor};
 use half::f16;
 
-use crate::exl3::{Exl3Model, PackedLayout, PackedUpload};
+use crate::exl3::{Codebook, Exl3Model, PackedLayout, PackedUpload};
 use crate::model::ModelConfig;
 
 trait CandleExt<T> {
@@ -71,6 +71,10 @@ enum QuantWeight {
         w_scale: f32,
         suh: Tensor,
         svh: Tensor,
+        /// fp16 copies consumed by the vendored ExLlamaV3 GEMV kernel.
+        suh_f16: Tensor,
+        svh_f16: Tensor,
+        codebook: Codebook,
         layout: PackedLayout,
     },
 }
@@ -81,7 +85,13 @@ impl QuantWeight {
             QuantWeight::Dense(t) => t.elem_count() * 2,
             QuantWeight::Packed {
                 trellis, suh, svh, ..
-            } => (trellis.elem_count() * 4) + (suh.elem_count() * 4) + (svh.elem_count() * 4),
+            } => {
+                (trellis.elem_count() * 4)
+                    + (suh.elem_count() * 4)
+                    + (svh.elem_count() * 4)
+                    + (suh.elem_count() * 2)
+                    + (svh.elem_count() * 2)
+            }
         }
     }
 }
@@ -285,6 +295,10 @@ impl GpuWeights {
                     .clone();
                 let suh = Tensor::from_slice(&up.suh, (up.layout.k,), device).ce()?;
                 let svh = Tensor::from_slice(&up.svh, (up.layout.n,), device).ce()?;
+                let suh_h: Vec<f16> = up.suh.iter().map(|v| f16::from_f32(*v)).collect();
+                let svh_h: Vec<f16> = up.svh.iter().map(|v| f16::from_f32(*v)).collect();
+                let suh_f16 = Tensor::from_slice(&suh_h, (up.layout.k,), device).ce()?;
+                let svh_f16 = Tensor::from_slice(&svh_h, (up.layout.n,), device).ce()?;
                 QuantWeight::Packed {
                     trellis,
                     lut,
@@ -292,6 +306,9 @@ impl GpuWeights {
                     w_scale: w_scales[id],
                     suh,
                     svh,
+                    suh_f16,
+                    svh_f16,
+                    codebook: up.codebook,
                     layout: up.layout,
                 }
             } else {
@@ -445,9 +462,16 @@ impl GpuWeights {
         Self::matmul_w(w, x)
     }
 
-    /// One EXL3 linear from the packed trellis. Both Hadamards and the sign
-    /// vectors are fused into two device kernels (`input_h128` and
-    /// `packed_linear`); the trellis is never materialized as a dense weight.
+    /// `EXLLAMA_PACKED_EXACT=1` selects the hand-written exact kernel instead
+    /// of the vendored ExLlamaV3 GEMV (useful for A/B and bit-exact checks).
+    fn exact_packed() -> bool {
+        static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *EXACT.get_or_init(|| std::env::var_os("EXLLAMA_PACKED_EXACT").is_some())
+    }
+
+    /// One EXL3 linear from the packed trellis. The default path for 2/3/4 bpw
+    /// runs the vendored upstream GEMV kernel (one launch, tensor cores, exact
+    /// CPU fallback). Other bitrates keep the hand-written exact kernels.
     #[allow(clippy::too_many_arguments)]
     fn packed_linear(
         &self,
@@ -457,6 +481,9 @@ impl GpuWeights {
         w_scale: f32,
         suh: &Tensor,
         svh: &Tensor,
+        suh_f16: &Tensor,
+        svh_f16: &Tensor,
+        codebook: Codebook,
         layout: PackedLayout,
         x: &Tensor,
     ) -> Result<Tensor, String> {
@@ -468,8 +495,12 @@ impl GpuWeights {
             ));
         }
         let x = x.reshape((layout.k,)).ce()?;
-        let xr = crate::fused::input_hadamard(&x, suh)?;
-        crate::fused::packed_linear(trellis, &xr, lut, lut_i8, w_scale, svh, layout)
+        let cb = codebook.id();
+        if Self::exact_packed() || !crate::fused::exllama_gemv_supported(layout, cb) {
+            let xr = crate::fused::input_hadamard(&x, suh)?;
+            return crate::fused::packed_linear(trellis, &xr, lut, lut_i8, w_scale, svh, layout);
+        }
+        crate::fused::exllama_gemv(trellis, &x, suh, svh, suh_f16, svh_f16, lut, cb, layout)
     }
 
     /// Resolve the embedding table (shared by the token lookup and the tied
@@ -495,8 +526,14 @@ impl GpuWeights {
                     w_scale,
                     suh,
                     svh,
+                    suh_f16,
+                    svh_f16,
+                    codebook,
                     layout,
-                } => self.packed_linear(trellis, lut, lut_i8, *w_scale, suh, svh, *layout, x),
+                } => self.packed_linear(
+                    trellis, lut, lut_i8, *w_scale, suh, svh, suh_f16, svh_f16, *codebook, *layout,
+                    x,
+                ),
             };
         }
         // Tied checkpoints have no separate lm_head: the embedding table is

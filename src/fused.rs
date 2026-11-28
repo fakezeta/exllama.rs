@@ -4187,3 +4187,365 @@ fn cuda_conv_step_matches_fallback() {
     assert_eq!(row, cur);
     eprintln!("[fused] conv real-GPU check passed");
 }
+
+// ---------------------------------------------------------------------------
+// Upstream ExLlamaV3 small-m GEMV (MIT, vendored under third_party/)
+//
+// Unlike the hand-written packed kernel above, this runs the reference
+// implementation verbatim: warp-split k, in-warp shuffle window extraction,
+// m16n8k16 tensor-core dot, and input/output H128 + sign vectors fused into
+// the same kernel via grid.sync(). It is launched cooperatively; only 2/3/4
+// bpw have upstream GEMV instances, so other bitrates keep the exact path.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "gpu-cuda")]
+const EXLLAMAV3_GEMV_PTX: &str = include_str!("exllamav3_gemv.ptx");
+
+static EXLLAMA_GEMV_OK: AtomicBool = AtomicBool::new(true);
+
+#[cfg(feature = "gpu-cuda")]
+fn exllama_gemv_entry(bits: usize, cb: usize) -> Option<&'static str> {
+    match (bits, cb) {
+        (4, 0) => Some(
+            "_Z16exl3_gemv_kernelILi4ELb1ELi0ELi0ELi0ELb0ELb0ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        (4, 1) => Some(
+            "_Z16exl3_gemv_kernelILi4ELb1ELi1ELi0ELi0ELb0ELb0ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        (4, 2) => Some(
+            "_Z16exl3_gemv_kernelILi4ELb1ELi2ELi0ELi0ELb0ELb0ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        (2, 1) => Some(
+            "_Z16exl3_gemv_kernelILi2ELb1ELi1ELi0ELi0ELb0ELb0ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        (2, 2) => Some(
+            "_Z16exl3_gemv_kernelILi2ELb1ELi2ELi0ELi0ELb0ELb0ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        (3, 1) => Some(
+            "_Z16exl3_gemv_kernelILi3ELb1ELi1ELi0ELi0ELb0ELb0ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        (3, 2) => Some(
+            "_Z16exl3_gemv_kernelILi3ELb1ELi2ELi0ELi0ELb0ELb0ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        _ => None,
+    }
+}
+
+/// True when an upstream GEMV instance exists for this layout.
+pub(crate) fn exllama_gemv_supported(layout: PackedLayout, cb: usize) -> bool {
+    !layout.k_half
+        && layout.k >= 128
+        && layout.n >= 128
+        && (2..=4).contains(&layout.k_bits_int)
+        && exllama_gemv_entry_cfg(layout.k_bits_int, cb)
+}
+
+#[cfg(not(feature = "gpu-cuda"))]
+fn exllama_gemv_entry_cfg(bits: usize, cb: usize) -> bool {
+    ((2..=4).contains(&bits) && (1..=2).contains(&cb)) || (bits == 4 && cb == 0)
+}
+
+#[cfg(feature = "gpu-cuda")]
+fn exllama_gemv_entry_cfg(bits: usize, cb: usize) -> bool {
+    exllama_gemv_entry(bits, cb).is_some()
+}
+
+fn cpu_f32(t: &Tensor, s: &CpuStorage, l: &Layout) -> Result<Vec<f32>, String> {
+    let all = s.as_slice::<f32>().map_err(|e| e.to_string())?;
+    let start = l.start_offset();
+    Ok(all[start..start + t.elem_count()].to_vec())
+}
+
+struct FusedExllamaGemv {
+    lut: Tensor,
+    suh: Tensor,
+    svh: Tensor,
+    suh_f16: Tensor,
+    svh_f16: Tensor,
+    layout: PackedLayout,
+    cb: usize,
+}
+
+impl CustomOp2 for FusedExllamaGemv {
+    fn name(&self) -> &'static str {
+        "exlama_fused_exllamav3_gemv"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s1: &CpuStorage,
+        l1: &Layout,
+        s2: &CpuStorage,
+        l2: &Layout,
+    ) -> candle_core::Result<(CpuStorage, Shape)> {
+        let words = s1
+            .as_slice::<u32>()
+            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+        let xs = s2
+            .as_slice::<f16>()
+            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+        let x: Vec<f32> = xs[l2.start_offset()..l2.start_offset() + self.layout.k]
+            .iter()
+            .map(|v| v.to_f32())
+            .collect();
+        let (ls, ll) = self.lut.storage_and_layout();
+        let candle_core::Storage::Cpu(lc) = &*ls else {
+            return Err(candle_core::Error::Msg(
+                "exllamav3 gemv: LUT not on CPU".into(),
+            ));
+        };
+        let lut = cpu_f32(&self.lut, lc, ll).map_err(candle_core::Error::Msg)?;
+        let (ss, sl) = self.suh.storage_and_layout();
+        let candle_core::Storage::Cpu(sc) = &*ss else {
+            return Err(candle_core::Error::Msg(
+                "exllamav3 gemv: suh not on CPU".into(),
+            ));
+        };
+        let suh = cpu_f32(&self.suh, sc, sl).map_err(candle_core::Error::Msg)?;
+        let (vs, vl) = self.svh.storage_and_layout();
+        let candle_core::Storage::Cpu(vc) = &*vs else {
+            return Err(candle_core::Error::Msg(
+                "exllamav3 gemv: svh not on CPU".into(),
+            ));
+        };
+        let svh = cpu_f32(&self.svh, vc, vl).map_err(candle_core::Error::Msg)?;
+        let xr = input_hadamard_f32(&x, &suh).map_err(candle_core::Error::Msg)?;
+        let t =
+            crate::exl3::packed_dot_host_impl(&words[l1.start_offset()..], self.layout, &lut, &xr)
+                .map_err(candle_core::Error::Msg)?;
+        let y = output_hadamard_scale_f32(&t, &svh).map_err(candle_core::Error::Msg)?;
+        Ok((CpuStorage::F32(y), (self.layout.n,).into()))
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    fn cuda_fwd(
+        &self,
+        s1: &candle_core::CudaStorage,
+        _l1: &Layout,
+        s2: &candle_core::CudaStorage,
+        _l2: &Layout,
+    ) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
+        use candle_core::cuda_backend::cudarc::driver::sys;
+        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle_core::Storage;
+
+        let Some(entry) = exllama_gemv_entry(self.layout.k_bits_int, self.cb) else {
+            return Err(candle_core::Error::Msg(
+                "no upstream GEMV instance for layout".into(),
+            ));
+        };
+        let words = s1.as_cuda_slice::<u32>()?;
+        let x = s2.as_cuda_slice::<f16>()?;
+        let (ss, _) = self.suh_f16.storage_and_layout();
+        let Storage::Cuda(sc) = &*ss else {
+            return Err(candle_core::Error::Msg(
+                "exllamav3 gemv: suh_f16 not on CUDA".into(),
+            ));
+        };
+        let suh = sc.as_cuda_slice::<f16>()?;
+        let (vs, _) = self.svh_f16.storage_and_layout();
+        let Storage::Cuda(vc) = &*vs else {
+            return Err(candle_core::Error::Msg(
+                "exllamav3 gemv: svh_f16 not on CUDA".into(),
+            ));
+        };
+        let svh = vc.as_cuda_slice::<f16>()?;
+        let a_had = unsafe { s1.device.alloc::<u16>(self.layout.k)? };
+        let out = unsafe { s1.device.alloc::<f32>(self.layout.n)? };
+        let func = s1.device.get_or_load_custom_func(
+            entry,
+            "exllama_exllamav3_gemv",
+            EXLLAMAV3_GEMV_PTX,
+        )?;
+
+        // The narrow instance is compiled with __launch_bounds__(512, 2), so
+        // 2 blocks/SM are always co-resident. Cooperative launch needs the
+        // whole grid to fit; match upstream's occupancy cap.
+        let num_sms = unsafe {
+            let mut dev: sys::CUdevice = 0;
+            if sys::cuCtxGetDevice(&mut dev) != sys::CUresult::CUDA_SUCCESS {
+                64
+            } else {
+                let mut n: std::ffi::c_int = 0;
+                let attr = sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT;
+                if sys::cuDeviceGetAttribute(&mut n, attr, dev) != sys::CUresult::CUDA_SUCCESS {
+                    64
+                } else {
+                    n.max(1) as usize
+                }
+            }
+        };
+        let groups = self.layout.n / 32;
+        let mut grid = groups.min(2 * num_sms).max(1) as u32;
+        let m = 1i32;
+        let k = self.layout.k as i32;
+        let n = self.layout.n as i32;
+        let null_lock: u64 = 0; // locks are unused by the GEMV path
+        let cfg = LaunchConfig {
+            grid_dim: (grid, 1, 1),
+            block_dim: (512, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut last = None;
+        for _ in 0..4 {
+            let mut args = func.builder();
+            args.arg(x)
+                .arg(words)
+                .arg(&out)
+                .arg(&m)
+                .arg(&k)
+                .arg(&n)
+                .arg(&null_lock)
+                .arg(suh)
+                .arg(&a_had)
+                .arg(svh);
+            match unsafe { args.launch_cooperative(cfg) } {
+                Ok(_) => {
+                    return Ok((
+                        candle_core::CudaStorage::wrap_cuda_slice(out, s1.device.clone()),
+                        (self.layout.n,).into(),
+                    ));
+                }
+                Err(e) => {
+                    last = Some(e);
+                    grid = (grid / 2).max(1);
+                }
+            }
+        }
+        Err(candle_core::Error::Cuda(Box::new(last.unwrap())))
+    }
+}
+
+/// Whole-linear GEMV with the vendored upstream kernel. `x` is the original
+/// (pre-Hadamard) activation; the kernel applies `suh`, H128, the trellis dot,
+/// H128 and `svh` in one launch.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exllama_gemv(
+    trellis: &Tensor,
+    x: &Tensor,
+    suh: &Tensor,
+    svh: &Tensor,
+    suh_f16: &Tensor,
+    svh_f16: &Tensor,
+    lut: &Tensor,
+    cb: usize,
+    layout: PackedLayout,
+) -> Result<Tensor, String> {
+    if !fused_enabled()
+        || !EXLLAMA_GEMV_OK.load(Ordering::Relaxed)
+        || !exllama_gemv_supported(layout, cb)
+    {
+        return exllama_gemv_fallback(trellis, x, suh, svh, lut, layout);
+    }
+    let xh = x.to_dtype(DType::F16).map_err(|e| e.to_string())?;
+    let op = FusedExllamaGemv {
+        lut: lut.clone(),
+        suh: suh.clone(),
+        svh: svh.clone(),
+        suh_f16: suh_f16.clone(),
+        svh_f16: svh_f16.clone(),
+        layout,
+        cb,
+    };
+    match trellis.apply_op2_no_bwd(&xh, &op) {
+        Ok(t) => Ok(t),
+        Err(e) => {
+            static REPORTED: OnceLock<()> = OnceLock::new();
+            report_once(&REPORTED, "exllamav3_gemv", &e.to_string());
+            EXLLAMA_GEMV_OK.store(false, Ordering::Relaxed);
+            exllama_gemv_fallback(trellis, x, suh, svh, lut, layout)
+        }
+    }
+}
+
+fn exllama_gemv_fallback(
+    trellis: &Tensor,
+    x: &Tensor,
+    suh: &Tensor,
+    svh: &Tensor,
+    lut: &Tensor,
+    layout: PackedLayout,
+) -> Result<Tensor, String> {
+    let dev = trellis.device().clone();
+    let cpu = candle_core::Device::Cpu;
+    let words_t = trellis.to_device(&cpu).map_err(|e| e.to_string())?;
+    let lut_t = lut.to_device(&cpu).map_err(|e| e.to_string())?;
+    let x_t = x.to_device(&cpu).map_err(|e| e.to_string())?;
+    let suh_t = suh.to_device(&cpu).map_err(|e| e.to_string())?;
+    let svh_t = svh.to_device(&cpu).map_err(|e| e.to_string())?;
+    let words = words_t.to_vec1::<u32>().map_err(|e| e.to_string())?;
+    let lut = lut_t.to_vec1::<f32>().map_err(|e| e.to_string())?;
+    let x = x_t.to_vec1::<f32>().map_err(|e| e.to_string())?;
+    let suh = suh_t.to_vec1::<f32>().map_err(|e| e.to_string())?;
+    let svh = svh_t.to_vec1::<f32>().map_err(|e| e.to_string())?;
+    let xr = input_hadamard_f32(&x, &suh)?;
+    let t = crate::exl3::packed_dot_host_impl(&words, layout, &lut, &xr)?;
+    let y = output_hadamard_scale_f32(&t, &svh)?;
+    Tensor::from_vec(y, (layout.n,), &dev).map_err(|e| e.to_string())
+}
+
+/// Real-GPU check for the vendored upstream kernel against the exact host
+/// implementation (same math as the existing packed-linear oracle).
+#[cfg(all(test, feature = "gpu-cuda"))]
+#[test]
+fn cuda_exllamav3_gemv_matches_host_reference() {
+    use crate::exl3::{codebook_lut_f32, Codebook};
+    if !candle_core::utils::cuda_is_available() {
+        eprintln!("[fused] CUDA unavailable, skipping exllamav3 GEMV check");
+        return;
+    }
+    let dev = candle_core::Device::new_cuda(0).unwrap();
+    let layout = PackedLayout {
+        k: 1024,
+        n: 256,
+        tiles_k: 64,
+        tiles_n: 16,
+        words_per_tile: 64,
+        k_bits_int: 4,
+        k_half: false,
+    };
+    let nw = layout.words_per_tile / 2;
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let words: Vec<u32> = (0..layout.tiles_k * layout.tiles_n * nw)
+        .map(|_| next() as u32)
+        .collect();
+    let x: Vec<f32> = (0..layout.k)
+        .map(|i| ((i % 13) as f32) * 0.037 - 0.21)
+        .collect();
+    let lut = codebook_lut_f32(Codebook::Mcg);
+    let suh: Vec<f32> = (0..layout.k).map(|i| 0.8 + (i % 5) as f32 * 0.07).collect();
+    let svh: Vec<f32> = (0..layout.n).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect();
+    let xr = input_hadamard_f32(&x, &suh).unwrap();
+    let t = crate::exl3::packed_dot_host_impl(&words, layout, &lut, &xr).unwrap();
+    let expect = output_hadamard_scale_f32(&t, &svh).unwrap();
+
+    let wt = Tensor::from_slice(&words, (words.len(),), &dev).unwrap();
+    let xt = Tensor::from_slice(&x, (layout.k,), &dev).unwrap();
+    let lt = Tensor::from_slice(&lut, (65536,), &dev).unwrap();
+    let st = Tensor::from_slice(&suh, (layout.k,), &dev).unwrap();
+    let vt = Tensor::from_slice(&svh, (layout.n,), &dev).unwrap();
+    let sf = st.to_dtype(DType::F16).unwrap();
+    let vf = vt.to_dtype(DType::F16).unwrap();
+    let got = exllama_gemv(&wt, &xt, &st, &vt, &sf, &vf, &lt, 1, layout)
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
+    let mut bad = 0;
+    for (i, (g, e)) in got.iter().zip(expect.iter()).enumerate() {
+        // mma.sync accumulates in fp16 with a periodic fp32 fold, so allow a
+        // small relative drift from the exact f32 reference.
+        let tol = 0.02 + 0.02 * e.abs();
+        if (g - e).abs() > tol {
+            eprintln!("row {i}: got {g}, expected {e}");
+            bad += 1;
+        }
+    }
+    assert_eq!(bad, 0, "{bad} exllamav3 GEMV rows diverge");
+    eprintln!("[fused] exllamav3 GEMV real-GPU check passed");
+}
