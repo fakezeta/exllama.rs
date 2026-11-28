@@ -6,30 +6,38 @@ copyright (c) 2025 Turboderp).
 
 Only the CUDA device headers needed by the small-m GEMV kernel are vendored.
 The host-side PyTorch extension code is **not** included, so this tree has no
-libtorch or Python dependency. The GEMV kernel itself is **unmodified**;
-`exll3_kernel_map.cuh` and `util.cuh` are trimmed to the few declarations the
-kernel needs (the originals are host-side PyTorch plumbing).
+libtorch or Python dependency. The upstream kernel body is kept intact except
+for three clearly marked exllama.rs local patches:
+
+1. `exl3_gemv_kernel.cuh`: `dq8_regs_8bits`, a register-only 8 bpw window
+   extractor (`bits == 8` instances). The earlier attempt to use the
+   `SMEM_STAGE`/`dq_dispatch` path for 8 bpw caused an illegal shared-memory
+   access and was replaced by this path.
+2. A `COOP` template parameter (default `true`): the 8 bpw instances use
+   `COOP = false` to skip the two `grid.sync()` stages, which deadlocked on the
+   RTX 5060 Ti for that instance. The caller then runs the two Hadamard stages
+   with the existing candle kernels.
+3. `exl3_kernel_map.cuh` and `util.cuh` are trimmed to the declarations the
+   kernel needs (the originals contain PyTorch host plumbing).
 
 `exl3_gemv_ptx.cu` only instantiates the template variants exllama.rs uses and
-is compiled by hand with nvcc to produce the committed PTX at `src/exllamav3_gemv.ptx`.
-candle loads that PTX with its custom-function loader, so normal builds do not
-need nvcc.
+is compiled by hand with nvcc to produce the committed PTX at
+`src/exllamav3_gemv.ptx`. Candle loads that PTX with its custom-function
+loader, so normal builds do not need nvcc.
 
 To regenerate the PTX on a CUDA host (MSVC x64 `cl.exe` must be first on `PATH`):
 
 ```powershell
 $env:PATH = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64;' + $env:PATH
 & 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\nvcc.exe' `
-  -ptx -O3 -std=c++17 -arch=sm_80 -I third_party/exllamav3 `
+  -ptx -O3 -std=c++17 -arch=sm_80 -diag-suppress 177 -I third_party/exllamav3 `
   third_party/exllamav3/exl3_gemv_ptx.cu -o src/exllamav3_gemv.ptx
 & 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\ptxas.exe' `
   -arch=sm_80 src/exllamav3_gemv.ptx -o /tmp/exllamav3_gemv.cubin
 ```
 
-Upstream provides GEMV instances for 2/3/4 bpw only. 8 bpw linears keep the
-hand-written exact exllama.rs kernel. An attempt to extend the upstream kernel
-to 8 bpw via its `SMEM_STAGE` path produced an illegal shared-memory access and
-was reverted; do not re-add it without a proper fix.
+Adding or removing a template parameter changes the mangled entry names —
+update the name table in `src/fused.rs` whenever the wrapper changes.
 
-Do not edit the vendored kernel; upstream fixes should be pulled in as a
-versioned update with a new commit SHA recorded here.
+Do not otherwise edit the vendored headers; upstream fixes should be pulled in
+as a versioned update with a new commit SHA recorded here.

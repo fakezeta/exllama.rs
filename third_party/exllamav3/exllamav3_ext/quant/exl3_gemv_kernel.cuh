@@ -183,6 +183,28 @@ __device__ __forceinline__ void dq8_regs_half(uint32_t a7, uint32_t b7, int s7, 
                 w4 & 0xffff, w5 & 0xffff, w6 & 0xffff, w7 & 0xffff, f0, f1);
 }
 
+// exllama.rs local patch: register form for 8 bpw. A lane owns the 8 MMA
+// fragment windows at t_offset = lane*8 + j; their 16-bit starts are
+// 64*lane + 8*j - 8, so three consecutive trellis words suffice (the first
+// one comes from the previous lane). No shared-memory staging is needed.
+template <int cb>
+__device__ __forceinline__ void dq8_regs_8bits(uint32_t prev, uint32_t w0, uint32_t w1, FragB& f0, FragB& f1)
+{
+    // Window j ends at bit (8*lane + 8*j + 8); its 16-bit start is
+    // 64*lane + 8*j - 8, so j=0 crosses prev->w0 and j=4 crosses w0->w1,
+    // while j=1..3 and j=5..7 are aligned inside a single word.
+    uint32_t w[8];
+    w[0] = ((prev & 0xff) << 8) | (w0 >> 24);
+    w[1] = w0 >> 16;
+    w[2] = (w0 >> 8) & 0xffff;
+    w[3] = w0 & 0xffff;
+    w[4] = ((w0 & 0xff) << 8) | (w1 >> 24);
+    w[5] = w1 >> 16;
+    w[6] = (w1 >> 8) & 0xffff;
+    w[7] = w1 & 0xffff;
+    decode8<cb>(w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], f0, f1);
+}
+
 }  // namespace exl3_gemv_ns
 
 // HALF: bitrate is bits + 0.5 (bits = 1, 2, 3; mul1 codebook): 12 / 20 / 28 uint32 per tile. 1.5 bpw packs two tiles
@@ -197,11 +219,14 @@ __device__ __forceinline__ void dq8_regs_half(uint32_t a7, uint32_t b7, int s7, 
 // The integer wide instances take a two-block minimum in their only form: unbounded, 3 bpw with the mcg codebook
 // goes past the register count that lets two 256-thread blocks share an SM, and a wide grid is always larger
 // than one block per SM. The other wide instances already fit two blocks and compile the same either way
-template <int bits, bool c_fp32, int cb, int MMODE, int CFG, bool SMEM_STAGE, bool HALF = false, bool BOUND = HALF>
+// exllama.rs local patch: COOP=false skips the two grid.sync() stages so the
+// kernel can be launched normally (the caller then runs the Hadamards itself).
+template <int bits, bool c_fp32, int cb, int MMODE, int CFG, bool SMEM_STAGE, bool HALF = false, bool BOUND = HALF, bool COOP = true>
 __global__ __launch_bounds__(CFG == 0 ? 512 : 256, CFG == 0 ? (BOUND ? 2 : 1) : (HALF ? 1 : 2))
 void exl3_gemv_kernel(EXL3_GEMM_ARGS)
 {
-    static_assert(HALF ? (bits >= 1 && bits <= 3 && cb == 2) : (bits == 2 || bits == 3 || bits == 4),
+    // exllama.rs local patch: 8 bpw uses the register-only dq8_regs_8bits path below.
+    static_assert(HALF ? (bits >= 1 && bits <= 3 && cb == 2) : (bits == 2 || bits == 3 || bits == 4 || bits == 8),
                   "exl3_gemv_kernel supports 2, 3 and 4 bpw, and 1.5, 2.5 and 3.5 bpw with mul1");
     constexpr int WK   = CFG == 0 ? 16 : 8;     // k-split (warps per block)
     constexpr int WNT  = CFG == 0 ? 2 : 4;      // adjacent n-tiles per warp
@@ -220,6 +245,7 @@ void exl3_gemv_kernel(EXL3_GEMM_ARGS)
     auto grid = cooperative_groups::this_grid();
 
     // Input scales and Hadamard transform, same as exl3_gemm_kernel
+    if constexpr (COOP)
     {
         int total_warps = size_m * size_k / 128;
         int warps_grid = gridDim.x * blockDim.x / 32;
@@ -311,12 +337,17 @@ void exl3_gemv_kernel(EXL3_GEMM_ARGS)
         };
 
         uint32_t pf[PF][LOADS];
-        #pragma unroll
-        for (int d = 0; d < PF; ++d)
-            if (d < myn)
-                #pragma unroll
-                for (int l = 0; l < LOADS; ++l)
-                    pf[d][l] = ld_b(d, l);
+        // exllama.rs local patch: 8 bpw loads its three trellis words per lane
+        // directly in the tile loop; the streaming prefetch ring is unused.
+        if constexpr (bits != 8)
+        {
+            #pragma unroll
+            for (int d = 0; d < PF; ++d)
+                if (d < myn)
+                    #pragma unroll
+                    for (int l = 0; l < LOADS; ++l)
+                        pf[d][l] = ld_b(d, l);
+        }
 
         FragC_h ch[WNT][2] = {};
         float2 acc0[WNT][2] = {};
@@ -330,15 +361,18 @@ void exl3_gemv_kernel(EXL3_GEMM_ARGS)
             if (i >= myn) break;
 
             uint32_t bw[LOADS];
-            #pragma unroll
-            for (int l = 0; l < LOADS; ++l)
-                bw[l] = pf[d][l];
-
-            if (i + PF < myn)
+            if constexpr (bits != 8)
             {
                 #pragma unroll
                 for (int l = 0; l < LOADS; ++l)
-                    pf[d][l] = ld_b(i + PF, l);
+                    bw[l] = pf[d][l];
+
+                if (i + PF < myn)
+                {
+                    #pragma unroll
+                    for (int l = 0; l < LOADS; ++l)
+                        pf[d][l] = ld_b(i + PF, l);
+                }
             }
 
             if constexpr (SMEM_STAGE)
@@ -363,7 +397,23 @@ void exl3_gemv_kernel(EXL3_GEMM_ARGS)
             for (int t = 0; t < WNT; ++t)
             {
                 FragB f0, f1;
-                if constexpr (SMEM_STAGE)
+                if constexpr (bits == 8)
+                {
+                    // exllama.rs local patch: register-only 8 bpw decode.
+                    // Tile t starts after group * WNT tiles of TWORDS uint32 words
+                    // in the flattened (tiles_k, tiles_n, TWORDS) trellis.
+                    const uint32_t* tp = B32 + (size_t) (ks0 + i) * slice_stride
+                                           + (size_t) group * WNT * TWORDS + (size_t) t * TWORDS;
+                    uint32_t w0 = __ldcs(tp + 2 * lane);
+                    uint32_t w1 = __ldcs(tp + 2 * lane + 1);
+                    // Both shuffles must be executed by every lane of the full
+                    // mask; a divergent shfl can deadlock the warp.
+                    uint32_t up = __shfl_up_sync(0xffffffffu, w1, 1);
+                    uint32_t wrap = __shfl_sync(0xffffffffu, w1, 31);
+                    uint32_t prev = lane ? up : wrap;
+                    exl3_gemv_ns::dq8_regs_8bits<cb>(prev, w0, w1, f0, f1);
+                }
+                else if constexpr (SMEM_STAGE)
                 {
                     const uint32_t* tp = &sh_stage[warp][t * TWORDS];
                     if constexpr (HALF)
@@ -466,6 +516,7 @@ void exl3_gemv_kernel(EXL3_GEMM_ARGS)
     #undef XP
 
     // Output scales and Hadamard transform, same semantics as the inner GEMM epilogue
+    if constexpr (COOP)
     {
         grid.sync();
 

@@ -6,7 +6,7 @@ research and the *why* behind the code live in `AGENTS.md`. `TODO.md` tracks
 individual checked-off tasks; this file groups the remaining work into ordered
 priorities with acceptance criteria.
 
-> **Status (2026-11-28):** v0.8.0 — vendored ExLlamaV3 GEMV path released
+> **Status (2026-11-28):** v0.8.0 + uncommitted 8 bpw GEMV extension
 > (see Priority 0).
 
 ## Current state
@@ -15,7 +15,7 @@ priorities with acceptance criteria.
   in Priority 0 below is included in this release.
 - Tests: `cargo test` **131 passed / 11 ignored**; `cargo test --features gpu`
   **162 / 11** (one new butterfly test); on the RTX 5060 Ti host with
-  `gpu-cuda` all **7** real-GPU `cuda_*` tests pass serially
+  `gpu-cuda` all **8** real-GPU `cuda_*` tests pass serially
   (`-- --test-threads=1`), in both exact and opt-in dp4a modes.
   `cargo fmt --all -- --check` and
   `cargo clippy --all-targets --features gpu-cuda -- -D warnings` are clean.
@@ -68,41 +68,41 @@ priorities with acceptance criteria.
 
 ## Open priorities (ordered)
 
-### Priority 0 — Make packed GPU mode fast enough to be useful — UPDATED 2026-11-28
+### Priority 0 — Make packed GPU mode fast enough to be useful — CEILING REPORTED 2026-11-28
 
-*Status (2026-11-28, v0.8.0):* the vendor-upstream approach
-was implemented. `third_party/exllamav3/` contains the MIT-licensed GEMV device
-headers from `turboderp-org/exllamav3` (commit
+*Status (2026-11-28, uncommitted after v0.8.0):* the vendored ExLlamaV3 GEMV
+now covers all available bitrates. `third_party/exllamav3/` contains the
+MIT-licensed device headers from `turboderp-org/exllamav3` (commit
 `8c593e4e5c88da76a4aaf8f1b1838bb7c1fce4e0`), compiled once to
-`src/exllamav3_gemv.ptx` and launched from `src/fused.rs` with candle's
-cooperative-launch API. The kernel is used verbatim (warp-split k, in-warp
-shuffle extraction, `mma.m16n8k16`, fused input/output H128 + signs); only
-host-side headers were trimmed. It is selected automatically for 2/3/4 bpw;
-`EXLLAMA_PACKED_EXACT=1` restores the hand-written exact kernel. 8 bpw keeps
-the exact kernel (upstream has no GEMV instance for it — an attempted
-`SMEM_STAGE` extension hit an illegal shared access and was reverted).
+`src/exllamav3_gemv.ptx` and launched from `src/fused.rs`. Upstream's warp-split
+k, in-warp shuffle extraction, `mma.m16n8k16` and fused H128/sign stages are
+used for 2/3/4 bpw. 8 bpw is a documented local extension: a register-only
+`dq8_regs_8bits` extractor (no shared staging) plus a `COOP=false` instance that
+skips the two `grid.sync()` barriers and lets the caller run the Hadamards.
+The earlier `SMEM_STAGE` approach produced an illegal shared read, and the
+cooperative 8 bpw instance deadlocked — both are fixed in this version.
+`EXLLAMA_PACKED_EXACT=1` still restores the hand-written exact kernel.
 
 3-run medians on the RTX 5060 Ti (`ab.ps1`, 32-token greedy, no competing process):
 
 | checkpoint | v0.7.1 packed | vendored GEMV | f16 reference | greedy SHA |
 |---|---|---|---|---|
-| qwen3.5_2_4bpw (2B, 4 bpw, MCG) | 8.5 tok/s | **39.2** (37.2–40.4) | 52–61 | unchanged (`CA7AC6A3874D5CD8`) |
-| qwen3.8_2 (2B, 8 bpw, MCG) | 8.4 tok/s | 8.4 (exact path) | 59–61 | unchanged (`A22140D8EA9D3E02`) |
+| qwen3.5_2_4bpw (2B, 4 bpw, MCG) | 8.5 tok/s | **39.3** (38.0–40.0) | 52–61 | unchanged (`CA7AC6A3874D5CD8`) |
+| qwen3.8_2 (2B, 8 bpw, MCG) | 8.4 tok/s | **36.0** (35.8–36.2) | 59–61 | unchanged (`A22140D8EA9D3E02`) |
 
-Quantized-linear VRAM is unchanged within ~2 MiB (f16 sign vectors are now also
-resident): 1024.8 MiB at 4 bpw, 1678.8 MiB at 8 bpw. Load time ~1.3 s.
-`cargo test --features gpu-cuda cuda_ -- --test-threads=1`: **7/7** real-GPU
-tests pass, including `cuda_exllamav3_gemv_matches_host_reference` (numeric
-parity with the exact f32 host oracle); local `cargo test` 131 / 11,
-`--features gpu` 162 / 11, fmt and clippy green. PTX validated with
-`ptxas -arch=sm_80` and `-arch=sm_120`.
+Quantized-linear VRAM is unchanged within ~2 MiB: 1024.8 MiB at 4 bpw,
+1678.8 MiB at 8 bpw. Load time ~1.3 s.
+`cargo test --features gpu-cuda cuda_ -- --test-threads=1`: **8/8** real-GPU
+tests pass, including numeric parity tests for both 4 bpw and 8 bpw against the
+exact f32 host oracle; `compute-sanitizer --tool memcheck` reports 0 errors for
+the 8 bpw test. Local `cargo test` 131 / 11, `--features gpu` 162 / 11, fmt and
+clippy green. PTX validated with `ptxas -arch=sm_80` and `-arch=sm_120`.
 
-*Recommendation:* for 2/3/4 bpw the vendored upstream GEMV makes packed mode
-interactive (~39 tok/s, ~2/3 of f16) at about 1/3 of the quantized-linear VRAM,
-with the same 32-token greedy output. 8 bpw remains VRAM-only (~8.4 tok/s).
-The 40 tok/s ceiling is essentially reached at 4 bpw, but no hard target was
-set; further gains would require upstream's regular GEMM (much heavier
-host-side integration) for 8 bpw.
+*Recommendation:* packed mode is now interactive at both available bitrates
+(~39 tok/s at 4 bpw, ~36 at 8 bpw, ~2/3 of f16) with about 1/3 of the f16
+quantized-linear VRAM and unchanged 32-token greedy output. No hard target was
+set; the measured ceiling is reported above. 6/2 bpw and 27B checkpoints were
+not available on the host.
 
 *Historical status (2026-11-27, before vendoring):* a repeatable A/B harness
 (`ab.ps1` on the GPU host) now records decode tok/s, quantized-linear MiB,

@@ -14,8 +14,8 @@
 // with up to 2 * SM_count blocks is always co-resident.
 // MMODE = 0 is the m == 1 decode fast path.
 // SMEM_STAGE = false resolves trellis windows with in-warp shuffles.
-// HALF = false covers the integer bitrates (upstream does not have a GEMV
-// instance for 8 bpw; those linears keep the exact exllama.rs kernel).
+// HALF = false covers the integer bitrates. 8 bpw is an exllama.rs extension
+// of the upstream kernel using a register-only 8-bit window extractor.
 
 #include "exllamav3_ext/util.cuh"
 #include "exllamav3_ext/quant/exl3_gemv_kernel.cuh"
@@ -32,4 +32,10 @@ template __global__ void exl3_gemv_kernel<2, true, 2, 0, 0, false, false, true>(
 // 3 bpw: mul1 and mcg.
 template __global__ void exl3_gemv_kernel<3, true, 1, 0, 0, false, false, true>(EXL3_GEMM_ARGS);
 template __global__ void exl3_gemv_kernel<3, true, 2, 0, 0, false, false, true>(EXL3_GEMM_ARGS);
+
+// 8 bpw (exllama.rs extension): register-only dq8_regs_8bits, no SMEM staging,
+// no cooperative grid barriers (the caller runs the two Hadamard stages).
+template __global__ void exl3_gemv_kernel<8, true, 0, 0, 0, false, false, true, false>(EXL3_GEMM_ARGS);
+template __global__ void exl3_gemv_kernel<8, true, 1, 0, 0, false, false, true, false>(EXL3_GEMM_ARGS);
+template __global__ void exl3_gemv_kernel<8, true, 2, 0, 0, false, false, true, false>(EXL3_GEMM_ARGS);
 

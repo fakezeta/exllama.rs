@@ -4207,25 +4207,35 @@ static EXLLAMA_GEMV_OK: AtomicBool = AtomicBool::new(true);
 fn exllama_gemv_entry(bits: usize, cb: usize) -> Option<&'static str> {
     match (bits, cb) {
         (4, 0) => Some(
-            "_Z16exl3_gemv_kernelILi4ELb1ELi0ELi0ELi0ELb0ELb0ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+            "_Z16exl3_gemv_kernelILi4ELb1ELi0ELi0ELi0ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
         ),
         (4, 1) => Some(
-            "_Z16exl3_gemv_kernelILi4ELb1ELi1ELi0ELi0ELb0ELb0ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+            "_Z16exl3_gemv_kernelILi4ELb1ELi1ELi0ELi0ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
         ),
         (4, 2) => Some(
-            "_Z16exl3_gemv_kernelILi4ELb1ELi2ELi0ELi0ELb0ELb0ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+            "_Z16exl3_gemv_kernelILi4ELb1ELi2ELi0ELi0ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
         ),
         (2, 1) => Some(
-            "_Z16exl3_gemv_kernelILi2ELb1ELi1ELi0ELi0ELb0ELb0ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+            "_Z16exl3_gemv_kernelILi2ELb1ELi1ELi0ELi0ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
         ),
         (2, 2) => Some(
-            "_Z16exl3_gemv_kernelILi2ELb1ELi2ELi0ELi0ELb0ELb0ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+            "_Z16exl3_gemv_kernelILi2ELb1ELi2ELi0ELi0ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
         ),
         (3, 1) => Some(
-            "_Z16exl3_gemv_kernelILi3ELb1ELi1ELi0ELi0ELb0ELb0ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+            "_Z16exl3_gemv_kernelILi3ELb1ELi1ELi0ELi0ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
         ),
         (3, 2) => Some(
-            "_Z16exl3_gemv_kernelILi3ELb1ELi2ELi0ELi0ELb0ELb0ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+            "_Z16exl3_gemv_kernelILi3ELb1ELi2ELi0ELi0ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        // 8 bpw: exllama.rs extension, register-only extractor, no cooperative barriers.
+        (8, 0) => Some(
+            "_Z16exl3_gemv_kernelILi8ELb1ELi0ELi0ELi0ELb0ELb0ELb1ELb0EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        (8, 1) => Some(
+            "_Z16exl3_gemv_kernelILi8ELb1ELi1ELi0ELi0ELb0ELb0ELb1ELb0EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        (8, 2) => Some(
+            "_Z16exl3_gemv_kernelILi8ELb1ELi2ELi0ELi0ELb0ELb0ELb1ELb0EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
         ),
         _ => None,
     }
@@ -4236,13 +4246,15 @@ pub(crate) fn exllama_gemv_supported(layout: PackedLayout, cb: usize) -> bool {
     !layout.k_half
         && layout.k >= 128
         && layout.n >= 128
-        && (2..=4).contains(&layout.k_bits_int)
+        && (2..=8).contains(&layout.k_bits_int)
         && exllama_gemv_entry_cfg(layout.k_bits_int, cb)
 }
 
 #[cfg(not(feature = "gpu-cuda"))]
 fn exllama_gemv_entry_cfg(bits: usize, cb: usize) -> bool {
-    ((2..=4).contains(&bits) && (1..=2).contains(&cb)) || (bits == 4 && cb == 0)
+    ((2..=4).contains(&bits) && (1..=2).contains(&cb))
+        || (bits == 4 && cb == 0)
+        || (bits == 8 && (0..=2).contains(&cb))
 }
 
 #[cfg(feature = "gpu-cuda")]
@@ -4309,6 +4321,18 @@ impl CustomOp2 for FusedExllamaGemv {
             ));
         };
         let svh = cpu_f32(&self.svh, vc, vl).map_err(candle_core::Error::Msg)?;
+        if self.layout.k_bits_int == 8 {
+            // Non-cooperative instance: caller already applied the input H128
+            // and will apply the output H128 + svh afterwards.
+            let t = crate::exl3::packed_dot_host_impl(
+                &words[l1.start_offset()..],
+                self.layout,
+                &lut,
+                &x,
+            )
+            .map_err(candle_core::Error::Msg)?;
+            return Ok((CpuStorage::F32(t), (self.layout.n,).into()));
+        }
         let xr = input_hadamard_f32(&x, &suh).map_err(candle_core::Error::Msg)?;
         let t =
             crate::exl3::packed_dot_host_impl(&words[l1.start_offset()..], self.layout, &lut, &xr)
@@ -4386,8 +4410,11 @@ impl CustomOp2 for FusedExllamaGemv {
             block_dim: (512, 1, 1),
             shared_mem_bytes: 0,
         };
+        // 8 bpw uses the non-cooperative instance: the two Hadamard stages are
+        // run by the caller, so a plain launch avoids the grid barrier entirely.
+        let coop = self.layout.k_bits_int != 8;
         let mut last = None;
-        for _ in 0..4 {
+        for _ in 0..if coop { 4 } else { 1 } {
             let mut args = func.builder();
             args.arg(x)
                 .arg(words)
@@ -4399,7 +4426,12 @@ impl CustomOp2 for FusedExllamaGemv {
                 .arg(suh)
                 .arg(&a_had)
                 .arg(svh);
-            match unsafe { args.launch_cooperative(cfg) } {
+            let launched = if coop {
+                unsafe { args.launch_cooperative(cfg) }
+            } else {
+                unsafe { args.launch(cfg) }.map(|_| None)
+            };
+            match launched {
                 Ok(_) => {
                     return Ok((
                         candle_core::CudaStorage::wrap_cuda_slice(out, s1.device.clone()),
@@ -4437,7 +4469,13 @@ pub(crate) fn exllama_gemv(
     {
         return exllama_gemv_fallback(trellis, x, suh, svh, lut, layout);
     }
-    let xh = x.to_dtype(DType::F16).map_err(|e| e.to_string())?;
+    // 8 bpw's instance has no grid barriers; run the two Hadamard stages here.
+    let (xh, post_h) = if layout.k_bits_int == 8 {
+        let xr = input_hadamard(x, suh)?;
+        (xr.to_dtype(DType::F16).map_err(|e| e.to_string())?, true)
+    } else {
+        (x.to_dtype(DType::F16).map_err(|e| e.to_string())?, false)
+    };
     let op = FusedExllamaGemv {
         lut: lut.clone(),
         suh: suh.clone(),
@@ -4448,7 +4486,13 @@ pub(crate) fn exllama_gemv(
         cb,
     };
     match trellis.apply_op2_no_bwd(&xh, &op) {
-        Ok(t) => Ok(t),
+        Ok(t) => {
+            if post_h {
+                output_hadamard(&t, svh)
+            } else {
+                Ok(t)
+            }
+        }
         Err(e) => {
             static REPORTED: OnceLock<()> = OnceLock::new();
             report_once(&REPORTED, "exllamav3_gemv", &e.to_string());
@@ -4548,4 +4592,68 @@ fn cuda_exllamav3_gemv_matches_host_reference() {
     }
     assert_eq!(bad, 0, "{bad} exllamav3 GEMV rows diverge");
     eprintln!("[fused] exllamav3 GEMV real-GPU check passed");
+}
+
+/// Real-GPU check for the 8 bpw extension of the vendored GEMV (register-only
+/// dq8_regs_8bits) against the exact host implementation.
+#[cfg(all(test, feature = "gpu-cuda"))]
+#[test]
+fn cuda_exllamav3_gemv_8bpw_matches_host_reference() {
+    use crate::exl3::{codebook_lut_f32, Codebook};
+    if !candle_core::utils::cuda_is_available() {
+        eprintln!("[fused] CUDA unavailable, skipping exllamav3 8bpw GEMV check");
+        return;
+    }
+    let dev = candle_core::Device::new_cuda(0).unwrap();
+    let layout = PackedLayout {
+        k: 512,
+        n: 256,
+        tiles_k: 32,
+        tiles_n: 16,
+        words_per_tile: 128,
+        k_bits_int: 8,
+        k_half: false,
+    };
+    let nw = layout.words_per_tile / 2;
+    let mut seed = 0xdead_beef_1234_5678u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let words: Vec<u32> = (0..layout.tiles_k * layout.tiles_n * nw)
+        .map(|_| next() as u32)
+        .collect();
+    let x: Vec<f32> = (0..layout.k)
+        .map(|i| ((i % 13) as f32) * 0.037 - 0.21)
+        .collect();
+    let lut = codebook_lut_f32(Codebook::Mcg);
+    let suh: Vec<f32> = (0..layout.k).map(|i| 0.8 + (i % 5) as f32 * 0.07).collect();
+    let svh: Vec<f32> = (0..layout.n).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect();
+    let xr = input_hadamard_f32(&x, &suh).unwrap();
+    let t = crate::exl3::packed_dot_host_impl(&words, layout, &lut, &xr).unwrap();
+    let expect = output_hadamard_scale_f32(&t, &svh).unwrap();
+
+    let wt = Tensor::from_slice(&words, (words.len(),), &dev).unwrap();
+    let xt = Tensor::from_slice(&x, (layout.k,), &dev).unwrap();
+    let lt = Tensor::from_slice(&lut, (65536,), &dev).unwrap();
+    let st = Tensor::from_slice(&suh, (layout.k,), &dev).unwrap();
+    let vt = Tensor::from_slice(&svh, (layout.n,), &dev).unwrap();
+    let sf = st.to_dtype(DType::F16).unwrap();
+    let vf = vt.to_dtype(DType::F16).unwrap();
+    let got = exllama_gemv(&wt, &xt, &st, &vt, &sf, &vf, &lt, 1, layout)
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
+    let mut bad = 0;
+    for (i, (g, e)) in got.iter().zip(expect.iter()).enumerate() {
+        let tol = 0.02 + 0.02 * e.abs();
+        if (g - e).abs() > tol {
+            eprintln!("row {i}: got {g}, expected {e}");
+            bad += 1;
+        }
+    }
+    assert_eq!(bad, 0, "{bad} exllamav3 8bpw GEMV rows diverge");
+    eprintln!("[fused] exllamav3 8bpw GEMV real-GPU check passed");
 }
