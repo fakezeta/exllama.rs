@@ -23,8 +23,11 @@ reasoning and longest-first overlapping stops; a request-wide deadline covering
 prefill; rejection of `max_tokens: 0` and finite-f64→infinite-f32 parameters;
 `Transfer-Encoding` rejection; bounded top-logprob scratch; per-instance
 DeltaNet scratch; regex negated classes; and a CPU↔GPU whole-forward parity
-test. Baseline is now **127 passed / 11 ignored** (139 with `gpu`). Real-GPU
-A/B validation is still open — CI has no GPU.
+test. That release's baseline was 127 passed / 11 ignored (139 with `gpu`);
+the current baseline is **132 / 11** (163 with `gpu`, 185 with `gpu-cuda`).
+Real-GPU A/B validation was completed on the RTX 5060 Ti host; CI still has no
+GPU, so correctness there is maintained by serial `cuda_*` tests run manually
+and the opt-in benchmark harness.
 
 ---
 

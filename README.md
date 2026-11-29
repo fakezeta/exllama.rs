@@ -75,38 +75,27 @@ mode; use `--gpu-weight-mode` instead:
   Hadamards and the sign vectors, and upload the folded f16 matrix. One GEMV
   per linear, fastest decode, ~2 bytes/weight of VRAM.
 - `packed` — upload the trellis **verbatim** and decode it on device with the
-  vendored, MIT-licensed ExLlamaV3 GEMV kernel (warp-split k, shuffle-based
-  window extraction, `mma.m16n8k16` tensor cores, fused Hadamards/signs for
-  2/3/4 bpw; a register-only 8 bpw extension covers 8/6/4/2 bpw codebooks).
-  No requantization and no full-size device intermediates (~1 byte/weight at
-  8 bpw, ~0.5 at 4 bpw). On an RTX 5060 Ti with a 2B model this dropped
-  quantized-linear VRAM from ~3.5 GiB to ~1.0–1.7 GiB while decoding at
-  ~39 tok/s (4 bpw) / ~36 tok/s (8 bpw) versus ~60 tok/s for `f16` — about
-  two thirds of the speed for roughly a third of the VRAM. `EXLLAMA_PACKED_EXACT=1`
-  selects the original exact hand-written kernel instead. `EXLLAMA_PACKED_GEMV_CFG=0|1`
-  forces the narrow/wide upstream launch geometry for A/B; by default the
-  shape heuristic picks narrow for these models.
+  vendored, MIT-licensed ExLlamaV3 kernels in `third_party/exllamav3/`: GEMV for
+  2/3/4/8 bpw, regular GEMM for 5/6 and 1.5/2.5/3.5 bpw (with an autotuner),
+  and an optional INT8-activation GEMV. No requantization and no full-size
+  device intermediates (~1 byte/weight at 8 bpw, ~0.5 at 4 bpw).
 
-For `mul1` bitrates with no GEMV instances — integer 5/6 and the half-integer
-1.5/2.5/3.5 — the default path is upstream's regular GEMM kernel (also vendored
-under `third_party/exllamav3/`, PTX at `src/exllamav3_gemm.ptx`). An
-upstream-style autotuner times compatible shapes × grid sizes once per shape
-key and caches the fastest; on a 27B mixed-bitrate 3 bpw checkpoint this raised
-decode from ~2.5 to **~16.3 tok/s** with the same greedy output. Experimental
-`EXLLAMA_PACKED_F16=1` uses upstream's fp16-output instances but converts back
-to f32 for this forward, measuring ~16.2 tok/s — not worth enabling.
-`EXLLAMA_PACKED_EXACT=1` still selects the hand-written exact kernel.
+| GPU mode / kernel | bitrates / codebooks | decode (RTX 5060 Ti, 3-run median) | quantized-linear VRAM |
+|---|---|---|---|
+| `f16` folded f16 GEMV | all | 2B ~60 tok/s | 2B 3,586 MiB |
+| `packed` vendored GEMV | 2/3/4/8 bpw, all codebooks | 2B 8 bpw ~36, 4 bpw ~39 tok/s | 2B 1,679 / 1,025 MiB |
+| `packed` vendored GEMM + autotuner (default for 5/6 and half) | 5/6, 1.5/2.5/3.5 bpw, mul1 | 27B 3 bpw **16.33 tok/s** | 27B 12,601 MiB |
+| `packed` + `EXLLAMA_PACKED_INT8=1` (opt-in) | mul1, K=1..6 + half | 27B 14.36 tok/s | unchanged |
 
-For `mul1` codebook checkpoints, `EXLLAMA_PACKED_INT8=1` additionally enables
-upstream's fused INT8-activation GEMV: the kernel quantizes the activations on
-the fly and uses `dp4a` against the procedural codebook — weights are never
-requantized. The default launch uses upstream's per-slice-scale ("sq") kernel,
-a regular launch that (unlike the cooperative instance) also covers the
-vocab-sized `lm_head` (n=248320). On a 27B mixed-bitrate MUL1 checkpoint this
-raised packed decode from ~4.9 to ~14.4 tok/s with unchanged greedy output and
-unchanged VRAM. `EXLLAMA_PACKED_INT8_SQ=0` forces the older cooperative kernel
-for A/B; it cannot be co-resident at `lm_head` widths and falls back to the
-exact kernel there.
+All rows keep the same greedy output; upstream exllamav3 1.6.7 fp16 measured
+19.55 tok/s on the same 27B checkpoint (external reference).
+
+Environment flags: `EXLLAMA_PACKED_EXACT=1` selects the original hand-written
+exact kernel; `EXLLAMA_PACKED_GEMV_CFG=0|1` forces the GEMV launch geometry;
+`EXLLAMA_PACKED_INT8_SQ=0` forces the cooperative INT8 kernel instead of the
+per-slice-scale `sq` kernel (which also covers the vocab-sized `lm_head`);
+`EXLLAMA_PACKED_F16=1` experiments with fp16 GEMM output (measured slightly
+slower — not recommended).
 
 Outputs can differ slightly from the CPU path because the device GEMMs use fp16
 activations; synthetic parity tests compare both forwards on identical tiny
@@ -147,17 +136,10 @@ By default, `--tokenizer` is looked up next to the model file. Run `--help` for 
 > - `packed` — keep weights in their on-disk form and decode tiles on every matmul. ~1× on-disk RAM and ~0.5 s load, but ~1.6 tok/s on that same host — use only when memory is the hard constraint.
 >
 > **On the GPU backend `--weight-mode` is ignored; use `--gpu-weight-mode`
-> instead.** Packed weights are fully usable there now and are much faster than
-> on CPU: the device path runs the vendored ExLlamaV3 GEMV kernel (upstream's
-> warp-split tensor-core kernel for 2/3/4 bpw, with a register-only 8 bpw
-> extension). On an RTX 5060 Ti with a 2B model it decodes at ~39 tok/s at
-> 4 bpw and ~36 tok/s at 8 bpw — roughly two thirds of the ~60 tok/s `f16`
-> default — with the same 32-token greedy output, while quantized-linear VRAM
-> drops from ~3.5 GiB to ~1.0–1.7 GiB. Use `packed` when VRAM is the constraint
-> but interactive decode is still wanted; `f16` remains the speed choice.
-> `EXLLAMA_PACKED_EXACT=1` restores the original exact hand-written kernel for
-> A/B testing. On `mul1` checkpoints, `EXLLAMA_PACKED_INT8=1` enables the fused
-> INT8-activation GEMV (default `sq`, including `lm_head`; see above).
+> instead.** Packed weights are fully usable there and much faster than on CPU:
+> ~36–39 tok/s on 2B and ~16 tok/s on 27B with the same greedy output and about
+> a third of the `f16` quantized-linear VRAM. See the table above for kernels,
+> bitrates and flags; `f16` remains the speed choice.
 >
 > These figures are from one host; f32 is the fastest CPU mode there because
 > modern x86 has enough bandwidth for the larger cache, while f16 pays a
