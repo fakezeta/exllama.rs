@@ -476,6 +476,14 @@ impl GpuWeights {
         *INT8.get_or_init(|| std::env::var_os("EXLLAMA_PACKED_INT8").is_some())
     }
 
+    /// The per-slice-scale ("sq") INT8 kernel is a regular launch and also
+    /// covers vocab-sized linears. `EXLLAMA_PACKED_INT8_SQ=0` forces the old
+    /// cooperative kernel for A/B testing.
+    fn int8_sq() -> bool {
+        static SQ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SQ.get_or_init(|| std::env::var_os("EXLLAMA_PACKED_INT8_SQ").is_none_or(|v| v != "0"))
+    }
+
     /// One EXL3 linear from the packed trellis. The default path for 2/3/4 bpw
     /// runs the vendored upstream GEMV kernel (one launch, tensor cores, exact
     /// CPU fallback). Other bitrates keep the hand-written exact kernels.
@@ -506,15 +514,36 @@ impl GpuWeights {
         // Upstream's fused INT8-activation GEMV only supports the mul1
         // codebook. Opt in with EXLLAMA_PACKED_INT8=1 for A/B; the residual
         // instance keeps accuracy close to the fp16 path.
-        if !Self::exact_packed()
-            && Self::int8_packed()
-            && cb == 2
-            && crate::fused::exllama_gemv_int8_supported(layout, cb)
-        {
+        let coop_ok = crate::fused::exllama_gemv_int8_supported(layout, cb);
+        let sq_ok = crate::fused::exllama_gemv_int8_sq_supported(layout, cb);
+        if !Self::exact_packed() && Self::int8_packed() && (coop_ok || sq_ok) {
             // The INT8 kernel applies the input Hadamard itself, so pass the
             // original activation (not the pre-transformed xr).
             let xh = x.to_dtype(candle_core::DType::F16).ce()?;
-            return crate::fused::exllama_gemv_int8(trellis, &xh, suh_f16, svh_f16, layout);
+            if Self::int8_sq() && sq_ok {
+                match crate::fused::exllama_gemv_int8_sq(trellis, &xh, suh_f16, svh_f16, layout) {
+                    Ok(y) => return Ok(y),
+                    Err(e) => eprintln!(
+                        "[int8 sq] n={} k={}: {e}; falling back to {}",
+                        layout.n,
+                        layout.k,
+                        if coop_ok { "cooperative" } else { "exact" }
+                    ),
+                }
+            }
+            if coop_ok {
+                return crate::fused::exllama_gemv_int8(trellis, &xh, suh_f16, svh_f16, layout);
+            }
+        }
+        // Default path for bitrates the vendored GEMV has no instances for
+        // (integer 5/6 and half 1.5/2.5/3.5, mul1): upstream's regular GEMM.
+        // INT8 (opt-in) takes priority above and covers the same layouts.
+        if !Self::exact_packed()
+            && !Self::int8_packed()
+            && crate::fused::exllama_gemm_supported(layout, cb)
+        {
+            let xh = x.to_dtype(candle_core::DType::F16).ce()?;
+            return crate::fused::exllama_gemm(trellis, &xh, suh_f16, svh_f16, layout);
         }
         if Self::exact_packed() || !crate::fused::exllama_gemv_supported(layout, cb) {
             let xr = crate::fused::input_hadamard(&x, suh)?;

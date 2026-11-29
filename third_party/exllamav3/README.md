@@ -49,5 +49,29 @@ half-rates 1.5/2.5/3.5. It supports **mul1 only** and is opt-in via
 the kernel performs the input transform itself. `util.h` is a minimal
 stand-in for upstream's host-only macros.
 
+The same wrapper also instantiates upstream's per-slice-scale ("sq") kernel at
+M=1, `c_fp32=true`, residual: K=1..6 integer and 1.5/2.5/3.5 half rates. This
+is a **regular** launch (no `grid.sync()`), so it also runs on vocab-sized
+linears (`lm_head`, n=248320) where a cooperative grid cannot be resident, and
+is what upstream selects at m=1 by default. `EXLLAMA_PACKED_INT8_SQ=0` forces
+the cooperative kernel for A/B testing. Device code is unmodified; only the
+template instantiations were added.
+
+The regular GEMM kernel is vendored as well (`quant/exl3_gemm_kernel.cuh`,
+`quant/exl3_gemm_inner.cuh`, `quant/exl3_devctx.cuh`, the full
+`quant/exl3_kernel_map.cuh` and the PTX wrapper `exl3_gemm_ptx.cu` →
+`src/exllamav3_gemm.ptx`). It covers bitrates the GEMV has no instances for:
+integer 5/6 and the half-integer 1.5/2.5/3.5 rates (mul1). Only the four
+decode (m == 1) shapes are instantiated. This is the **default** path for those
+bitrates unless the opt-in INT8 GEMV is enabled.
+
+Two clearly marked local patches apply to the GEMM headers:
+1. `quant/exl3_kernel_map.cuh`: `exl3_gemm_smem_bytes_for_shape()` spells out
+   the seven shape cases; upstream's macro version splices five shape values
+   into a four-argument macro, which MSVC expands into an invalid eight-argument
+   call.
+2. `exl3_gemm_ptx.cu` only instantiates the templates exllama.rs launches
+   (fp32 output, mul1); no device code was changed.
+
 Do not otherwise edit the vendored headers; upstream fixes should be pulled in
 as a versioned update with a new commit SHA recorded here.

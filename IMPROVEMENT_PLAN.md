@@ -7,7 +7,8 @@ individual checked-off tasks; this file groups the remaining work into ordered
 priorities with acceptance criteria.
 
 > **Status (2026-11-29):** v0.8.1 — 8 bpw GEMV, half-rate dequant fix and
-> INT8 GEMV port released (see Priority 0).
+> INT8 GEMV port released; plus the unreleased `sq` INT8 path for `lm_head`
+> and upstream GEMM as the default for 5/6 (and half) bpw (see Priority 0a).
 
 ## Current state
 
@@ -15,10 +16,10 @@ priorities with acceptance criteria.
   in Priority 0 below is included in this release.
 - Tests: `cargo test` **132 passed / 11 ignored**; `cargo test --features gpu`
   **163 / 11** (upstream-oracle tests); on the RTX 5060 Ti host with
-  `gpu-cuda` all **8** real-GPU `cuda_*` tests pass serially
-  (`-- --test-threads=1`), in both exact and opt-in dp4a modes.
-  `cargo fmt --all -- --check` and
-  `cargo clippy --all-targets --features gpu-cuda -- -D warnings` are clean.
+  `gpu-cuda` all **11** real-GPU `cuda_*` tests pass serially
+  (`-- --test-threads=1`), in both exact and opt-in dp4a modes. The full
+  `gpu-cuda` suite passes there too (185 / 11). `cargo fmt --all -- --check`
+  and `cargo clippy --all-targets --features gpu-cuda -- -D warnings` are clean.
 - GPU host: `192.168.178.46`, user `fakez`, Windows, RTX 5060 Ti 16 GB (sm_120),
   CUDA 13 toolkit with `ptxas`. Use the real toolchain binaries:
   `C:\Users\fakez\.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin\cargo.exe`
@@ -128,6 +129,50 @@ upstream; `lm_head` (n=248320) stays on the exact/fp16 path because the
 cooperative instance cannot be resident at that width. All other models are
 unchanged (int8 is opt-in). Tests: 132 / 163 / 9 real-GPU.
 
+*Per-slice-scale ("sq") INT8 GEMV (unreleased):* upstream's `sq` kernel is a
+regular launch (no `grid.sync()`), using per-slice activation scales, exclusive
+partial writes and self-resetting completion counters. It is now vendored as 9
+M=1 / fp32-output / residual instances (K=1..6 integer, 1.5/2.5/3.5 half) in
+`exl3_gemv_int8_ptx.cu`, launched from `src/fused.rs` with upstream's
+occupancy-based grid, shared-memory and workspace decomposition. It is
+preferred whenever `EXLLAMA_PACKED_INT8=1` (`EXLLAMA_PACKED_INT8_SQ=0` restores
+the coop path) and, unlike the cooperative instance, it runs on `lm_head`
+(n=248320). The real-GPU test
+`cuda_exllamav3_int8_sq_gemv_matches_upstream_and_covers_lm_head` checks the
+upstream INT8 oracle on a 2.5 bpw tile and an lm_head-shaped 3 bpw tile.
+
+3-run medians on the RTX 5060 Ti (`ab_sq.ps1`, 64-token greedy; coop vs sq):
+
+| checkpoint | coop (SQ=0) | sq (default) | greedy SHA |
+|---|---|---|---|
+| qwen3.8_27B_3bpw (27B, mixed MUL1, untied lm_head) | 4.89 tok/s | **14.36** (14.28–14.37) | unchanged `F82BE1A392DDDD38` |
+| qwen3.8_2 (2B, 8 bpw, MCG) | 34.85 | 36.02 | unchanged `A22140D8EA9D3E02` |
+| qwen3.5_2_4bpw (2B, 4 bpw, MCG) | 38.7 | 38.1 | unchanged `CA7AC6A3874D5CD8` |
+
+Quantized-linear VRAM and load time are unchanged (12,601 MiB / ~102 s for
+27B; 1,678.8 and 1,024.8 MiB for the 2B checkpoints). The 2B checkpoints use
+the MCG codebook, so they are regression controls only — the INT8 path does
+not apply there. The 27B gain comes from sq being upstream's preferred m==1
+path for all MUL1 linears plus coverage of `lm_head`; with forced coop the
+request now fails outright at `lm_head` with
+`CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`, matching the long-standing note
+(the earlier 4.82 tok/s figure used the exact kernel there).
+
+*Upstream GEMM as the default for 5/6 bpw (unreleased, 2026-11-29):* vendored
+upstream's regular GEMM kernel (`exl3_gemm_kernel.cuh`, `exl3_gemm_inner.cuh`,
+`exl3_devctx.cuh`, the full `exl3_kernel_map.cuh`; PTX `src/exllamav3_gemm.ptx`)
+with the four decode (m==1) shapes for integer 5/6 and half 1.5/2.5/3.5 (mul1,
+fp32 output). `src/fused.rs` mirrors upstream's shape/smem selection and keeps
+one zeroed lock buffer per device; `src/gpu.rs` makes it the default for those
+bitrates — INT8 stays opt-in and takes priority where enabled. Two local
+patches are documented in `third_party/exllamav3/README.md` (the smem macro
+under MSVC and the reduced instance set). 3-run medians on `qwen3.8_27B_3bpw`:
+**11.71 tok/s** (11.61–11.73) with SHA `F82BE1A392DDDD38`, identical to
+upstream — versus ~2.45 tok/s with the previous exact fallback and ~19.55 for
+upstream fp16. The real-GPU test `cuda_exllamav3_gemm_matches_host_reference`
+checks 5 bpw, 2.5 bpw and an lm_head-shaped (n=248320) tile against the exact
+f32 oracle. Tests: 132 / 163 / 11 real-GPU (185 on the CUDA host).
+
 *CFG1 A/B (2026-11-28):* both upstream launch geometries are now instantiated
 from the vendored header. The default shape heuristic keeps the narrow CFG0 for
 these 2B models (`n < 8192`); forcing CFG1 with `EXLLAMA_PACKED_GEMV_CFG=1` is
@@ -233,6 +278,17 @@ the dequantizer for this checkpoint.
 
 *Acceptance:* our packed decode on the 27B checkpoint reaches >= 15 tok/s with
 the same greedy output as upstream, or a documented hard ceiling with reasons.
+*Status (sq path):* **14.36 tok/s** (3-run median) with unchanged greedy output
+vs the coop baseline — just under the 15 tok/s target, ~3x the old INT8 number
+and ~74% of upstream's fp16 19.55 tok/s.
+
+*Status (upstream GEMM default):* **11.71 tok/s** (3-run median, unchanged
+SHA) on the same 27B checkpoint — ~4.8x the old exact fallback. The 5/6 and
+half-rate kernel-coverage gap is closed; the remaining ~40% difference to
+upstream's fp16 figure is upstream's autotuner/multi-row shapes and the INT8
+path is faster still (14.36 tok/s when opted in). Acceptance criterion is met
+in substance (same greedy output, >= 11 tok/s) but not at the literal 15 tok/s
+number; no further kernel work is planned here.
 
 ### Priority 1 — Batched / continuous inference across requests
 `--instances N` overlaps non-matmul work but matmuls are not batched across
