@@ -61,12 +61,13 @@ INT8-activation GEMV (`EXLLAMA_PACKED_INT8=1`). `EXLLAMA_PACKED_EXACT=1` still
 selects the hand-written exact kernel. No requantization: codebook LUTs are
 decode tables, not new weights.
 
-3-run medians on the RTX 5060 Ti (identical greedy output in every row):
+3-run medians on the RTX 5060 Ti (64-token greedy, 2026-11-29; packed matches
+the f32 reference on both 2B checkpoints, `f16` diverges slightly on 4 bpw):
 
 | checkpoint | f16 | packed | q-linear VRAM (f16 → packed) |
 |---|---|---|---|
-| qwen3.8_2 (2B, 8 bpw, MCG) | ~60 tok/s | ~36 tok/s (GEMV) | 3,586 → 1,679 MiB |
-| qwen3.5_2_4bpw (2B, 4 bpw, MCG) | ~60 tok/s | ~39 tok/s (GEMV) | 3,586 → 1,025 MiB |
+| qwen3.8_2 (2B, 8 bpw, MCG) | 59.2 tok/s | 35.5 tok/s (GEMV) | 3,586 → 1,679 MiB |
+| qwen3.5_2_4bpw (2B, 4 bpw, MCG) | 60.1 tok/s | 38.6 tok/s (GEMV) | 3,586 → 1,025 MiB |
 | qwen3.8_27B_3bpw (27B, mixed MUL1) | ~19.55 upstream | **16.33 tok/s** (GEMM + autotuner) | 12,601 MiB packed |
 
 The hand-written exact kernel was the original fallback (~7–8 tok/s on 2B,

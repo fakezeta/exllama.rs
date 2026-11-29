@@ -82,13 +82,15 @@ mode; use `--gpu-weight-mode` instead:
 
 | GPU mode / kernel | bitrates / codebooks | decode (RTX 5060 Ti, 3-run median) | quantized-linear VRAM |
 |---|---|---|---|
-| `f16` folded f16 GEMV | all | 2B ~60 tok/s | 2B 3,586 MiB |
-| `packed` vendored GEMV | 2/3/4/8 bpw, all codebooks | 2B 8 bpw ~36, 4 bpw ~39 tok/s | 2B 1,679 / 1,025 MiB |
+| `f16` folded f16 GEMV | all | 2B 8/4 bpw 59.2 / 60.1 tok/s | 2B 3,586 MiB |
+| `packed` vendored GEMV | 2/3/4/8 bpw, all codebooks | 2B 8/4 bpw 35.5 / 38.6 tok/s | 2B 1,679 / 1,025 MiB |
 | `packed` vendored GEMM + autotuner (default for 5/6 and half) | 5/6, 1.5/2.5/3.5 bpw, mul1 | 27B 3 bpw **16.33 tok/s** | 27B 12,601 MiB |
 | `packed` + `EXLLAMA_PACKED_INT8=1` (opt-in) | mul1, K=1..6 + half | 27B 14.36 tok/s | unchanged |
 
-All rows keep the same greedy output; upstream exllamav3 1.6.7 fp16 measured
-19.55 tok/s on the same 27B checkpoint (external reference).
+3-run medians (64-token greedy, RTX 5060 Ti, 2026-11-29). Packed output matches
+the f32 reference on both 2B checkpoints; `f16` agrees on 8 bpw but diverges
+slightly on 4 bpw. Upstream exllamav3 1.6.7 fp16 measured 19.55 tok/s on the
+same 27B checkpoint (external reference).
 
 Environment flags: `EXLLAMA_PACKED_EXACT=1` selects the original hand-written
 exact kernel; `EXLLAMA_PACKED_GEMV_CFG=0|1` forces the GEMV launch geometry;
@@ -137,8 +139,9 @@ By default, `--tokenizer` is looked up next to the model file. Run `--help` for 
 >
 > **On the GPU backend `--weight-mode` is ignored; use `--gpu-weight-mode`
 > instead.** Packed weights are fully usable there and much faster than on CPU:
-> ~36–39 tok/s on 2B and ~16 tok/s on 27B with the same greedy output and about
-> a third of the `f16` quantized-linear VRAM. See the table above for kernels,
+> 35.5–38.6 tok/s on 2B and ~16 tok/s on 27B, with packed output matching the
+> f32 reference (`f16` diverges slightly on 4 bpw), and about a third of the
+> `f16` quantized-linear VRAM. See the table above for kernels,
 > bitrates and flags; `f16` remains the speed choice.
 >
 > These figures are from one host; f32 is the fastest CPU mode there because
