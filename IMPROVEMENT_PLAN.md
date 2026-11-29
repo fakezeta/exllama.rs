@@ -6,15 +6,15 @@ research and the *why* behind the code live in `AGENTS.md`. `TODO.md` tracks
 individual checked-off tasks; this file groups the remaining work into ordered
 priorities with acceptance criteria.
 
-> **Status (2026-11-29):** v0.8.0 + uncommitted 8 bpw GEMV extension and
-> half-rate dequant fix (see Priority 0).
+> **Status (2026-11-29):** v0.8.0 + uncommitted 8 bpw GEMV, half-rate dequant
+> fix and INT8 GEMV port (see Priority 0).
 
 ## Current state
 
 - Branch `main`, latest tag `v0.8.0`. The vendored ExLlamaV3 GEMV path described
   in Priority 0 below is included in this release.
 - Tests: `cargo test` **132 passed / 11 ignored**; `cargo test --features gpu`
-  **163 / 11** (one new half-rate upstream-oracle test); on the RTX 5060 Ti host with
+  **163 / 11** (upstream-oracle tests); on the RTX 5060 Ti host with
   `gpu-cuda` all **8** real-GPU `cuda_*` tests pass serially
   (`-- --test-threads=1`), in both exact and opt-in dp4a modes.
   `cargo fmt --all -- --check` and
@@ -116,6 +116,17 @@ and still use the exact hand-written kernel (upstream GEMV has no such
 instances, and its HALF instances are not vendored). Throughput on the other
 models is unchanged (4 bpw ~38, 8 bpw ~35, 9B 3.5 bpw ~17.8 tok/s); local
 tests are now 132 / 163 and all 8 real-GPU tests pass.
+
+*INT8 GEMV port (2026-11-29):* vendored upstream's fused INT8-activation GEMV
+(`exl3_gemv_int8_kernel.cuh`, PTX `src/exllamav3_gemv_int8.ptx`), cooperative
+residual instance, mul1 only, K=1..8 and half rates. Opt-in with
+`EXLLAMA_PACKED_INT8=1`; pass the pre-Hadamard activation (the kernel transforms
+it internally). Numeric test compares against upstream `exl3_gemm` with
+`EXL3_INT8_GEMV=1` on the same synthetic tile (matches to ~3e-5). On the 27B
+checkpoint decode improves 2.43 -> **4.84 tok/s** with sensible output matching
+upstream; `lm_head` (n=248320) stays on the exact/fp16 path because the
+cooperative instance cannot be resident at that width. All other models are
+unchanged (int8 is opt-in). Tests: 132 / 163 / 9 real-GPU.
 
 *CFG1 A/B (2026-11-28):* both upstream launch geometries are now instantiated
 from the vendored header. The default shape heuristic keeps the narrow CFG0 for

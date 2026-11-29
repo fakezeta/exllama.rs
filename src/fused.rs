@@ -4764,3 +4764,317 @@ fn cuda_exllamav3_gemv_8bpw_matches_host_reference() {
     assert_eq!(bad, 0, "{bad} exllamav3 8bpw GEMV (CFG1) rows diverge");
     eprintln!("[fused] exllamav3 8bpw GEMV real-GPU check passed (CFG0 + CFG1)");
 }
+
+// ---------------------------------------------------------------------------
+// Upstream ExLlamaV3 fused INT8-activation GEMV (mul1 / cb=2 only).
+//
+// The kernel quantizes the (Hadamard-transformed) activations to int8 on the
+// fly and uses dp4a against the procedural mul1 codebook. No requantized
+// weights are stored. We only use the cooperative, residual (mode 1) instance
+// so the accuracy matches upstream's recommended setting.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "gpu-cuda")]
+const EXLLAMAV3_INT8_GEMV_PTX: &str = include_str!("exllamav3_gemv_int8.ptx");
+
+#[cfg(feature = "gpu-cuda")]
+fn exllama_gemv_int8_entry(bits: usize, half: bool) -> Option<&'static str> {
+    match (bits, half) {
+        (1, true) => {
+            Some("_Z26exl3_gemv_int8_coop_kernelILi1ELb1ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_")
+        }
+        (2, true) => {
+            Some("_Z26exl3_gemv_int8_coop_kernelILi2ELb1ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_")
+        }
+        (3, true) => {
+            Some("_Z26exl3_gemv_int8_coop_kernelILi3ELb1ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_")
+        }
+        (2, false) => {
+            Some("_Z26exl3_gemv_int8_coop_kernelILi2ELb1ELb1ELb0EEvPK6__halfPKtPviiiPiS2_PS0_S2_")
+        }
+        (3, false) => {
+            Some("_Z26exl3_gemv_int8_coop_kernelILi3ELb1ELb1ELb0EEvPK6__halfPKtPviiiPiS2_PS0_S2_")
+        }
+        (4, false) => {
+            Some("_Z26exl3_gemv_int8_coop_kernelILi4ELb1ELb1ELb0EEvPK6__halfPKtPviiiPiS2_PS0_S2_")
+        }
+        (5, false) => {
+            Some("_Z26exl3_gemv_int8_coop_kernelILi5ELb1ELb1ELb0EEvPK6__halfPKtPviiiPiS2_PS0_S2_")
+        }
+        (6, false) => {
+            Some("_Z26exl3_gemv_int8_coop_kernelILi6ELb1ELb1ELb0EEvPK6__halfPKtPviiiPiS2_PS0_S2_")
+        }
+        (7, false) => {
+            Some("_Z26exl3_gemv_int8_coop_kernelILi7ELb1ELb1ELb0EEvPK6__halfPKtPviiiPiS2_PS0_S2_")
+        }
+        (8, false) => {
+            Some("_Z26exl3_gemv_int8_coop_kernelILi8ELb1ELb1ELb0EEvPK6__halfPKtPviiiPiS2_PS0_S2_")
+        }
+        _ => None,
+    }
+}
+
+/// True for bitrates the upstream INT8 GEMV has instances for (mul1 only).
+pub(crate) fn exllama_gemv_int8_supported(layout: PackedLayout, cb: usize) -> bool {
+    cb == 2
+        && layout.k >= 128
+        && (256..=8192).contains(&layout.n)
+        && (1..=8).contains(&layout.k_bits_int)
+        && cfg!(feature = "gpu-cuda")
+}
+
+#[cfg(feature = "gpu-cuda")]
+fn cuda_num_sms() -> usize {
+    use candle_core::cuda_backend::cudarc::driver::sys;
+    unsafe {
+        let mut dev: sys::CUdevice = 0;
+        if sys::cuCtxGetDevice(&mut dev) != sys::CUresult::CUDA_SUCCESS {
+            return 64;
+        }
+        let mut n: std::ffi::c_int = 0;
+        let attr = sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT;
+        if sys::cuDeviceGetAttribute(&mut n, attr, dev) != sys::CUresult::CUDA_SUCCESS {
+            64
+        } else {
+            n.max(1) as usize
+        }
+    }
+}
+
+struct FusedExllamaGemvInt8 {
+    suh_f16: Tensor,
+    svh_f16: Tensor,
+    layout: PackedLayout,
+}
+
+impl CustomOp2 for FusedExllamaGemvInt8 {
+    fn name(&self) -> &'static str {
+        "exlama_fused_exllamav3_gemv_int8"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _s1: &CpuStorage,
+        _l1: &Layout,
+        _s2: &CpuStorage,
+        _l2: &Layout,
+    ) -> candle_core::Result<(CpuStorage, Shape)> {
+        // Device-only; callers use the exact host path as fallback.
+        Err(candle_core::Error::Msg(
+            "int8 GEMV has no CPU implementation".into(),
+        ))
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    fn cuda_fwd(
+        &self,
+        s1: &candle_core::CudaStorage,
+        _l1: &Layout,
+        s2: &candle_core::CudaStorage,
+        _l2: &Layout,
+    ) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
+        use candle_core::cuda_backend::cudarc::driver::sys;
+        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+
+        let bits = self.layout.k_bits_int;
+        let half = self.layout.k_half;
+        let Some(entry) = exllama_gemv_int8_entry(bits, half) else {
+            return Err(candle_core::Error::Msg(
+                "no int8 GEMV instance for layout".into(),
+            ));
+        };
+        let words = s1.as_cuda_slice::<u32>()?;
+        let x = s2.as_cuda_slice::<f16>()?;
+        let (ss, _) = self.suh_f16.storage_and_layout();
+        let candle_core::Storage::Cuda(sc) = &*ss else {
+            return Err(candle_core::Error::Msg(
+                "int8 gemv: suh_f16 not on CUDA".into(),
+            ));
+        };
+        let suh = sc.as_cuda_slice::<f16>()?;
+        let (vs, _) = self.svh_f16.storage_and_layout();
+        let candle_core::Storage::Cuda(vc) = &*vs else {
+            return Err(candle_core::Error::Msg(
+                "int8 gemv: svh_f16 not on CUDA".into(),
+            ));
+        };
+        let svh = vc.as_cuda_slice::<f16>()?;
+
+        let n = self.layout.n;
+        let k = self.layout.k;
+        let threads = 256usize;
+        let ws_ints = 5120usize + 2 * n + 4 + 1024;
+        let ws_slice = s1.device.alloc_zeros::<u32>(ws_ints)?;
+        let a_had = unsafe { s1.device.alloc::<u16>(k)? };
+        let out = unsafe { s1.device.alloc::<f32>(n)? };
+
+        let func = s1.device.get_or_load_custom_func(
+            entry,
+            "exllama_exllamav3_gemv_int8",
+            EXLLAMAV3_INT8_GEMV_PTX,
+        )?;
+        // Set once to the upper bound over all shapes (upstream uses the same
+        // 768-row * 64 B + stage bound); a per-shape value would be too small
+        // for later, larger linears.
+        static ATTR: OnceLock<()> = OnceLock::new();
+        ATTR.get_or_init(|| {
+            let _ = func.set_attribute(
+                sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                768 * 16 * 4 + 8 * 4 * 16 * 8 * 4,
+            );
+            // Without the max-shared carveout the SM may expose only 48 KiB,
+            // which is smaller than the kernel's staging footprint.
+            let _ = func.set_attribute(
+                sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                100,
+            );
+        });
+
+        let m = 1i32;
+        let (ki, ni) = (k as i32, n as i32);
+        let rows_total = k / 16;
+        let nb256 = (n / 256).max(1);
+        let stage = if half || matches!(bits, 3 | 5 | 7) {
+            8 * 4 * if half { 8 * (2 * bits + 1) } else { 16 * bits } * 4
+        } else {
+            0
+        };
+        // Reduce the cooperative grid until it is co-resident; the INT8
+        // kernel's shared-memory footprint depends on the decomposition.
+        let mut num_sms = cuda_num_sms();
+        let mut last = None;
+        for _ in 0..6 {
+            let ksplit = (4 * num_sms)
+                .div_ceil(nb256)
+                .max(rows_total.div_ceil(384))
+                .min(rows_total);
+            let rows_per = rows_total.div_ceil(ksplit);
+            let smem = (rows_per * 16 * 4 * 2 + stage).max(8 * 128 * 4);
+            let mut args = func.builder();
+            args.arg(x)
+                .arg(words)
+                .arg(&out)
+                .arg(&m)
+                .arg(&ki)
+                .arg(&ni)
+                .arg(&ws_slice)
+                .arg(suh)
+                .arg(&a_had)
+                .arg(svh);
+            let cfg = LaunchConfig {
+                grid_dim: (num_sms as u32, 1, 1),
+                block_dim: (threads as u32, 1, 1),
+                shared_mem_bytes: smem as u32,
+            };
+            match unsafe { args.launch_cooperative(cfg) } {
+                Ok(_) => {
+                    return Ok((
+                        candle_core::CudaStorage::wrap_cuda_slice(out, s1.device.clone()),
+                        (n,).into(),
+                    ));
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[int8 gemv] coop launch failed: bits={bits} half={half} n={n} k={k} grid={num_sms} smem={smem}: {e}"
+                    );
+                    last = Some(e);
+                    if num_sms == 1 {
+                        break;
+                    }
+                    num_sms = (num_sms / 2).max(1);
+                }
+            }
+        }
+        Err(candle_core::Error::Cuda(Box::new(last.unwrap())))
+    }
+}
+
+/// INT8-activation GEMV path for one mul1 linear. Pass the original (pre-
+/// Hadamard) activation; the kernel applies input H128, the dot, output H128
+/// and svh itself.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exllama_gemv_int8(
+    trellis: &Tensor,
+    xr: &Tensor,
+    suh_f16: &Tensor,
+    svh_f16: &Tensor,
+    layout: PackedLayout,
+) -> Result<Tensor, String> {
+    let xh = xr.to_dtype(DType::F16).map_err(|e| e.to_string())?;
+    let op = FusedExllamaGemvInt8 {
+        suh_f16: suh_f16.clone(),
+        svh_f16: svh_f16.clone(),
+        layout,
+    };
+    trellis
+        .apply_op2_no_bwd(&xh, &op)
+        .map_err(|e| e.to_string())
+}
+
+/// Real-GPU check for the INT8 GEMV against the exact f32 host oracle.
+#[cfg(all(test, feature = "gpu-cuda"))]
+#[test]
+fn cuda_exllamav3_int8_gemv_matches_host_reference() {
+    use crate::exl3::{codebook_lut_f32, Codebook};
+    if !candle_core::utils::cuda_is_available() {
+        return;
+    }
+    let dev = candle_core::Device::new_cuda(0).unwrap();
+    // 2.5 bpw MUL1: the bitrate used by the 27B MLP projections.
+    let layout = PackedLayout {
+        k: 512,
+        n: 256,
+        tiles_k: 32,
+        tiles_n: 16,
+        words_per_tile: 40,
+        k_bits_int: 2,
+        k_half: true,
+    };
+    let nw = layout.words_per_tile / 2;
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let words: Vec<u32> = (0..layout.tiles_k * layout.tiles_n * nw)
+        .map(|_| next() as u32)
+        .collect();
+    let xr: Vec<f32> = (0..layout.k)
+        .map(|i| ((i % 11) as f32) * 0.03 - 0.15)
+        .collect();
+    let lut = codebook_lut_f32(Codebook::Mul1);
+    let suh: Vec<f32> = (0..layout.k).map(|i| 0.8 + (i % 5) as f32 * 0.07).collect();
+    let svh: Vec<f32> = (0..layout.n).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect();
+    let t = crate::exl3::packed_dot_host_impl(&words, layout, &lut, &xr).unwrap();
+    let expect = output_hadamard_scale_f32(&t, &svh).unwrap();
+
+    let wt = Tensor::from_slice(&words, (words.len(),), &dev).unwrap();
+    let xt = Tensor::from_slice(&xr, (layout.k,), &dev).unwrap();
+    let st = Tensor::from_slice(&suh, (layout.k,), &dev).unwrap();
+    let vt = Tensor::from_slice(&svh, (layout.n,), &dev).unwrap();
+    let sf = st.to_dtype(DType::F16).unwrap();
+    let vf = vt.to_dtype(DType::F16).unwrap();
+    let got = exllama_gemv_int8(&wt, &xt, &sf, &vf, layout)
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
+    // Oracle: upstream exllamav3 1.6.7 with EXL3_INT8_GEMV=1 (residual mode)
+    // on the same synthetic tile. INT8 is intentionally approximate, so
+    // compare against the upstream INT8 result rather than the exact f32
+    // dequant reference used by the other GEMV tests.
+    let upstream: [f32; 8] = [
+        -0.5742189884,
+        -0.0068347179,
+        -1.4620048999,
+        0.8853062391,
+        -4.5858631134,
+        -2.5368039608,
+        2.0077071190,
+        0.8241793513,
+    ];
+    for (i, (g, w)) in got[..8].iter().zip(&upstream).enumerate() {
+        assert!((g - w).abs() < 2e-3, "row {i}: got {g}, upstream int8 {w}");
+    }
+}

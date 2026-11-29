@@ -469,6 +469,13 @@ impl GpuWeights {
         *EXACT.get_or_init(|| std::env::var_os("EXLLAMA_PACKED_EXACT").is_some())
     }
 
+    /// `EXLLAMA_PACKED_INT8=1` opts into the vendored upstream INT8-activation
+    /// GEMV for mul1 linears (residual mode).
+    fn int8_packed() -> bool {
+        static INT8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *INT8.get_or_init(|| std::env::var_os("EXLLAMA_PACKED_INT8").is_some())
+    }
+
     /// One EXL3 linear from the packed trellis. The default path for 2/3/4 bpw
     /// runs the vendored upstream GEMV kernel (one launch, tensor cores, exact
     /// CPU fallback). Other bitrates keep the hand-written exact kernels.
@@ -496,6 +503,19 @@ impl GpuWeights {
         }
         let x = x.reshape((layout.k,)).ce()?;
         let cb = codebook.id();
+        // Upstream's fused INT8-activation GEMV only supports the mul1
+        // codebook. Opt in with EXLLAMA_PACKED_INT8=1 for A/B; the residual
+        // instance keeps accuracy close to the fp16 path.
+        if !Self::exact_packed()
+            && Self::int8_packed()
+            && cb == 2
+            && crate::fused::exllama_gemv_int8_supported(layout, cb)
+        {
+            // The INT8 kernel applies the input Hadamard itself, so pass the
+            // original activation (not the pre-transformed xr).
+            let xh = x.to_dtype(candle_core::DType::F16).ce()?;
+            return crate::fused::exllama_gemv_int8(trellis, &xh, suh_f16, svh_f16, layout);
+        }
         if Self::exact_packed() || !crate::fused::exllama_gemv_supported(layout, cb) {
             let xr = crate::fused::input_hadamard(&x, suh)?;
             return crate::fused::packed_linear(trellis, &xr, lut, lut_i8, w_scale, svh, layout);

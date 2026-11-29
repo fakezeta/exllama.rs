@@ -41,5 +41,13 @@ $env:PATH = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\T
 Adding or removing a template parameter changes the mangled entry names —
 update the name table in `src/fused.rs` whenever the wrapper changes.
 
+The INT8-activation GEMV is vendored as well (`exl3_gemv_int8_kernel.cuh`,
+PTX `src/exllamav3_gemv_int8.ptx`, wrapper `exl3_gemv_int8_ptx.cu`). Only the
+cooperative, `c_fp32=true`, residual instance is generated for K=1..8 and
+half-rates 1.5/2.5/3.5. It supports **mul1 only** and is opt-in via
+`EXLLAMA_PACKED_INT8=1`; pass the original (pre-Hadamard) activation because
+the kernel performs the input transform itself. `util.h` is a minimal
+stand-in for upstream's host-only macros.
+
 Do not otherwise edit the vendored headers; upstream fixes should be pulled in
 as a versioned update with a new commit SHA recorded here.
