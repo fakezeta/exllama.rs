@@ -331,9 +331,9 @@ fn unpack_tile_impl<T, D, F>(
         for (i, &dst) in perm.iter().enumerate() {
             let g = i >> 4;
             let q = i & 15;
-            // S(i) = g*bpb + sum_{j<q} (ka + odd(j))
-            //      = g*bpb + q*ka + q.div_ceil(2).
-            let end = (g * bpb) as i64 + (q * ka) as i64 + q.div_ceil(2) as i64;
+            // S(i) = g*bpb + sum_{j<=q} (ka + odd(j))
+            //      = g*bpb + (q+1)*ka + q.div_ceil(2)   (MASK = 0xAAAA).
+            let end = (g * bpb) as i64 + ((q + 1) * ka) as i64 + q.div_ceil(2) as i64;
             emit(dst, decode(window(&words, nw, end - 16), cb));
         }
     }
@@ -698,7 +698,7 @@ pub(crate) fn packed_dot_host_impl(
                     let g = i >> 4;
                     let q = i & 15;
                     let bpb = (16 * layout.k_bits_int + 8) as i64;
-                    g as i64 * bpb + (q * layout.k_bits_int) as i64 + q.div_ceil(2) as i64
+                    g as i64 * bpb + ((q + 1) * layout.k_bits_int) as i64 + q.div_ceil(2) as i64
                 };
                 let idx = window(tile, nw, end - 16);
                 let v = lut[idx as usize];
@@ -2108,7 +2108,9 @@ mod tests {
         for i in 0..256usize {
             let g = i >> 4;
             let q = i & 15;
-            let mut end = g * BPB + q * KA;
+            // S(i) = g*BPB + sum_{j<=q} (KA + odd(j)): the KA term belongs to
+            // every position including i itself (MASK=0xAAAA).
+            let mut end = g * BPB + (q + 1) * KA;
             for j in 0..=q {
                 end += ((0xAAAAu16 >> j) & 1) as usize;
             }
@@ -2891,5 +2893,53 @@ mod packed_profile {
 
         eprintln!("PROFILE 1024x6144 packed: decode={:.4}s full_packed={:.4}s dot_scalar={:.4}s dot_backend={:.4}s (decode={:.0}% of full)",
                   decode, full, dot_scalar, dot_backend, 100.0*decode/full);
+    }
+}
+
+#[cfg(test)]
+mod half_bitrate_regression {
+    use super::*;
+
+    /// A real 2.5 bpw MUL1 tile from qwen3.8_27B_3bpw and the first 16
+    /// unpacked indices produced by upstream exllamav3 1.6.7's
+    /// `unpack_trellis_frac(KA=2, MASK=0xAAAA)`. This pins the half-rate
+    /// window end S(i) = g*bpb + (q+1)*KA + ceil(q/2); omitting the extra
+    /// KA corrupts every odd ring position and was the cause of the 27B
+    /// garbage output.
+    #[test]
+    #[allow(clippy::excessive_precision)] // upstream oracle values are exact f32 literals
+    fn half_rate_window_matches_upstream_unpack() {
+        let tile: [u16; 40] = [
+            20677, 60538, 3955, 47571, 39625, 54229, 6733, 55356, 33171, 16248, 36881, 57897,
+            48619, 53482, 14083, 58059, 50168, 30884, 7942, 57960, 30924, 5543, 10349, 32866,
+            31626, 33913, 24885, 23182, 7449, 55856, 52194, 46631, 52913, 41754, 25847, 33251,
+            16546, 37973, 10813, 16808,
+        ];
+        let expected: [f32; 16] = [
+            -1.3212890625,
+            -0.9560546875,
+            0.7021484375,
+            0.363525390625,
+            -1.78125,
+            -1.0439453125,
+            1.771484375,
+            0.404296875,
+            1.115234375,
+            -1.9580078125,
+            2.826171875,
+            1.07421875,
+            0.56005859375,
+            -1.125,
+            -1.8896484375,
+            -0.92236328125,
+        ];
+        let mut out = [0f32; 256];
+        unpack_tile(&tile, 2, true, Codebook::Mul1, &mut out);
+        for (i, (got, want)) in out[..16].iter().zip(&expected).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-6,
+                "row {i}: got {got}, expected {want}"
+            );
+        }
     }
 }

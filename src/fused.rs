@@ -2986,8 +2986,10 @@ r_loop:
     and.b32 %q, %i, 15;
     mul.lo.u32 %nwn, %nnw, 2; // words_per_tile = nw * 2
     mad.lo.u32 %end, %g, %nwn, 0;
-    mad.lo.u32 %end, %q, %nbits, %end;
+    // Half rate: S(i) = g*bpb + (q+1)*KA + ceil(q/2); the extra KA is the
+    // D(q) term that closes position i (MASK=0xAAAA gives odd positions +1).
     add.u32 %a5, %q, 1;
+    mad.lo.u32 %end, %a5, %nbits, %end;
     shr.u32 %a5, %a5, 1;
     add.u32 %end, %end, %a5;
     bra calc_window;
@@ -3421,8 +3423,10 @@ r_loop:
     and.b32 %q, %i, 15;
     mul.lo.u32 %nwn, %nnw, 2; // words_per_tile = nw * 2
     mad.lo.u32 %end, %g, %nwn, 0;
-    mad.lo.u32 %end, %q, %nbits, %end;
+    // Half rate: S(i) = g*bpb + (q+1)*KA + ceil(q/2); the extra KA is the
+    // D(q) term that closes position i (MASK=0xAAAA gives odd positions +1).
     add.u32 %a5, %q, 1;
+    mad.lo.u32 %end, %a5, %nbits, %end;
     shr.u32 %a5, %a5, 1;
     add.u32 %end, %end, %a5;
     bra calc_window;
@@ -4204,38 +4208,67 @@ const EXLLAMAV3_GEMV_PTX: &str = include_str!("exllamav3_gemv.ptx");
 static EXLLAMA_GEMV_OK: AtomicBool = AtomicBool::new(true);
 
 #[cfg(feature = "gpu-cuda")]
-fn exllama_gemv_entry(bits: usize, cb: usize) -> Option<&'static str> {
-    match (bits, cb) {
-        (4, 0) => Some(
-            "_Z16exl3_gemv_kernelILi4ELb1ELi0ELi0ELi0ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
-        ),
-        (4, 1) => Some(
-            "_Z16exl3_gemv_kernelILi4ELb1ELi1ELi0ELi0ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
-        ),
-        (4, 2) => Some(
-            "_Z16exl3_gemv_kernelILi4ELb1ELi2ELi0ELi0ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
-        ),
-        (2, 1) => Some(
+fn exllama_gemv_entry(bits: usize, cb: usize, cfg: usize) -> Option<&'static str> {
+    match (bits, cb, cfg) {
+        (2, 1, 0) => Some(
             "_Z16exl3_gemv_kernelILi2ELb1ELi1ELi0ELi0ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
         ),
-        (2, 2) => Some(
+        (2, 1, 1) => Some(
+            "_Z16exl3_gemv_kernelILi2ELb1ELi1ELi0ELi1ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        (2, 2, 0) => Some(
             "_Z16exl3_gemv_kernelILi2ELb1ELi2ELi0ELi0ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
         ),
-        (3, 1) => Some(
+        (2, 2, 1) => Some(
+            "_Z16exl3_gemv_kernelILi2ELb1ELi2ELi0ELi1ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        (3, 1, 0) => Some(
             "_Z16exl3_gemv_kernelILi3ELb1ELi1ELi0ELi0ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
         ),
-        (3, 2) => Some(
+        (3, 1, 1) => Some(
+            "_Z16exl3_gemv_kernelILi3ELb1ELi1ELi0ELi1ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        (3, 2, 0) => Some(
             "_Z16exl3_gemv_kernelILi3ELb1ELi2ELi0ELi0ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
         ),
-        // 8 bpw: exllama.rs extension, register-only extractor, no cooperative barriers.
-        (8, 0) => Some(
+        (3, 2, 1) => Some(
+            "_Z16exl3_gemv_kernelILi3ELb1ELi2ELi0ELi1ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        (4, 0, 0) => Some(
+            "_Z16exl3_gemv_kernelILi4ELb1ELi0ELi0ELi0ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        (4, 0, 1) => Some(
+            "_Z16exl3_gemv_kernelILi4ELb1ELi0ELi0ELi1ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        (4, 1, 0) => Some(
+            "_Z16exl3_gemv_kernelILi4ELb1ELi1ELi0ELi0ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        (4, 1, 1) => Some(
+            "_Z16exl3_gemv_kernelILi4ELb1ELi1ELi0ELi1ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        (4, 2, 0) => Some(
+            "_Z16exl3_gemv_kernelILi4ELb1ELi2ELi0ELi0ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        (4, 2, 1) => Some(
+            "_Z16exl3_gemv_kernelILi4ELb1ELi2ELi0ELi1ELb0ELb0ELb1ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        (8, 0, 0) => Some(
             "_Z16exl3_gemv_kernelILi8ELb1ELi0ELi0ELi0ELb0ELb0ELb1ELb0EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
         ),
-        (8, 1) => Some(
+        (8, 0, 1) => Some(
+            "_Z16exl3_gemv_kernelILi8ELb1ELi0ELi0ELi1ELb0ELb0ELb1ELb0EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        (8, 1, 0) => Some(
             "_Z16exl3_gemv_kernelILi8ELb1ELi1ELi0ELi0ELb0ELb0ELb1ELb0EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
         ),
-        (8, 2) => Some(
+        (8, 1, 1) => Some(
+            "_Z16exl3_gemv_kernelILi8ELb1ELi1ELi0ELi1ELb0ELb0ELb1ELb0EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        (8, 2, 0) => Some(
             "_Z16exl3_gemv_kernelILi8ELb1ELi2ELi0ELi0ELb0ELb0ELb1ELb0EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        ),
+        (8, 2, 1) => Some(
+            "_Z16exl3_gemv_kernelILi8ELb1ELi2ELi0ELi1ELb0ELb0ELb1ELb0EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
         ),
         _ => None,
     }
@@ -4247,19 +4280,39 @@ pub(crate) fn exllama_gemv_supported(layout: PackedLayout, cb: usize) -> bool {
         && layout.k >= 128
         && layout.n >= 128
         && (2..=8).contains(&layout.k_bits_int)
-        && exllama_gemv_entry_cfg(layout.k_bits_int, cb)
+        && (exllama_gemv_entry_cfg(layout.k_bits_int, cb, 0)
+            || exllama_gemv_entry_cfg(layout.k_bits_int, cb, 1))
+}
+
+/// Narrow (CFG 0) vs wide (CFG 1) launch geometry. Upstream selects the wide
+/// instance for large-n/small-k shapes; `EXLLAMA_PACKED_GEMV_CFG` can force
+/// either one for A/B testing.
+pub(crate) fn exllama_gemv_cfg(layout: PackedLayout) -> usize {
+    static FORCE: OnceLock<Option<usize>> = OnceLock::new();
+    let forced = *FORCE.get_or_init(|| {
+        std::env::var("EXLLAMA_PACKED_GEMV_CFG")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|v| *v <= 1)
+    });
+    match forced {
+        Some(v) => v,
+        None if layout.n >= 8192 && layout.k <= 4096 => 1,
+        None => 0,
+    }
 }
 
 #[cfg(not(feature = "gpu-cuda"))]
-fn exllama_gemv_entry_cfg(bits: usize, cb: usize) -> bool {
-    ((2..=4).contains(&bits) && (1..=2).contains(&cb))
-        || (bits == 4 && cb == 0)
-        || (bits == 8 && (0..=2).contains(&cb))
+fn exllama_gemv_entry_cfg(bits: usize, cb: usize, cfg: usize) -> bool {
+    cfg <= 1
+        && (((2..=4).contains(&bits) && (1..=2).contains(&cb))
+            || (bits == 4 && cb == 0)
+            || (bits == 8 && (0..=2).contains(&cb)))
 }
 
 #[cfg(feature = "gpu-cuda")]
-fn exllama_gemv_entry_cfg(bits: usize, cb: usize) -> bool {
-    exllama_gemv_entry(bits, cb).is_some()
+fn exllama_gemv_entry_cfg(bits: usize, cb: usize, cfg: usize) -> bool {
+    exllama_gemv_entry(bits, cb, cfg).is_some()
 }
 
 fn cpu_f32(t: &Tensor, s: &CpuStorage, l: &Layout) -> Result<Vec<f32>, String> {
@@ -4276,6 +4329,8 @@ struct FusedExllamaGemv {
     svh_f16: Tensor,
     layout: PackedLayout,
     cb: usize,
+    /// 0 = narrow (512 threads / 32 columns), 1 = wide (256 / 64).
+    cfg: usize,
 }
 
 impl CustomOp2 for FusedExllamaGemv {
@@ -4353,7 +4408,7 @@ impl CustomOp2 for FusedExllamaGemv {
         use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
         use candle_core::Storage;
 
-        let Some(entry) = exllama_gemv_entry(self.layout.k_bits_int, self.cb) else {
+        let Some(entry) = exllama_gemv_entry(self.layout.k_bits_int, self.cb, self.cfg) else {
             return Err(candle_core::Error::Msg(
                 "no upstream GEMV instance for layout".into(),
             ));
@@ -4399,22 +4454,24 @@ impl CustomOp2 for FusedExllamaGemv {
                 }
             }
         };
-        let groups = self.layout.n / 32;
+        let cols = if self.cfg == 1 { 64 } else { 32 };
+        let threads = if self.cfg == 1 { 256 } else { 512 };
+        let groups = self.layout.n / cols;
         let mut grid = groups.min(2 * num_sms).max(1) as u32;
         let m = 1i32;
         let k = self.layout.k as i32;
         let n = self.layout.n as i32;
         let null_lock: u64 = 0; // locks are unused by the GEMV path
-        let cfg = LaunchConfig {
-            grid_dim: (grid, 1, 1),
-            block_dim: (512, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        // 8 bpw uses the non-cooperative instance: the two Hadamard stages are
-        // run by the caller, so a plain launch avoids the grid barrier entirely.
+                                // 8 bpw uses the non-cooperative instance: the two Hadamard stages are
+                                // run by the caller, so a plain launch avoids the grid barrier entirely.
         let coop = self.layout.k_bits_int != 8;
         let mut last = None;
         for _ in 0..if coop { 4 } else { 1 } {
+            let launch_cfg = LaunchConfig {
+                grid_dim: (grid, 1, 1),
+                block_dim: (threads, 1, 1),
+                shared_mem_bytes: 0,
+            };
             let mut args = func.builder();
             args.arg(x)
                 .arg(words)
@@ -4427,9 +4484,9 @@ impl CustomOp2 for FusedExllamaGemv {
                 .arg(&a_had)
                 .arg(svh);
             let launched = if coop {
-                unsafe { args.launch_cooperative(cfg) }
+                unsafe { args.launch_cooperative(launch_cfg) }
             } else {
-                unsafe { args.launch(cfg) }.map(|_| None)
+                unsafe { args.launch(launch_cfg) }.map(|_| None)
             };
             match launched {
                 Ok(_) => {
@@ -4450,7 +4507,8 @@ impl CustomOp2 for FusedExllamaGemv {
 
 /// Whole-linear GEMV with the vendored upstream kernel. `x` is the original
 /// (pre-Hadamard) activation; the kernel applies `suh`, H128, the trellis dot,
-/// H128 and `svh` in one launch.
+/// H128 and `svh` in one launch. The launch geometry is chosen from the shape,
+/// or forced with `EXLLAMA_PACKED_GEMV_CFG` for A/B testing.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn exllama_gemv(
     trellis: &Tensor,
@@ -4463,9 +4521,28 @@ pub(crate) fn exllama_gemv(
     cb: usize,
     layout: PackedLayout,
 ) -> Result<Tensor, String> {
+    let cfg = exllama_gemv_cfg(layout);
+    exllama_gemv_with_cfg(trellis, x, suh, svh, suh_f16, svh_f16, lut, cb, layout, cfg)
+}
+
+/// Same as `exllama_gemv` with an explicit CFG (0 narrow / 1 wide). Used by the
+/// real-GPU numeric tests to check both launch geometries.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exllama_gemv_with_cfg(
+    trellis: &Tensor,
+    x: &Tensor,
+    suh: &Tensor,
+    svh: &Tensor,
+    suh_f16: &Tensor,
+    svh_f16: &Tensor,
+    lut: &Tensor,
+    cb: usize,
+    layout: PackedLayout,
+    cfg: usize,
+) -> Result<Tensor, String> {
     if !fused_enabled()
         || !EXLLAMA_GEMV_OK.load(Ordering::Relaxed)
-        || !exllama_gemv_supported(layout, cb)
+        || !exllama_gemv_entry_cfg(layout.k_bits_int, cb, cfg)
     {
         return exllama_gemv_fallback(trellis, x, suh, svh, lut, layout);
     }
@@ -4484,6 +4561,7 @@ pub(crate) fn exllama_gemv(
         svh_f16: svh_f16.clone(),
         layout,
         cb,
+        cfg,
     };
     match trellis.apply_op2_no_bwd(&xh, &op) {
         Ok(t) => {
@@ -4591,7 +4669,22 @@ fn cuda_exllamav3_gemv_matches_host_reference() {
         }
     }
     assert_eq!(bad, 0, "{bad} exllamav3 GEMV rows diverge");
-    eprintln!("[fused] exllamav3 GEMV real-GPU check passed");
+
+    // CFG1 ("wide", 256 threads / 64 columns) must match as well.
+    let got_wide = exllama_gemv_with_cfg(&wt, &xt, &st, &vt, &sf, &vf, &lt, 1, layout, 1)
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
+    let mut bad = 0;
+    for (i, (g, e)) in got_wide.iter().zip(expect.iter()).enumerate() {
+        let tol = 0.02 + 0.02 * e.abs();
+        if (g - e).abs() > tol {
+            eprintln!("wide row {i}: got {g}, expected {e}");
+            bad += 1;
+        }
+    }
+    assert_eq!(bad, 0, "{bad} exllamav3 GEMV (CFG1) rows diverge");
+    eprintln!("[fused] exllamav3 GEMV real-GPU check passed (CFG0 + CFG1)");
 }
 
 /// Real-GPU check for the 8 bpw extension of the vendored GEMV (register-only
@@ -4655,5 +4748,19 @@ fn cuda_exllamav3_gemv_8bpw_matches_host_reference() {
         }
     }
     assert_eq!(bad, 0, "{bad} exllamav3 8bpw GEMV rows diverge");
-    eprintln!("[fused] exllamav3 8bpw GEMV real-GPU check passed");
+
+    let got_wide = exllama_gemv_with_cfg(&wt, &xt, &st, &vt, &sf, &vf, &lt, 1, layout, 1)
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
+    let mut bad = 0;
+    for (i, (g, e)) in got_wide.iter().zip(expect.iter()).enumerate() {
+        let tol = 0.02 + 0.02 * e.abs();
+        if (g - e).abs() > tol {
+            eprintln!("wide row {i}: got {g}, expected {e}");
+            bad += 1;
+        }
+    }
+    assert_eq!(bad, 0, "{bad} exllamav3 8bpw GEMV (CFG1) rows diverge");
+    eprintln!("[fused] exllamav3 8bpw GEMV real-GPU check passed (CFG0 + CFG1)");
 }

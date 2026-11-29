@@ -6,15 +6,15 @@ research and the *why* behind the code live in `AGENTS.md`. `TODO.md` tracks
 individual checked-off tasks; this file groups the remaining work into ordered
 priorities with acceptance criteria.
 
-> **Status (2026-11-28):** v0.8.0 + uncommitted 8 bpw GEMV extension
-> (see Priority 0).
+> **Status (2026-11-29):** v0.8.0 + uncommitted 8 bpw GEMV extension and
+> half-rate dequant fix (see Priority 0).
 
 ## Current state
 
 - Branch `main`, latest tag `v0.8.0`. The vendored ExLlamaV3 GEMV path described
   in Priority 0 below is included in this release.
-- Tests: `cargo test` **131 passed / 11 ignored**; `cargo test --features gpu`
-  **162 / 11** (one new butterfly test); on the RTX 5060 Ti host with
+- Tests: `cargo test` **132 passed / 11 ignored**; `cargo test --features gpu`
+  **163 / 11** (one new half-rate upstream-oracle test); on the RTX 5060 Ti host with
   `gpu-cuda` all **8** real-GPU `cuda_*` tests pass serially
   (`-- --test-threads=1`), in both exact and opt-in dp4a modes.
   `cargo fmt --all -- --check` and
@@ -97,6 +97,32 @@ tests pass, including numeric parity tests for both 4 bpw and 8 bpw against the
 exact f32 host oracle; `compute-sanitizer --tool memcheck` reports 0 errors for
 the 8 bpw test. Local `cargo test` 131 / 11, `--features gpu` 162 / 11, fmt and
 clippy green. PTX validated with `ptxas -arch=sm_80` and `-arch=sm_120`.
+
+*27B validation and half-rate fix (2026-11-29):* the 27B mixed-bitrate MUL1
+checkpoint (`qwen3.8_27B_3bpw`, 64 layers, hidden 5120, nvh=48) produced
+garbage despite bit-exact 5 bpw dequant. A per-layer activation dump compared
+with upstream ExLlamaV3 1.6.7 (installed in a scratch venv on the GPU host)
+localized the divergence to the MLP projections, which use **2.5 bpw
+half-rate** tiles. Root cause: our half-rate window end was
+`g*bpb + q*KA + ceil(q/2)`, missing the `KA` term for position i itself;
+upstream's `frac_s` is `g*bpb + (q+1)*KA + ceil(q/2)`. Fixed in
+`exl3::unpack_tile_impl`, `exl3::packed_dot_host_impl` and both hand-written
+packed PTX kernels, with a regression test pinned to upstream's
+`unpack_trellis_frac` output for a real 2.5 bpw tile. After the fix the 27B
+raw completion matches upstream **exactly** (`" Paris.\nThe capital of
+Germany is Berlin.\nThe capital of Italy is"`). 27B decode is ~2.4 tok/s at
+12.6 GiB quantized-linear VRAM; most of its linears are 5/6 bpw or half-rate
+and still use the exact hand-written kernel (upstream GEMV has no such
+instances, and its HALF instances are not vendored). Throughput on the other
+models is unchanged (4 bpw ~38, 8 bpw ~35, 9B 3.5 bpw ~17.8 tok/s); local
+tests are now 132 / 163 and all 8 real-GPU tests pass.
+
+*CFG1 A/B (2026-11-28):* both upstream launch geometries are now instantiated
+from the vendored header. The default shape heuristic keeps the narrow CFG0 for
+these 2B models (`n < 8192`); forcing CFG1 with `EXLLAMA_PACKED_GEMV_CFG=1` is
+slower on them (4 bpw median 37.1 vs 39.8 tok/s, 8 bpw 35.5 vs 36.3) and
+changes the 4 bpw greedy SHA, so wide is not enabled by default. Both geometries
+pass the real-GPU parity tests against the exact f32 host oracle.
 
 *Recommendation:* packed mode is now interactive at both available bitrates
 (~39 tok/s at 4 bpw, ~36 at 8 bpw, ~2/3 of f16) with about 1/3 of the f16

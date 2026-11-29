@@ -20,10 +20,12 @@ for three clearly marked exllama.rs local patches:
 3. `exl3_kernel_map.cuh` and `util.cuh` are trimmed to the declarations the
    kernel needs (the originals contain PyTorch host plumbing).
 
-`exl3_gemv_ptx.cu` only instantiates the template variants exllama.rs uses and
-is compiled by hand with nvcc to produce the committed PTX at
-`src/exllamav3_gemv.ptx`. Candle loads that PTX with its custom-function
-loader, so normal builds do not need nvcc.
+`exl3_gemv_ptx.cu` only instantiates the template variants exllama.rs uses
+(both CFG 0 "narrow" and CFG 1 "wide" geometries) and is compiled by hand with
+nvcc to produce the committed PTX at `src/exllamav3_gemv.ptx`. Candle loads
+that PTX with its custom-function loader, so normal builds do not need nvcc.
+`EXLLAMA_PACKED_GEMV_CFG=0|1` forces a geometry for A/B testing; otherwise
+upstream's shape heuristic is used (wide only for large-n/small-k shapes).
 
 To regenerate the PTX on a CUDA host (MSVC x64 `cl.exe` must be first on `PATH`):
 
