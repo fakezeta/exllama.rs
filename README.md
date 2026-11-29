@@ -89,10 +89,13 @@ mode; use `--gpu-weight-mode` instead:
 
 For `mul1` bitrates with no GEMV instances — integer 5/6 and the half-integer
 1.5/2.5/3.5 — the default path is upstream's regular GEMM kernel (also vendored
-under `third_party/exllamav3/`, PTX at `src/exllamav3_gemm.ptx`). On a 27B
-mixed-bitrate 3 bpw checkpoint this raised decode from ~2.5 to ~11.7 tok/s with
-the same greedy output. `EXLLAMA_PACKED_EXACT=1` still selects the hand-written
-exact kernel for all bitrates.
+under `third_party/exllamav3/`, PTX at `src/exllamav3_gemm.ptx`). An
+upstream-style autotuner times compatible shapes × grid sizes once per shape
+key and caches the fastest; on a 27B mixed-bitrate 3 bpw checkpoint this raised
+decode from ~2.5 to **~16.3 tok/s** with the same greedy output. Experimental
+`EXLLAMA_PACKED_F16=1` uses upstream's fp16-output instances but converts back
+to f32 for this forward, measuring ~16.2 tok/s — not worth enabling.
+`EXLLAMA_PACKED_EXACT=1` still selects the hand-written exact kernel.
 
 For `mul1` codebook checkpoints, `EXLLAMA_PACKED_INT8=1` additionally enables
 upstream's fused INT8-activation GEMV: the kernel quantizes the activations on

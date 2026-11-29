@@ -164,14 +164,17 @@ upstream's regular GEMM kernel (`exl3_gemm_kernel.cuh`, `exl3_gemm_inner.cuh`,
 with the four decode (m==1) shapes for integer 5/6 and half 1.5/2.5/3.5 (mul1,
 fp32 output). `src/fused.rs` mirrors upstream's shape/smem selection and keeps
 one zeroed lock buffer per device; `src/gpu.rs` makes it the default for those
-bitrates — INT8 stays opt-in and takes priority where enabled. Two local
-patches are documented in `third_party/exllamav3/README.md` (the smem macro
-under MSVC and the reduced instance set). 3-run medians on `qwen3.8_27B_3bpw`:
-**11.71 tok/s** (11.61–11.73) with SHA `F82BE1A392DDDD38`, identical to
-upstream — versus ~2.45 tok/s with the previous exact fallback and ~19.55 for
-upstream fp16. The real-GPU test `cuda_exllamav3_gemm_matches_host_reference`
-checks 5 bpw, 2.5 bpw and an lm_head-shaped (n=248320) tile against the exact
-f32 oracle. Tests: 132 / 163 / 11 real-GPU (185 on the CUDA host).
+bitrates — INT8 stays opt-in and takes priority where enabled. An upstream-style
+autotuner now times compatible shapes × grid sizes with cudarc events and
+caches the winner per shape key (no new device code). Two local patches are
+documented in `third_party/exllamav3/README.md` (the smem macro under MSVC and
+the reduced instance set). 3-run medians on `qwen3.8_27B_3bpw`: **16.33 tok/s**
+(16.32–16.34) with SHA `F82BE1A392DDDD38`, identical to upstream — versus
+~2.45 tok/s with the previous exact fallback, 11.71 tok/s with the static shape
+heuristic and ~19.55 for upstream fp16. The real-GPU test
+`cuda_exllamav3_gemm_matches_host_reference` checks 5 bpw, 2.5 bpw and an
+lm_head-shaped (n=248320) tile against the exact f32 oracle. Tests: 132 / 163 /
+11 real-GPU (185 on the CUDA host).
 
 *CFG1 A/B (2026-11-28):* both upstream launch geometries are now instantiated
 from the vendored header. The default shape heuristic keeps the narrow CFG0 for
@@ -282,13 +285,20 @@ the same greedy output as upstream, or a documented hard ceiling with reasons.
 vs the coop baseline — just under the 15 tok/s target, ~3x the old INT8 number
 and ~74% of upstream's fp16 19.55 tok/s.
 
-*Status (upstream GEMM default):* **11.71 tok/s** (3-run median, unchanged
-SHA) on the same 27B checkpoint — ~4.8x the old exact fallback. The 5/6 and
-half-rate kernel-coverage gap is closed; the remaining ~40% difference to
-upstream's fp16 figure is upstream's autotuner/multi-row shapes and the INT8
-path is faster still (14.36 tok/s when opted in). Acceptance criterion is met
-in substance (same greedy output, >= 11 tok/s) but not at the literal 15 tok/s
-number; no further kernel work is planned here.
+*Status (upstream GEMM default + autotuner):* **16.33 tok/s** (3-run median,
+unchanged SHA `F82BE1A392DDDD38`) on the same 27B checkpoint — ~6.7x the old
+exact fallback and ~84% of upstream fp16's 19.55 tok/s. The autotuner (upstream
+algorithm, reimplemented in `src/fused.rs` with cudarc events) times compatible
+shapes × grid sizes once per shape key and caches the winner; no new device
+code was needed. The 5/6 and half-rate coverage gap is closed and the >= 15
+tok/s acceptance target is met with identical output.
+
+*fp16-output experiment (unreleased):* `EXLLAMA_PACKED_F16=1` instantiates and
+uses upstream's `c_fp32=false` GEMM variants and converts the f16 output back to
+f32 for our f32 forward. 3-run median 16.24 tok/s (vs 16.33 with fp32 output),
+same SHA — the narrower output write is cancelled by the extra f16→f32 pass.
+Left opt-in and documented as not worth enabling; matching upstream's fp16
+throughput would require an f16 activation lane across the whole forward.
 
 ### Priority 1 — Batched / continuous inference across requests
 `--instances N` overlaps non-matmul work but matmuls are not batched across

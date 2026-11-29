@@ -71,7 +71,14 @@ Two clearly marked local patches apply to the GEMM headers:
    into a four-argument macro, which MSVC expands into an invalid eight-argument
    call.
 2. `exl3_gemm_ptx.cu` only instantiates the templates exllama.rs launches
-   (fp32 output, mul1); no device code was changed.
+   (mul1, four decode shapes, fp32 output plus experimental fp16 output);
+   no device code was changed.
+
+`src/fused.rs` reimplements upstream's `CoopKernelAutotuner` on the host:
+compatible shapes × grid sizes are timed once per shape key with cudarc events
+and the fastest config is cached. No torch/disk cache is used. The fp16-output
+instances are opt-in via `EXLLAMA_PACKED_F16=1` and measured slower than fp32
+output for our f32 forward (16.24 vs 16.33 tok/s on 27B).
 
 Do not otherwise edit the vendored headers; upstream fixes should be pulled in
 as a versioned update with a new commit SHA recorded here.

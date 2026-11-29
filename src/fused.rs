@@ -5241,12 +5241,32 @@ const GEMM_LOCK_INTS: usize = 1024 * 1024 + 2 * 1024 + 66;
 const GEMM_SMEM_MAX: usize = 90 * 1024;
 
 #[cfg(feature = "gpu-cuda")]
-fn exllama_gemm_entry(bits: usize, half: bool, shape: usize) -> String {
+enum GemmOut<'a> {
+    F32(&'a candle_core::cuda_backend::cudarc::driver::CudaSlice<f32>),
+    F16(&'a candle_core::cuda_backend::cudarc::driver::CudaSlice<f16>),
+}
+
+// Lets one launch closure serve both the fp32- and fp16-output instances.
+#[cfg(feature = "gpu-cuda")]
+unsafe impl<'a, 'b: 'a> candle_core::cuda_backend::cudarc::driver::PushKernelArg<&'b GemmOut<'b>>
+    for candle_core::cuda_backend::cudarc::driver::LaunchArgs<'a>
+{
+    fn arg(&mut self, arg: &'b GemmOut<'b>) -> &mut Self {
+        match arg {
+            GemmOut::F32(s) => self.arg(*s),
+            GemmOut::F16(s) => self.arg(*s),
+        }
+    }
+}
+
+#[cfg(feature = "gpu-cuda")]
+fn exllama_gemm_entry(bits: usize, half: bool, shape: usize, c_fp32: bool) -> String {
     let (m, k, n, sh, fr, _) = GEMM_SHAPES[shape - 1];
     format!(
-        "_Z16exl3_gemm_kernelILi{}ELb{}ELb1ELi2ELi{}ELi{}ELi{}ELi{}ELi{}EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        "_Z16exl3_gemm_kernelILi{}ELb{}ELb{}ELi2ELi{}ELi{}ELi{}ELi{}ELi{}EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
         bits,
         if half { 1 } else { 0 },
+        if c_fp32 { 1 } else { 0 },
         m,
         k,
         n,
@@ -5269,9 +5289,16 @@ fn gemm_smem_bytes(shape: usize, bits: usize, half: bool) -> usize {
     sh * (2 * sh_a + 2 * sh_b) + 4 * sh_c
 }
 
-/// Mirror of upstream's Blackwell shape selector for m == 1, then pick the
-/// first compatible shape (tile divisibility and shared-memory budget).
-fn exllama_gemm_shape(k: usize, n: usize, sel_bits: usize, bits: usize, half: bool) -> usize {
+/// Mirror of upstream's Blackwell shape preference for m == 1, then list the
+/// compatible shapes (tile divisibility and shared-memory budget), preferred
+/// first. Also used as the candidate list for the autotuner.
+fn gemm_candidate_shapes(
+    k: usize,
+    n: usize,
+    sel_bits: usize,
+    bits: usize,
+    half: bool,
+) -> Vec<usize> {
     let preferred = if n.is_multiple_of(256) && n <= 4096 {
         if k > 8192 && sel_bits >= 3 {
             3
@@ -5287,16 +5314,46 @@ fn exllama_gemm_shape(k: usize, n: usize, sel_bits: usize, bits: usize, half: bo
     };
     let mut order = vec![preferred];
     order.extend([1usize, 2, 3, 4].into_iter().filter(|s| *s != preferred));
-    for s in order {
+    order.retain(|s| {
         let (_, tk, tn, _, _, _) = GEMM_SHAPES[s - 1];
-        if k.is_multiple_of(tk)
+        k.is_multiple_of(tk)
             && n.is_multiple_of(tn)
-            && gemm_smem_bytes(s, bits, half) <= GEMM_SMEM_MAX
-        {
-            return s;
-        }
-    }
-    2
+            && gemm_smem_bytes(*s, bits, half) <= GEMM_SMEM_MAX
+    });
+    order
+}
+
+fn exllama_gemm_shape(k: usize, n: usize, sel_bits: usize, bits: usize, half: bool) -> usize {
+    gemm_candidate_shapes(k, n, sel_bits, bits, half)
+        .first()
+        .copied()
+        .unwrap_or(2)
+}
+
+/// Grid sizes tried by the autotuner: powers of two up to the maximum, plus
+/// the maximum itself (upstream also probes intermediate concurrency values).
+fn gemm_grid_candidates(max: usize) -> Vec<usize> {
+    let mut grids: Vec<usize> = (0..)
+        .map(|i| 1usize << i)
+        .take_while(|g| *g < max)
+        .collect();
+    grids.push(max);
+    grids.sort_unstable();
+    grids.dedup();
+    grids
+}
+
+/// Cache key mirroring the inputs of upstream's `gemm_autotune_hash` (cb=2 and
+/// fp32 output are fixed for our instances).
+#[cfg(feature = "gpu-cuda")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct GemmTuneKey {
+    k: usize,
+    n: usize,
+    bits: usize,
+    half: bool,
+    c_fp32: bool,
+    sms: usize,
 }
 
 /// True when an upstream GEMM instance exists for this layout.
@@ -5319,6 +5376,8 @@ struct FusedExllamaGemm {
     svh_f16: Tensor,
     layout: PackedLayout,
     shape: usize,
+    /// Experimental fp16-output instance (EXLLAMA_PACKED_F16=1).
+    f16_out: bool,
 }
 
 impl CustomOp2 for FusedExllamaGemm {
@@ -5366,35 +5425,6 @@ impl CustomOp2 for FusedExllamaGemm {
         };
         let svh = vc.as_cuda_slice::<f16>()?;
 
-        let entry = exllama_gemm_entry(bits, half, self.shape);
-        let (_, tk, tn, _, _, block_dim) = GEMM_SHAPES[self.shape - 1];
-        let grid = ((k / tk) * (n / tn)).min(cuda_num_sms()).max(1);
-        let smem = gemm_smem_bytes(self.shape, bits, half);
-        let func = s1.device.get_or_load_custom_func(
-            &entry,
-            "exllama_exllamav3_gemm",
-            EXLLAMAV3_GEMM_PTX,
-        )?;
-        // Upper bound over the four shapes; set once per distinct CUfunction.
-        static ATTR: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-            OnceLock::new();
-        let attrs = ATTR.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-        {
-            let mut set = attrs
-                .lock()
-                .map_err(|e| candle_core::Error::Msg(format!("gemm attr lock poisoned: {e}")))?;
-            if set.insert(entry.clone()) {
-                let _ = func.set_attribute(
-                    sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    GEMM_SMEM_MAX as i32,
-                );
-                let _ = func.set_attribute(
-                    sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
-                    100,
-                );
-            }
-        }
-
         // The GEMM's k-slice barrier counters must start at zero and are reset
         // by the last block of each column. Keep one zeroed buffer per device.
         static LOCKS: OnceLock<
@@ -5409,40 +5439,191 @@ impl CustomOp2 for FusedExllamaGemm {
         let mut guard = map
             .lock()
             .map_err(|e| candle_core::Error::Msg(format!("gemm locks lock poisoned: {e}")))?;
-        let key = format!("{:?}", s1.device.id());
-        let locks = match guard.entry(key) {
+        let locks = match guard.entry(format!("{:?}", s1.device.id())) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(s1.device.alloc_zeros::<u32>(GEMM_LOCK_INTS)?)
             }
         };
-
         let a_had = unsafe { s1.device.alloc::<u16>(k)? };
-        let out = unsafe { s1.device.alloc::<f32>(n)? };
+        let out_f32 = if self.f16_out {
+            None
+        } else {
+            Some(unsafe { s1.device.alloc::<f32>(n)? })
+        };
+        let out_f16 = if self.f16_out {
+            Some(unsafe { s1.device.alloc::<f16>(n)? })
+        } else {
+            None
+        };
+        let out = if let Some(o) = out_f16.as_ref() {
+            GemmOut::F16(o)
+        } else {
+            GemmOut::F32(out_f32.as_ref().unwrap())
+        };
         let m = 1i32;
         let (ki, ni) = (k as i32, n as i32);
-        let mut args = func.builder();
-        args.arg(x)
-            .arg(words)
-            .arg(&out)
-            .arg(&m)
-            .arg(&ki)
-            .arg(&ni)
-            .arg(&*locks)
-            .arg(suh)
-            .arg(&a_had)
-            .arg(svh);
-        let cfg = LaunchConfig {
-            grid_dim: (grid as u32, 1, 1),
-            block_dim: (block_dim as u32, 1, 1),
-            shared_mem_bytes: smem as u32,
+        let sms = cuda_num_sms();
+
+        // Max dynamic smem + carveout, set once per distinct CUfunction.
+        static ATTR: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+            OnceLock::new();
+        let attrs = ATTR.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+        // One launch closure reused by tuning and production. `record` makes
+        // cudarc return start/end events for the launch (used only by tuning).
+        let launch = |shape: usize,
+                      grid: usize,
+                      record: bool|
+         -> candle_core::Result<
+            Option<(
+                candle_core::cuda_backend::cudarc::driver::CudaEvent,
+                candle_core::cuda_backend::cudarc::driver::CudaEvent,
+            )>,
+        > {
+            let entry = exllama_gemm_entry(bits, half, shape, !self.f16_out);
+            let func = s1.device.get_or_load_custom_func(
+                &entry,
+                "exllama_exllamav3_gemm",
+                EXLLAMAV3_GEMM_PTX,
+            )?;
+            {
+                let mut set = attrs.lock().map_err(|e| {
+                    candle_core::Error::Msg(format!("gemm attr lock poisoned: {e}"))
+                })?;
+                if set.insert(entry) {
+                    let _ = func.set_attribute(
+                        sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                        GEMM_SMEM_MAX as i32,
+                    );
+                    let _ = func.set_attribute(
+                        sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                        100,
+                    );
+                }
+            }
+            let (_, _, _, _, _, block_dim) = GEMM_SHAPES[shape - 1];
+            let cfg = LaunchConfig {
+                grid_dim: (grid as u32, 1, 1),
+                block_dim: (block_dim as u32, 1, 1),
+                shared_mem_bytes: gemm_smem_bytes(shape, bits, half) as u32,
+            };
+            let mut args = func.builder();
+            args.arg(x)
+                .arg(words)
+                .arg(&out)
+                .arg(&m)
+                .arg(&ki)
+                .arg(&ni)
+                .arg(&*locks)
+                .arg(suh)
+                .arg(&a_had)
+                .arg(svh);
+            if record {
+                args.record_kernel_launch(sys::CUevent_flags::CU_EVENT_DEFAULT);
+            }
+            unsafe { args.launch_cooperative(cfg) }
+                .map_err(|e| candle_core::Error::Cuda(Box::new(e)))
         };
-        unsafe { args.launch_cooperative(cfg) }
-            .map_err(|e| candle_core::Error::Cuda(Box::new(e)))?;
-        Ok((
-            candle_core::CudaStorage::wrap_cuda_slice(out, s1.device.clone()),
-            (n,).into(),
-        ))
+
+        // Upstream-style autotune: time compatible shapes × grids once per
+        // (k, n, bitrate, sms) key and cache the fastest. No new device code.
+        static TUNE: OnceLock<
+            std::sync::Mutex<std::collections::HashMap<GemmTuneKey, (usize, usize)>>,
+        > = OnceLock::new();
+        let tune_map = TUNE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let tune_key = GemmTuneKey {
+            k,
+            n,
+            bits,
+            half,
+            c_fp32: !self.f16_out,
+            sms,
+        };
+        let tuned = tune_map
+            .lock()
+            .map_err(|e| candle_core::Error::Msg(format!("gemm tune lock poisoned: {e}")))?
+            .get(&tune_key)
+            .copied();
+        let (shape, grid) = if let Some(t) = tuned {
+            t
+        } else {
+            let mut best: Option<(f32, usize, usize)> = None;
+            let sel_bits = bits + if half { 1 } else { 0 };
+            for shape in gemm_candidate_shapes(k, n, sel_bits, bits, half) {
+                let (_, tk, tn, _, _, _) = GEMM_SHAPES[shape - 1];
+                let max_grid = ((k / tk) * (n / tn)).min(sms).max(1);
+                for grid in gemm_grid_candidates(max_grid) {
+                    if launch(shape, grid, false).is_err() {
+                        continue; // cooperative grid not resident
+                    }
+                    let mut sample = None;
+                    for _ in 0..2 {
+                        let repeats = 3usize;
+                        let mut start = None;
+                        let mut end = None;
+                        let mut ok = true;
+                        for rep in 0..repeats {
+                            match launch(shape, grid, rep == 0 || rep + 1 == repeats) {
+                                Ok(Some((s, e))) => {
+                                    if rep == 0 {
+                                        start = Some(s);
+                                    }
+                                    end = Some(e);
+                                }
+                                Ok(None) => {}
+                                Err(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                        if let (Some(s), Some(e)) = (start, end) {
+                            if let Ok(ms) = s.elapsed_ms(&e) {
+                                let per = ms / repeats as f32;
+                                sample = Some(sample.map_or(per, |v: f32| v.min(per)));
+                            }
+                        }
+                    }
+                    if let Some(ms) = sample {
+                        if best.is_none_or(|(b, _, _)| ms < b) {
+                            best = Some((ms, shape, grid));
+                        }
+                    }
+                }
+            }
+            let chosen = best.map(|(_, s, g)| (s, g)).unwrap_or_else(|| {
+                let s = exllama_gemm_shape(k, n, sel_bits, bits, half);
+                let (_, tk, tn, _, _, _) = GEMM_SHAPES[s - 1];
+                (s, ((k / tk) * (n / tn)).min(sms).max(1))
+            });
+            tune_map
+                .lock()
+                .map_err(|e| candle_core::Error::Msg(format!("gemm tune lock poisoned: {e}")))?
+                .insert(tune_key, chosen);
+            chosen
+        };
+        launch(shape, grid, false)?;
+        if self.f16_out {
+            Ok((
+                candle_core::CudaStorage::wrap_cuda_slice(
+                    out_f16.ok_or_else(|| candle_core::Error::Msg("no f16 output".into()))?,
+                    s1.device.clone(),
+                ),
+                (n,).into(),
+            ))
+        } else {
+            Ok((
+                candle_core::CudaStorage::wrap_cuda_slice(
+                    out_f32.ok_or_else(|| candle_core::Error::Msg("no f32 output".into()))?,
+                    s1.device.clone(),
+                ),
+                (n,).into(),
+            ))
+        }
     }
 }
 
@@ -5464,15 +5645,23 @@ pub(crate) fn exllama_gemm(
         layout.k_bits_int,
         layout.k_half,
     );
+    static F16: OnceLock<bool> = OnceLock::new();
+    let f16_out = *F16.get_or_init(|| std::env::var_os("EXLLAMA_PACKED_F16").is_some());
     let op = FusedExllamaGemm {
         suh_f16: suh_f16.clone(),
         svh_f16: svh_f16.clone(),
         layout,
         shape,
+        f16_out,
     };
-    trellis
+    let out = trellis
         .apply_op2_no_bwd(&xh, &op)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if f16_out {
+        out.to_dtype(DType::F32).map_err(|e| e.to_string())
+    } else {
+        Ok(out)
+    }
 }
 
 /// Real-GPU check for the INT8 GEMV against the exact f32 host oracle.

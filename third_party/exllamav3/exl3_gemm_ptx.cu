@@ -24,7 +24,13 @@ namespace cg = cooperative_groups;
     p = (void*) exl3_gemm_kernel<6, false, true, 2, M, K, N, SH, FR>;    \
     p = (void*) exl3_gemm_kernel<1, true, true, 2, M, K, N, SH, FR>;     \
     p = (void*) exl3_gemm_kernel<2, true, true, 2, M, K, N, SH, FR>;     \
-    p = (void*) exl3_gemm_kernel<3, true, true, 2, M, K, N, SH, FR>;
+    p = (void*) exl3_gemm_kernel<3, true, true, 2, M, K, N, SH, FR>;     \
+    /* fp16-output variants (experimental EXLLAMA_PACKED_F16 path) */    \
+    p = (void*) exl3_gemm_kernel<5, false, false, 2, M, K, N, SH, FR>;   \
+    p = (void*) exl3_gemm_kernel<6, false, false, 2, M, K, N, SH, FR>;   \
+    p = (void*) exl3_gemm_kernel<1, true, false, 2, M, K, N, SH, FR>;    \
+    p = (void*) exl3_gemm_kernel<2, true, false, 2, M, K, N, SH, FR>;    \
+    p = (void*) exl3_gemm_kernel<3, true, false, 2, M, K, N, SH, FR>;
 
 __device__ void* all_gemm_instances()
 {
