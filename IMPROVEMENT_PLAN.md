@@ -138,8 +138,9 @@ pass the real-GPU parity tests against the exact f32 host oracle.
 *Recommendation:* packed mode is now interactive at both available bitrates
 (~39 tok/s at 4 bpw, ~36 at 8 bpw, ~2/3 of f16) with about 1/3 of the f16
 quantized-linear VRAM and unchanged 32-token greedy output. No hard target was
-set; the measured ceiling is reported above. 6/2 bpw and 27B checkpoints were
-not available on the host.
+set; the measured ceiling is reported above. 6/2 bpw checkpoints were not
+available on the host; the 27B mixed-bitrate MUL1 checkpoint is now available
+and is covered in Priority 0a below.
 
 *Historical status (2026-11-27, before vendoring):* a repeatable A/B harness
 (`ab.ps1` on the GPU host) now records decode tok/s, quantized-linear MiB,
@@ -196,8 +197,42 @@ real-GPU `cuda_*` tests pass serially in both exact and dp4a modes).
 
 *Remaining work if Priority 0 is reopened:* fix the warp-parallel dequant
 reduction deterministically (a two-kernel partial-write + reduction was also
-attempted), then revisit dp4a with a cheaper int8 pack path. 6/2 bpw and 27B
-checkpoints were not available on the host.
+attempted), then revisit dp4a with a cheaper int8 pack path. 6/2 bpw
+checkpoints were not available on the host; see Priority 0a for the 27B gap.
+
+### Priority 0a — Close the 27B throughput gap to upstream fp16 (2026-11-29 A/B)
+
+Upstream exllamav3 1.6.7 was installed in a scratch venv on the GPU host and
+compared directly against our server on `qwen3.8_27B_3bpw` (64 layers, hidden
+5120, mixed 2.5/3.5/4/5/6 bpw MUL1). Prompt `"The capital of France is"`,
+greedy, 64 new tokens, 3 runs each; decode tok/s measured from first to last
+token (load/prefill excluded). All configurations produced the **same** output
+(SHA `B0FF20F2404E61E3`), so speeds are directly comparable.
+
+| Configuration | median decode tok/s |
+|---|---|
+| Our server, default packed | 2.45 |
+| Our server, `EXLLAMA_PACKED_INT8=1` | 4.82 |
+| Upstream `EXL3_INT8_GEMV=0` (fp16 path) | **19.55** |
+| Upstream `EXL3_INT8_GEMV=1` (residual INT8) | 4.54 |
+| Upstream `EXL3_INT8_GEMV=2` (plain INT8, its default) | 4.95 |
+
+*Findings:* our INT8 GEMV port matches upstream's own INT8 modes (we are
+marginally faster than upstream residual), confirming the kernel port is
+correct. The real gap is upstream's **fp16** path, ~4x faster than any packed
+configuration here: it uses optimized GEMM/GEMV kernels for all bitrates,
+whereas our packed mode falls back to the hand-written exact kernel for
+5/6/2.5/3.5 bpw. INT8 doubles our 27B throughput but only reaches upstream's
+INT8 ceiling, not its fp16 ceiling.
+
+*Future work:* port or instantiate upstream's remaining kernel coverage for
+these bitrates (regular GEMM inner, HALF GEMV instances, and/or the `sq` INT8
+path for large-n linears such as `lm_head`), then re-run this A/B. This is a
+kernel-coverage problem, not a correctness problem -- do not re-investigate
+the dequantizer for this checkpoint.
+
+*Acceptance:* our packed decode on the 27B checkpoint reaches >= 15 tok/s with
+the same greedy output as upstream, or a documented hard ceiling with reasons.
 
 ### Priority 1 — Batched / continuous inference across requests
 `--instances N` overlaps non-matmul work but matmuls are not batched across
@@ -224,5 +259,5 @@ packed-mode opt-in benchmark so regressions are measurable on a GPU host.
 ## Suggested execution order
 
 Work Priority 0 first (measure → fuse → `dp4a` if needed → 27B/low-bitrate
-validation), then 1, 2, 3. Update this file with results and re-prioritize after
+validation), then Priority 0a (close the 27B kernel-coverage gap), then 1, 2, 3. Update this file with results and re-prioritize after
 each measurement. No commit until the user explicitly approves.
