@@ -6,13 +6,12 @@ research and the *why* behind the code live in `AGENTS.md`. `TODO.md` tracks
 individual checked-off tasks; this file groups the remaining work into ordered
 priorities with acceptance criteria.
 
-> **Status (2026-11-29):** v0.8.1 — 8 bpw GEMV, half-rate dequant fix and
-> INT8 GEMV port released; plus the unreleased `sq` INT8 path for `lm_head`
-> and upstream GEMM as the default for 5/6 (and half) bpw (see Priority 0a).
+> **Status (2026-11-29):** v0.8.2 — upstream GEMM (5/6 and half bpw) with
+> autotuner and the `sq` INT8 path for `lm_head` released; see Priority 0a.
 
 ## Current state
 
-- Branch `main`, latest tag `v0.8.1`. The vendored ExLlamaV3 GEMV path described
+- Branch `main`, latest tag `v0.8.2`. The vendored ExLlamaV3 GEMV path described
   in Priority 0 below is included in this release.
 - Tests: `cargo test` **132 passed / 11 ignored**; `cargo test --features gpu`
   **163 / 11** (upstream-oracle tests); on the RTX 5060 Ti host with
@@ -129,7 +128,7 @@ upstream; `lm_head` (n=248320) stays on the exact/fp16 path because the
 cooperative instance cannot be resident at that width. All other models are
 unchanged (int8 is opt-in). Tests: 132 / 163 / 9 real-GPU.
 
-*Per-slice-scale ("sq") INT8 GEMV (unreleased):* upstream's `sq` kernel is a
+*Per-slice-scale ("sq") INT8 GEMV (v0.8.2):* upstream's `sq` kernel is a
 regular launch (no `grid.sync()`), using per-slice activation scales, exclusive
 partial writes and self-resetting completion counters. It is now vendored as 9
 M=1 / fp32-output / residual instances (K=1..6 integer, 1.5/2.5/3.5 half) in
@@ -158,7 +157,7 @@ request now fails outright at `lm_head` with
 `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`, matching the long-standing note
 (the earlier 4.82 tok/s figure used the exact kernel there).
 
-*Upstream GEMM as the default for 5/6 bpw (unreleased, 2026-11-29):* vendored
+*Upstream GEMM as the default for 5/6 bpw (v0.8.2, 2026-11-29):* vendored
 upstream's regular GEMM kernel (`exl3_gemm_kernel.cuh`, `exl3_gemm_inner.cuh`,
 `exl3_devctx.cuh`, the full `exl3_kernel_map.cuh`; PTX `src/exllamav3_gemm.ptx`)
 with the four decode (m==1) shapes for integer 5/6 and half 1.5/2.5/3.5 (mul1,
@@ -293,7 +292,7 @@ shapes × grid sizes once per shape key and caches the winner; no new device
 code was needed. The 5/6 and half-rate coverage gap is closed and the >= 15
 tok/s acceptance target is met with identical output.
 
-*fp16-output experiment (unreleased):* `EXLLAMA_PACKED_F16=1` instantiates and
+*fp16-output experiment (v0.8.2):* `EXLLAMA_PACKED_F16=1` instantiates and
 uses upstream's `c_fp32=false` GEMM variants and converts the f16 output back to
 f32 for our f32 forward. 3-run median 16.24 tok/s (vs 16.33 with fp32 output),
 same SHA — the narrower output write is cancelled by the extra f16→f32 pass.
