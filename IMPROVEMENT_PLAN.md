@@ -6,12 +6,12 @@ research and the *why* behind the code live in `AGENTS.md`. `TODO.md` tracks
 individual checked-off tasks; this file groups the remaining work into ordered
 priorities with acceptance criteria.
 
-> **Status (2026-11-29):** v0.8.0 + uncommitted 8 bpw GEMV, half-rate dequant
-> fix and INT8 GEMV port (see Priority 0).
+> **Status (2026-11-29):** v0.8.1 — 8 bpw GEMV, half-rate dequant fix and
+> INT8 GEMV port released (see Priority 0).
 
 ## Current state
 
-- Branch `main`, latest tag `v0.8.0`. The vendored ExLlamaV3 GEMV path described
+- Branch `main`, latest tag `v0.8.1`. The vendored ExLlamaV3 GEMV path described
   in Priority 0 below is included in this release.
 - Tests: `cargo test` **132 passed / 11 ignored**; `cargo test --features gpu`
   **163 / 11** (upstream-oracle tests); on the RTX 5060 Ti host with
@@ -70,7 +70,7 @@ priorities with acceptance criteria.
 
 ### Priority 0 — Make packed GPU mode fast enough to be useful — CEILING REPORTED 2026-11-28
 
-*Status (2026-11-28, uncommitted after v0.8.0):* the vendored ExLlamaV3 GEMV
+*Status (v0.8.1):* the vendored ExLlamaV3 GEMV
 now covers all available bitrates. `third_party/exllamav3/` contains the
 MIT-licensed device headers from `turboderp-org/exllamav3` (commit
 `8c593e4e5c88da76a4aaf8f1b1838bb7c1fce4e0`), compiled once to
