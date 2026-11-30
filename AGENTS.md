@@ -32,8 +32,13 @@ cargo fmt --all
 cargo clippy --all-targets -- -D warnings   # must pass (CI enforces)
 ```
 
-### Current state (v0.8.2)
-Version `0.8.2`, tag `v0.8.2`. For `--gpu-weight-mode packed`, the per-linear
+### Current state (v0.9.0)
+Version `0.9.0`, tag `v0.9.0`. `src/server.rs` (3,991 lines) was split into
+`params.rs` (request parsing/validation), `engine.rs` (inference engine,
+prefill snapshots, sampling), `api.rs` (HTTP handlers + SSE chunk/tool-call
+streaming), `sse.rs` (shared chunk writer) and `testutil.rs` (test fixtures);
+the crate-level `#![allow(dead_code)]` is gone and dead code is removed per
+item. For `--gpu-weight-mode packed`, the per-linear
 dispatch order is: `EXLLAMA_PACKED_EXACT=1` → hand-written exact kernel;
 `EXLLAMA_PACKED_INT8=1` → upstream INT8 GEMV (`sq` regular launch by default,
 `EXLLAMA_PACKED_INT8_SQ=0` forces coop); upstream vendored GEMV for 2/3/4/8 bpw
@@ -69,8 +74,8 @@ Defaults: context 4096, port 8080, host 0.0.0.0, max-tokens 512, threads = all C
 |--------|------|---------|
 | GET | `/v1/models` / `/models` | `models_json()` in main.rs |
 | GET | `/health` / `/` | static `{"status":"ok"}` |
-| POST | `/v1/chat/completions` | `server::handle_chat` |
-| POST | `/v1/completions` | `server::handle_completions` |
+| POST | `/v1/chat/completions` | `api::handle_chat` |
+| POST | `/v1/completions` | `api::handle_completions` |
 | OPTIONS | any | 204 (CORS preflight) |
 
 ### API parameters (chat & completions)
@@ -85,10 +90,10 @@ Defaults: context 4096, port 8080, host 0.0.0.0, max-tokens 512, threads = all C
 - `main()` — loads `Model`, `Tokenizer`, builds `Engine`, wraps in `Arc`, binds `TcpListener`, calls `http::serve`.
 - `route()` — dispatches HTTP requests (see table above).
 - `models_json()` — builds `/v1/models` response.
-- Has `#![allow(dead_code)]` at crate root (intentional unused helpers).
+- No `#![allow(dead_code)]` at crate root — dead code is removed per item or gated with `#[cfg(test)]`/`#[cfg(feature = "gpu-cuda")]`; a few CUDA-launch-only fields carry a targeted `#[allow(dead_code)]` with a justification comment.
 
 ### `src/http.rs` — Minimal HTTP/1.1 server
-- `Request { method, path, headers, body }` — parsed by `read_request()` (64 KiB header cap, 8 MiB body cap, rejects duplicate/invalid Content-Length).
+- `Request { method, path, body }` — parsed by `read_request()` (64 KiB header cap, 8 MiB body cap, rejects duplicate/invalid Content-Length); the handler never needs raw header values.
 - `respond()` — writes a complete response with Content-Length and CORS headers; 429 maps to "Too Many Requests" for admission backpressure.
 - `Streamer` — chunked SSE writer with `Cache-Control: no-cache`; `write_chunk()` returns false on a broken connection so generation aborts; `end(&mut self)` writes `0\r\n\r\n` (takes `&mut self` so callers sharing the stream with generation callbacks can still finish it).
 - `serve(listener, handler)` — accept loop; one OS thread per connection (capped at 64), 600 s read/write timeouts. Handler signature: `Fn(TcpStream, Request)` (takes ownership of the stream).
@@ -97,7 +102,7 @@ Defaults: context 4096, port 8080, host 0.0.0.0, max-tokens 512, threads = all C
 ### `src/json.rs` — JSON parser/serializer
 - `Json` enum: `Null, Bool(bool), Num(f64), Str(String), Arr(Vec<Json>), Obj(Vec<(String, Json)>)` (no separate Float variant).
 - Free function `json::parse(&str) -> Result<Json, String>` (NOT a method). Recursive-descent `Parser` handles strings with `\u` escapes, numbers, arrays, objects.
-- `Json` has `get`, `as_str`, `as_i64`, `as_usize`, `as_f64`, `as_bool`, `as_arr`, `as_obj`, `to_string()` (via `Display`).
+- `Json` has `get`, `as_str`, `as_i64`, `as_usize`, `as_f64`, `as_bool`, `as_arr`, `as_obj`, `is_null`, `to_string()` (via `Display`).
 - `Json::Obj` preserves insertion order (used for response field ordering).
 - `obj(&[(&str, Json)])` convenience constructor.
 
@@ -106,7 +111,7 @@ Defaults: context 4096, port 8080, host 0.0.0.0, max-tokens 512, threads = all C
 - `F16Matrix { rows, cols, data: Vec<u16> }` — fp16 embedding storage for **all** plain embeddings (tied and untied); `row_f32(row)` decodes one row on lookup, and `exl3::matmul_f16` decodes rows in parallel for a tied `lm_head`.
 - `matmul_t(x, x_rows, x_cols, w, y, nthreads)` — splits work over the persistent pool (over rows if many input rows, over output neurons otherwise).
 - `dot(a, b)` asserts equal lengths in every build (previously `min(a.len(), b.len())` silently hid shape bugs); `exl3::dot_f16` does the same.
-- **Rust 1.100 quirk:** `NonNull<f32>` and `*mut f32` are NOT `Send`. Workaround: `SharedPtr(*mut f32)` newtype with `unsafe impl Send`, `#[derive(Clone, Copy)]`, and a safe `write_at(offset, value)` method. Closures capture `SharedPtr` **by value** (Copy). Do not revert to raw pointers. Immutable inputs cross threads via `threadpool::SendSlice<T>`.
+- **Rust 1.100 quirk:** `NonNull<f32>` and `*mut f32` are NOT `Send`. Workaround: the canonical `pub(crate) SharedPtr(pub(crate) *mut f32)` newtype (in this file, imported by `exl3.rs`) with `unsafe impl Send`, `#[derive(Clone, Copy)]`, and safe `write_at`/`add_at` methods. Closures capture `SharedPtr` **by value** (Copy). Do not revert to raw pointers. Immutable inputs cross threads via `threadpool::SendSlice<T>`.
 
 ### `src/threadpool.rs` — Persistent worker pool
 - `init(threads)` spawns a fixed set of workers (called from `main` with `--threads`); `run(jobs)` dispatches `Box<dyn FnOnce() + Send>` jobs through std channels and waits on a `Barrier` before returning.
@@ -139,14 +144,14 @@ Defaults: context 4096, port 8080, host 0.0.0.0, max-tokens 512, threads = all C
 - **Load-time OOM from folding on device (fixed in v0.5.6):** v0.5.3–v0.5.5 folded W_hat with device matmuls; a vocab-sized `lm_head` (248320x1024 fp16 = 508 MB) needed several full-size device intermediates at once (~1.5 GB peak) and OOM'd on cards that already had ~2.9 GB in use by other processes. The fold now runs **on the host** in `exl3::fold_hadamards_host()` (using the existing f32 `hadamard_rows`/`hadamard_cols` butterflies) before `upload_device` uploads a single final `(n,k)` tensor — device transient memory for the fold is now zero. `gpu::fold_hadamards` remains as a device-side numeric reference (test-only now); `folded_q_matmul_matches_unfolded` checks both host and device folds against the unfolded path.
 - **Hadamard-fold dimension bug (fixed in v0.5.4):** v0.5.3's `fold_hadamards()` read W_hat's `(n, k)` dims backwards (`dim(0)` is `n`) and returned the transposed matrix. Square synthetic weights hid it, but every non-square quantized linear failed at load with `matmul: weight input dim 6144 does not match input length 1024` (e.g. a `(6144, 1024)` gate/up proj folded to `(1024, 6144)`). The fold is now `B = H_n @ W_hat @ H_k` with the `(n, k)` shape explicitly preserved; `folded_q_matmul_matches_unfolded` uses a **non-square** fixture and `fold_preserves_shape_for_non_square_weights` locks the shape for both `n > k` and `k > n`.
 - **CUDA matmul contiguity (fixed in v0.5.5):** candle's CUDA backend rejects `matmul` on strided views with `matmul is only supported for contiguous tensors ...`; the CPU backend happily accepts them, so CPU-device tests cannot catch it. The failing real-model case was `gqa_attention`'s `kmat.permute((1,0,2))` (shape `[2,2,256]`, stride `[256,512,1]`) against `qg.transpose(1,2)`. All runtime matmuls now go through `matmul_c()` in `gpu.rs`, which calls `.contiguous()` on both operands (a no-op for already-contiguous tensors); this includes batched GQA and both DeltaNet recurrences, plus `compute::gpu_matmul`'s `ws.t()` (the Hadamard fold no longer uses device matmul). Do **not** call `.matmul()` directly on the output of `permute`/`transpose`/`t` in GPU code — wrap it in `matmul_c` (or call `.contiguous()` explicitly).
-- **On-device sampling (fixed in v0.5.3):** the device path no longer copies the full vocabulary of logits to the host each token. `GpuRunner::sample()` applies logit processors (repetition/presence/frequency penalties, bias) on device from a small history tensor, then does greedy/temperature/top-k/top-p sampling and logprob extraction with candle ops. top-k uses repeated argmax and top-p a 32-step logit-threshold search (candle 0.11 has no `topk`/`sort`); its CDF is walked in token-id order — distributionally identical to the host's score-order walk, but a *fixed* uniform can pick a different token. One f32 uniform from the request RNG goes up per step; one tiny tensor (token id, its logprob, up to `top_logprobs` pairs) comes back. `GpuSnapshot` carries device logits so `n > 1` choices still share one prefill. `server::prepare_logits`/`sample` are `pub(crate)` so `device_sample_matches_host_greedy_and_softmax`, `device_sample_matches_host_top_k_and_top_p` and `device_logprobs_match_host` compare device vs host directly.
+- **On-device sampling (fixed in v0.5.3):** the device path no longer copies the full vocabulary of logits to the host each token. `GpuRunner::sample()` applies logit processors (repetition/presence/frequency penalties, bias) on device from a small history tensor, then does greedy/temperature/top-k/top-p sampling and logprob extraction with candle ops. top-k uses repeated argmax and top-p a 32-step logit-threshold search (candle 0.11 has no `topk`/`sort`); its CDF is walked in token-id order — distributionally identical to the host's score-order walk, but a *fixed* uniform can pick a different token. One f32 uniform from the request RNG goes up per step; one tiny tensor (token id, its logprob, up to `top_logprobs` pairs) comes back. `GpuSnapshot` carries device logits so `n > 1` choices still share one prefill. `engine::prepare_logits`/`sample` are `pub(crate)` so `device_sample_matches_host_greedy_and_softmax`, `device_sample_matches_host_top_k_and_top_p` and `device_logprobs_match_host` compare device vs host directly.
 - **Real OOM root cause — candle `cumsum` (fixed in v0.5.7):** the first-decode OOM on a 16 GB card came from `GpuRunner::sample()` calling `Tensor::cumsum(0)` on a `(vocab,)` tensor. Candle 0.11 implements `cumsum` as a matmul against an **upper-triangular `(n, n)` matrix** — at `vocab = 248320` that single temporary is ~246 GB. It failed instantly after prefill (no `[done]` line), with the GPU idle and flat VRAM, which is why earlier theories (load-time fold, top_k, context size) didn't fit. The inverse-CDF draw now runs on the host via `inverse_cdf()`: one ~1 MB D2H copy of the already top-k/top-p-filtered weights per token, no giant device allocation. `inverse_cdf_handles_full_vocab_size` locks it at the real vocab size. **Never call `Tensor::cumsum` on a vocabulary-sized tensor in candle 0.11.**
-- **OOM triage follow-ups (fixed in v0.5.6):** a deep allocation audit confirmed the steady-state device footprint of the 0.8B model is ~2.8 GB (matching the flat GPU-Z reading), so a 16 GB OOM cannot come from the model itself. A real-client log proved the failure came on the first decode/sample step (no `[done]`) from a stale `v0.5.5` binary (its `[gpu] weights uploaded` line lacks the MiB/config fields). Real risks addressed: (1) device-side fold at load — now folded on host; (2) `--context-size` is only clamped to 1e6, and full-context KV caches scale linearly (~11.7 GB at 1e6) — a warning is now printed above 8192; (3) `top_k` had no upper bound, so the device sampler's repeated-argmax loop could allocate one vocab-sized tensor per candidate — now capped at 1024 in `server::parse_params` and defensively in `GpuRunner::sample`. Freed CUDA memory stays in cudarc's stream-ordered pool (no trim/synchronize), so per-thread streams across HTTP connections can also strand reserved VRAM.
+- **OOM triage follow-ups (fixed in v0.5.6):** a deep allocation audit confirmed the steady-state device footprint of the 0.8B model is ~2.8 GB (matching the flat GPU-Z reading), so a 16 GB OOM cannot come from the model itself. A real-client log proved the failure came on the first decode/sample step (no `[done]`) from a stale `v0.5.5` binary (its `[gpu] weights uploaded` line lacks the MiB/config fields). Real risks addressed: (1) device-side fold at load — now folded on host; (2) `--context-size` is only clamped to 1e6, and full-context KV caches scale linearly (~11.7 GB at 1e6) — a warning is now printed above 8192; (3) `top_k` had no upper bound, so the device sampler's repeated-argmax loop could allocate one vocab-sized tensor per candidate — now capped at 1024 in `params::parse_params` and defensively in `GpuRunner::sample`. Freed CUDA memory stays in cudarc's stream-ordered pool (no trim/synchronize), so per-thread streams across HTTP connections can also strand reserved VRAM.
 - **Launch-count reduction (v0.6.0):** `suh`/`svh` are now baked into the folded weight on the host (`exl3::fold_hadamards_host`, in f32 before the single f16 rounding), so `q_matmul` is a bare GEMV and `qhat` stores one tensor per linear instead of `(B, suh, svh)`. All `*norm.weight` vectors get a precomputed `1 + w` at load (`GpuWeights.norm1`), removing one hidden-sized affine per norm call. Sampling skips the `ones`/`w * sel` work when `top_k == 0 && top_p == 1` and reuses one `-inf` and one `-40` device scalar instead of an H2D copy per loop iteration. All hot-path pointwise work now goes through `src/fused.rs` (one kernel each on CUDA): RMSNorm, RoPE, gated norm, DeltaNet gates and q/k normalization, GQA softmax + sigmoid gate, depthwise conv1d + SiLU, plus in-place KV/conv row writes that replaced full-cache `slice_scatter` copies. `q_matmul` is kept as a thin test wrapper around `matmul_w`.
 - **Future work:** the remaining per-token overhead is the DeltaNet recurrence epilogues (`exp(g)`, `sub`/`add` around the batched matmuls in `deltanet_step_all`), the vocab-sized sampling kernels (repeated argmax / top-p search / 1 MB D2H), and the fp16→f32 conversion of the used KV prefix each step. CUDA graph capture is higher risk (sampling's D2H, variable `tlen`, per-thread streams, `--instances N`) and should follow another A/B measurement. Sampling still consumes one host RNG float per step. Real-GPU throughput is not exercised on CI.
 
 ### `src/rng.rs` — SplitMix64 PRNG
-- `Rng::new(seed)`, `next_f64() -> f64`, `next_u32()`, private `next_u64()`. Used for sampling.
+- `Rng::new(seed)`, `next_f64() -> f64`, private `next_u64()`. Used for sampling.
 
 ### `src/regex.rs` — Minimal backtracking regex engine
 - `Regex::compile(pattern)` → `Regex` with `match_at` and `pre_tokenize` (isolated matches; used by tokenizer).
@@ -176,29 +181,35 @@ Defaults: context 4096, port 8080, host 0.0.0.0, max-tokens 512, threads = all C
   - User: `<|im_start|>user\n{trim}<|im_end|>\n`
   - Assistant: prefers an explicit `reasoning_content`; otherwise splits reasoning from content if `</think>` present. If `idx > last_query_index` emits `<think>\n{reasoning}\n</think>\n\n{body}`. Assistant `tool_calls` render as Qwen3.5 XML (`<tool_call><function=...><parameter=...>...`).
   - Tool messages: grouped into one user turn with `<tool_response>` blocks.
-  - `tools_system_prompt()` builds the system preamble for OpenAI `tools`; `parse_tool_calls()` extracts generated `<tool_call>` blocks into response fields. Parameter names terminate at `>` **or** a line break — some clients inject object-valued pseudo-parameters (e.g. `__labels__`) that the model emits as `<parameter=name\n{...}` without `>`, which previously swallowed the next argument. Incomplete blocks are dropped, not left in content. Streaming uses `ToolCallStreamer` in `server.rs` to strip the XML from content and emit indexed `tool_calls` deltas instead.
+  - `tools_system_prompt()` builds the system preamble for OpenAI `tools`; `parse_tool_calls()` extracts generated `<tool_call>` blocks into response fields. Parameter names terminate at `>` **or** a line break — some clients inject object-valued pseudo-parameters (e.g. `__labels__`) that the model emits as `<parameter=name\n{...}` without `>`, which previously swallowed the next argument. Incomplete blocks are dropped, not left in content. Streaming uses `ToolCallStreamer` in `api.rs` to strip the XML from content and emit indexed `tool_calls` deltas instead.
   - Generation prompt: `<|im_start|>assistant\n` + `<think>\n` (thinking on) or `<think>\n\n</think>\n\n` (off).
 - `enable_thinking` default is model-size-aware: `hidden_size >= 2560` → true (9B/4B), otherwise false (0.8B/2B); an explicit config value wins. `Params` seeds its default from `Engine.default_enable_thinking`.
 
-### `src/server.rs` — Inference engine + API handlers
-- `Engine { models: Vec<Mutex<Model>>, available, ready, tokenizer, model_name, default_max_tokens, threads, default_enable_thinking }`.
+### `src/engine.rs` — Inference engine (core generation loop)
+- `Engine { models: Vec<Mutex<Model>>, available, ready, tokenizer, model_name, default_max_tokens, default_enable_thinking, admission }` (one per serving slot; `threads` was only needed at startup and was removed). `Engine::new_with_instances` builds N instances sharing one Arc model core; the `#[cfg(test)] Engine::new` is the 1-instance convenience wrapper.
 - `GenResult { text, reasoning_content, prompt_tokens, completion_tokens, finish_reason, logprobs, prefill_seconds, decode_seconds }`. The two timing fields let callers report a true decode rate (completion tokens / decode time) instead of dividing by total request time. A restored `PrefillState` reports `prefill_seconds = 0.0` because its cost is amortized over the choices that shared it.
-- `PrefillState` + `prepare_prefill()` / `prepare_chat_prefill()` / `prepare_completion_prefill()` — one prompt forward pass captured as a `Model::snapshot()` plus final logits; `generate_inner` takes `Option<&PrefillState>` and restores it for each choice. Both endpoints prepare once when `n > 1`.
+- `TokenLogprob` / `Logprob` — per-token logprob entries (token, id, logprob, up to `top_logprobs` alternatives).
+- `PrefillState` + `prepare_prefill()` / `prepare_chat_prefill()` / `prepare_completion_prefill()` — one prompt forward pass captured as a `Model::snapshot()` plus final logits; `generate_inner` takes `Option<&PrefillState>` and restores it for each choice. Both endpoints prepare once when `n > 1`. `PROMPT_BATCH=32` / `DECODE_BATCH=16` are defined here.
 - Bounded admission: `Engine::try_admit()` reserves one of `MAX_QUEUED_REQUESTS = 16` slots (RAII `AdmissionGuard`); excess requests get a 429 instead of piling up. `Engine` owns `models: Vec<Mutex<Model>>` with an available-slot `Vec` + `Condvar`; `ModelLease` hands out one instance for the whole request. `--instances N` (default 1) creates N instances sharing the Arc model core; extra instances cost state, not weights.
-- `Params` (Clone) adds `n`, `user`, `response_format`, `logprobs`, `top_logprobs` and an internal `deadline: Option<Instant>` override (never set by the API; used by tests). `parse_params_inner(body, engine, chat)` handles the different chat/completions shapes (`logprobs` bool vs integer). `ResponseFormat::JsonObject` adds a best-effort prompt hint (`apply_response_format_chat/text`); no constrained decoding.
-- `generate_inner()` is the core loop; `generate()` wraps it with a no-op logprob callback. `run_chat_inner()` / `run_completion_inner()` likewise wrap `run_chat()` / `run_completion()` and thread an `on_logprob` callback through for SSE deltas. `prepare_logits()` (penalties/bias) is shared by `sample()` and `logprob_info()` so reported probabilities match the sampled distribution; `choice_seeds()` derives one RNG stream per choice for `n > 1`.
-- `generate()` — core loop:
-  1. `model.reset()`, `logits = model.forward(&prompt_ids)` (prefill).
-  2. Each step: check the 300 s deadline → `sample()` → check stop token → decode incrementally → `on_token(chunk, is_reasoning)` → emit the token's `on_logprob` delta (after the content chunk) → `logits = model.forward(&[tok])`.
-  3. Stops on EOS or matching `stop` strings; strips the matched stop string from output.
-  4. `flush_utf8()` buffers incomplete multibyte chars across token boundaries (avoids char-boundary panics).
-  5. When `split_reasoning=true`, tokens 248068/248069 (`<think>`/`</think>`) toggle `in_reasoning` and are never emitted; they **are still fed through the model** so state stays aligned. `OutputRouter` handles toggling and buffered text; reasoning text accumulates in `GenResult.reasoning_content`, answer text in `GenResult.text`.
-- `run_chat()` / `run_completion()` — render prompt, tokenize, call `generate()`. **Chat uses `add_generation_prompt=true`** (critical: model needs `<think>\n` to start) and `split_reasoning=true`; completions use `split_reasoning=false`.
-- `sample()` — repetition penalty (divides logits of already-generated tokens by `repetition_penalty` > 1, HashSet dedup), presence/frequency penalties, `logit_bias`, then temperature (≤0 = argmax), top-k, top-p nucleus sampling. The default path (no top-k, top_p=1) uses an allocation-free two-pass categorical draw; other paths use one candidate vector with partial selection. `generate()` passes completion history into `sample()`.
-- Progress logging to stderr: `[load]` per 16 linears + totals in `exl3.rs::load`; `[prompt] processed/total (tok/s)` per 32-token prefill batch; `[decode] N tokens generated (tok/s)` every 16 tokens; `[done]` final summary. Constants `PROMPT_BATCH=32`, `DECODE_BATCH=16` in `server.rs`.
-- `handle_chat()` / `handle_completions()` — parse JSON body, build SSE chunks or JSON responses. SSE uses `chat_chunk()` / completion chunk builders; terminates with `data: [DONE]`. With `stream_options.include_usage`, both endpoints emit a final `choices: []` chunk carrying aggregate usage. `ToolCallStreamer` incrementally strips `<tool_call>` XML from the answer stream and `tool_call_delta()` emits indexed OpenAI tool-call deltas (name + argument fragments). On a truncated generation (`finish_reason=length`) its `finish()` drops any unfinished block rather than leaking raw XML into `content`; `trailing_prefix_len()` (in `chat.rs`) is shared with the non-streaming `parse_tool_calls()` path.
-- `Params` includes `enable_thinking`, penalties, `logit_bias`, stop token ids and `include_usage`. `parse_params()` validates all fields and returns 400 on bad input.
-- `OutputRouter` owns UTF-8 assembly, stream toggling and stop-string tail buffering; `on_token` returns false to abort generation when the client disconnects. RoPE tables and DeltaNet head scratch are precomputed/reused for throughput.
+- `OutputRouter` — UTF-8 assembly, `<think>` toggling, stop-string tail buffering; `on_token` returns false to abort generation when the client disconnects.
+- `generate_inner()` (not public) is the core loop; `generate()` is a `#[cfg(test)]` wrapper that passes a no-op logprob callback. The live paths are `run_chat_inner_with_prefill()` / `run_completion_inner_with_prefill()` — they render the prompt, tokenize, and thread an `on_logprob` callback through `generate_inner()` for SSE deltas. `prepare_logits()` (penalties/bias) is shared by `sample()` and `logprob_info()` so reported probabilities match the sampled distribution; `choice_seeds()` derives one RNG stream per choice for `n > 1`. Sampling: repetition penalty (divides logits of already-generated tokens by `repetition_penalty` > 1, HashSet dedup), presence/frequency penalties, `logit_bias`, then temperature (≤0 = argmax), top-k, top-p nucleus sampling (default path: allocation-free two-pass categorical draw; other paths: one candidate vector with partial selection). `generate_inner()` passes completion history into `sample()`.
+- The core loop: 1) `model.reset()`, `logits = model.forward(&prompt_ids)` (prefill); 2) per step: check the 300 s deadline (`MAX_GENERATION_SECONDS = 300`) → `sample()` → check stop token → decode incrementally → `on_token(chunk, is_reasoning)` → emit the token's `on_logprob` delta → `logits = model.forward(&[tok])`; 3) stops on EOS or matching `stop` strings; strips the matched stop string from output; 4) `flush_utf8()` buffers incomplete multibyte chars across token boundaries; 5) when `split_reasoning=true`, tokens 248068/248069 (`<think>`/`</think>`) toggle the router and are never emitted; they **are still fed through the model** so state stays aligned.
+- The chat path renders the prompt with `add_generation_prompt=true` (**critical**: the model needs `<think>\n` to start), tokenizes, and calls the core loop with `split_reasoning=true`; the completions path uses `split_reasoning=false`. Progress logging to stderr: `[prompt] processed/total (tok/s)` per 32-token prefill batch; `[decode] N tokens generated (tok/s)` every 16 tokens; `[done]` final summary.
+- `default_seed()` / `gen_id()` / `now()` / `is_stop_token()` helpers live here. `bench_generation_throughput` / `bench_n_choices_prefill_reuse` live here too (`#[cfg(test)]`; honor `EXLLAMA_BENCH_MODEL` / `EXLLAMA_BENCH_THREADS` / `EXLLAMA_BENCH_WEIGHT_MODE` / `EXLLAMA_BENCH_COMPUTE`); they initialize the threadpool and compute backend exactly like `main()` does.
+
+### `src/params.rs` — Request parsing & validation
+- `Params` (Clone) — `temperature`/`top_p`/`top_k`/`max_tokens`/`stop`/`seed`/`repetition_penalty`/`presence_penalty`/`frequency_penalty`/`logit_bias`/`stop_tokens`/`include_usage`/`enable_thinking`/`tools`/`n`/`user`/`response_format`/`logprobs`/`top_logprobs` plus an internal `deadline: Option<Instant>` override (never set by the API; used by tests). `ResponseFormat::{Text, JsonObject}` is a unit enum with validation. `parse_params()` (chat) / `parse_completion_params()` (completions) — `logprobs` bool vs integer shapes — are the only parse entry points and reject every 400 (e.g. `repetition_penalty` must be finite and `> 0`, `top_k` capped at 1024, `n` 1..=128, `user` validated). `parse_messages()` validates the message list; `apply_response_format_chat/text()` add the best-effort `json_object` prompt hint (no constrained decoding); `parse_stop()` accepts string or array; `want_stream()` / `want_usage()` / `check_model()` read the stream/usage/model fields; `json_error()` builds the 400/429 bodies.
+- `Params` seeds its `enable_thinking` default from `Engine.default_enable_thinking` (model-size-aware: `hidden_size >= 2560` → true for 9B/4B, else false).
+
+### `src/api.rs` — HTTP handlers & SSE streaming
+- `handle_chat()` / `handle_completions()` are `pub fn`s called from `route()` in `main.rs`. Each: admission check (429 via `Engine::try_admit`), `parse_body()` (UTF-8 + JSON validity), `check_model`, `parse_messages()` (chat) / completions, `parse_params()`/`parse_completion_params()` (400), one wall-clock deadline (`MAX_GENERATION_SECONDS = 300`), then `n > 1` shared prefill via `engine.prepare_chat_prefill()` / `engine.prepare_completion_prefill()`, per-choice generation, and response emission.
+- Streaming: `SseOutput` (`src/sse.rs`) over a `ChunkWriter`; `chat_chunk_json()` / `completion_chunk_json()` build the OpenAI-shape chunks; terminates with `data: [DONE]`; with `stream_options.include_usage`, emits a final `choices: []` chunk carrying aggregate usage. `ToolCallStreamer` incrementally strips `<tool_call>` XML from the answer stream and `tool_call_delta()` emits indexed OpenAI tool-call deltas (name + argument fragments); on a truncated generation (`finish_reason=length`) its `finish()` drops any unfinished block rather than leaking raw XML into `content`. `trailing_prefix_len()` (in `chat.rs`) is shared with the non-streaming `parse_tool_calls()` path. `usage_from()` bills the prompt once for `n > 1`.
+
+### `src/sse.rs` — Shared SSE chunk writer
+- `ChunkWriter` trait + `SseOutput<W>` — `emit` (one JSON chunk), `raw` (literal `data: [DONE]`), `alive()` (disconnect latching), `into_inner()`. `Streamer` in `http.rs` implements `ChunkWriter` for the real connection; tests use a fake writer.
+
+### `src/testutil.rs` — Shared test fixtures
+- `tiny_engine()` — a synthetic `Engine` over `model::Model::tiny()` + `Tokenizer::tiny()`; plus `start_server()` / `raw()` / `post()` / `get()` / `status()` / `body()` / `sse_chunks()` — a loopback HTTP server and request/response helpers for end-to-end API tests (`#[cfg(test)]`).
 
 ### `src/exl3.rs` — EXL3 safetensors reader + dequantizer (2214 lines, most research-heavy)
 See §5 for the full format. Key items:
@@ -235,7 +246,7 @@ See §6 for the full math. Key items:
 - `forward_full_attn()`, `forward_linear_attn()`, `forward_token()`, `forward(&[u32])`.
 
 ### `src/fuzz.rs` — deterministic fuzz smoke tests (`#[cfg(test)]` only)
-- Seeded LCG drives random inputs through `json::parse` (with parse→serialize→parse roundtrip), `http::read_request` (real loopback sockets), `regex::Regex::compile`/`match_at`/`pre_tokenize`, `server::parse_params` / `parse_completion_params` / `parse_messages`, `apply_chat_template`, and the tokenizer. No external crate; every `cargo test` run includes it. Any panic is a bug; parse errors are expected.
+- Seeded LCG drives random inputs through `json::parse` (with parse→serialize→parse roundtrip), `http::read_request` (real loopback sockets), `regex::Regex::compile`/`match_at`/`pre_tokenize`, `params::parse_params` / `params::parse_completion_params` / `params::parse_messages`, `apply_chat_template`, and the tokenizer. No external crate; every `cargo test` run includes it. Any panic is a bug; parse errors are expected.
 
 ### `tests/` — manual API test scripts
 Shell scripts for end-to-end checks against a running server (not `cargo test`):
@@ -251,8 +262,8 @@ Shell scripts for end-to-end checks against a running server (not `cargo test`):
 
 ```
 HTTP POST /v1/chat/completions
-  → main::route() → server::handle_chat()
-  → parse JSON body → Params + messages
+  → main::route() → api::handle_chat()
+  → parse JSON body → params::Params + messages
   → Engine::run_chat()
       → apply_chat_template(messages, true, enable_thinking)   [chat.rs]
       → Tokenizer::encode(prompt)                              [tokenizer.rs]
@@ -356,13 +367,13 @@ Final: `x = RMSNorm(x)`; `logits = lm_head(x)`.
 ## 7. Common Tasks & How-To
 
 ### Add a new API parameter
-1. Add field to `Params` in `server.rs` and its `Default`.
-2. Parse it in `parse_params()` (use `Json` accessors; note `as_usize`/`as_f64`/`as_bool`).
-3. Use it in `generate()` or handlers.
+1. Add the field to `Params` in `params.rs` and its `Default`.
+2. Parse it in `params::parse_params()` / `params::parse_completion_params()` (use `Json` accessors; note `as_usize`/`as_f64`/`as_bool`).
+3. Use it in `engine::generate_inner()` or the `api.rs` handlers.
 
 ### Add a new endpoint
 1. Add a match arm in `route()` in `main.rs`.
-2. Implement handler in `server.rs` (or inline). Use `json_error()` for errors, `respond()` for JSON, `Streamer` for SSE.
+2. Implement the handler in `api.rs` (or inline). Use `json_error()` for errors, `respond()` for JSON, `Streamer` for SSE.
 
 ### Support a new architecture
 1. Extend `ModelConfig` and config parsing in `Model::load()`.
@@ -449,27 +460,29 @@ it matters — use `EXLLAMA_BENCH_COMPUTE` to A/B it on a given host.
 | `exl3::synthetic_tests::matmul_matches_dequant_*` | Fresh-clone-safe equivalence of all three `--weight-mode` paths vs full dequant, for 3INST / MCG / MUL1 (integer + half-bitrate); no `/tmp` fixtures |
 | `exl3::real_model_tests` | Real layer-0 dequant + matmul checks; `#[ignore]`d (require `/tmp/unstable_*.bin`) |
 | `model::tests` | Golden tests for RMSNorm, per-head RMSNormGated, partial RoPE, q_proj interleaving, GQA grouping/gate, DeltaNet recurrence, plus fp16 embedding resolution |
-| `server::tests` | Sampling equivalence, logprobs vs log-softmax, parameter validation, `n` choices, SSE framing/usage/logprob ordering, tool-call streaming deltas (incl. malformed headers and truncation), deadline, HTTP responses |
+| `engine::tests` | Sampling equivalence, logprobs vs log-softmax, `n`-choice seeds, deadline, prefill reuse/snapshot, stop-string/router semantics, concurrency/admission |
+| `api::tests` | SSE framing/usage/logprob ordering, tool-call streaming deltas (incl. malformed headers and truncation), HTTP responses, usage chunk shape |
+| `params::tests` | Parameter validation, message parsing, model-thinking defaults |
 | `http::tests` | Bounded request line and normal request parsing through the bounded reader |
 | `threadpool::tests` | Concurrent `run()` calls complete without deadlock |
 | `tensor::tests` | `dot()` rejects length mismatches |
 | `regex::tests::unbounded_quantifier_is_bounded` | Quantifier repeat/work caps on long and nested-pattern inputs |
-| `server::tests::prefill_reuse_matches_fresh_prefill` | Post-prefill snapshot/restore produces the same output as a fresh prefill |
-| `server::tests::admission_bounds_queued_requests` | Bounded request admission slots |
+| `engine::tests::prefill_reuse_matches_fresh_prefill` | Post-prefill snapshot/restore produces the same output as a fresh prefill |
+| `engine::tests::admission_bounds_queued_requests` | Bounded request admission slots |
 | `model::tests::kv_cache_stores_fp16_bits` | fp16 KV cache layout and LUT decode |
 | `compute::tests::gpu_cache_fingerprint_detects_recycled_buffer` | GPU cache key disambiguates recycled buffers (feature `gpu`) |
 | `gpu::tests` (feature `gpu`) | Hadamard matrix vs CPU butterfly + `folded_q_matmul_matches_unfolded`, 1-D and per-head 2-D RMSNorm, DeltaNet recurrence (single-head golden + `deltanet_all_matches_per_head`), `gqa_batched_matches_per_head`, partial-RoPE tail preservation, device sampling vs host (`device_sample_matches_host_greedy_and_softmax`, `device_sample_matches_host_top_k_and_top_p`, `device_logprobs_match_host`), snapshot logits restore, forward-then-sample end-to-end, f16 GEMM and bit round-trip, synthetic `q_matmul`, quantized-`lm_head`-over-embedding resolution, and a full multi-head `forward` on candle's CPU device (catches shape/indexing bugs without a GPU) |
 | `model::tests::spawned_instance_shares_weights_but_not_state` | Arc core sharing + independent per-instance state |
 | `model::tests::f16_embedding_matmul_matches_f32` / `tied_f16_embedding_supports_forward` | Threaded f16 lm_head matmul and tied embedding forward |
-| `server::tests::multiple_instances_serve_concurrent_requests` | Two model instances serving parallel requests |
+| `engine::tests::multiple_instances_serve_concurrent_requests` | Two model instances serving parallel requests |
 | `exl3::tests` unpack-tile equivalence | `unpack_tile_f32` is bit-identical to unpack + fp16 convert |
 | `tests::cli_parses_instance_count` | `--instances` parsing and bounds |
 | `fuzz::tests` | Seeded random inputs against JSON/HTTP/regex/chat/tokenizer/API parsers (no panics) |
 | `model::tests::config_validation_rejects_shapes_that_crash_the_cpu_forward` | Shared head-divisibility / RoPE-range validation (CPU no longer panics where GPU rejects) |
 | `exl3::tests::f32_to_half_carries_into_smallest_normal` | fp16 subnormal→normal rounding boundary |
-| `server::tests::sse_write_failure_is_latched_for_generation_callbacks` | Chat SSE disconnect propagation to `on_token` |
-| `server::tests::router_applies_stop_strings_inside_reasoning` / `router_strips_longest_overlapping_stop_regardless_of_order` | Stop-string semantics in reasoning and with overlapping stops |
-| `server::tests::prefill_honours_request_deadline` / `generation_deadline_stops_before_first_token` / `generation_deadline_stops_during_decode` | One request-wide deadline covers prefill (n=1 and shared) and decode |
+| `sse::tests::sse_write_failure_is_latched_for_generation_callbacks` | Chat SSE disconnect propagation to `on_token` |
+| `engine::tests::router_applies_stop_strings_inside_reasoning` / `router_strips_longest_overlapping_stop_regardless_of_order` | Stop-string semantics in reasoning and with overlapping stops |
+| `engine::tests::prefill_honours_request_deadline` / `generation_deadline_stops_before_first_token` / `generation_deadline_stops_during_decode` | One request-wide deadline covers prefill (n=1 and shared) and decode |
 | `http::tests::transfer_encoding_is_rejected` | Ambiguous/unsupported request framing |
 | `tokenizer::tests::bpe_uses_merge_rank_lookup` | BPE merge lookup with a reusable key buffer (no per-pair allocations) |
 | `gpu::tests::device_forward_matches_cpu_forward_on_same_weights` | Whole-forward CPU↔GPU logit parity (feature `gpu`) |
@@ -488,9 +501,11 @@ verified by the committed synthetic fixtures.
 
 ## 10. Git / CI State
 
-### Current release (v0.8.2)
+### Current release (v0.9.0)
 
-- Branch `main`, latest release tag `v0.8.2`, placeholder author identity; `Cargo.toml` version `0.8.2`.
+- Branch `main`, latest release tag `v0.9.0`, placeholder author identity; `Cargo.toml` version `0.9.0`.
+
+- **v0.9.0 (2026-11-30): structural refactor — no behavior changes.** `src/server.rs` (~3,991 lines) was split into `params.rs` (request parsing/validation), `engine.rs` (inference engine, prefill snapshots, sampling, generation loop), `api.rs` (HTTP handlers + SSE chunk/tool-call streaming), `sse.rs` (shared failure-latching chunk writer) and `testutil.rs` (shared test fixtures). The crate-level `#![allow(dead_code)]` was removed; every dead item was either wired, deleted, gated with `#[cfg(test)]` / `#[cfg(feature = "gpu-cuda")]`, or left with a targeted `#[allow(dead_code)]` + justification comment (CUDA-launch-only fields that plain-GPU builds carry but only the `gpu-cuda` launch reads). Duplicated `SharedPtr` definitions in `tensor.rs`/`exl3.rs` were deduplicated into a single canonical newtype in `tensor.rs` (now also used for `add_at`); the ~15-line per-op fallback blocks in `fused.rs` were replaced by a shared `FusedOp` helper (readiness gate + once-report + fallback closure) and an `EnvBool` for env-var flags. `Engine.threads` was removed (startup-time concern; `Model::load` keeps `--threads`). `run_completion`/`run_completion_inner` were deleted (never called); `OutputRouter`/`ToolCallStreamer` moved to `engine.rs`/`api.rs` respectively. Tests: 132 / 163 / 11 real-GPU (185 on the CUDA host) — same counts; `cargo fmt --all -- --check` and `cargo clippy --all-targets --features gpu -- -D warnings` clean (gpu-cuda requires the CUDA host).
 
 - **v0.8.2 (2026-11-29): upstream GEMM is the default for 5/6 and half-rate MUL1.** `third_party/exllamav3/` now vendors upstream's regular GEMM headers (`quant/exl3_gemm_kernel.cuh`, `quant/exl3_gemm_inner.cuh`, `quant/exl3_devctx.cuh`, the full `quant/exl3_kernel_map.cuh`) and `exl3_gemm_ptx.cu` → `src/exllamav3_gemm.ptx`, instantiated for integer 5/6 and half 1.5/2.5/3.5 (mul1, fp32 output, decode shapes 1..4) plus experimental fp16-output variants. `src/fused.rs` mirrors upstream's shape/smem selection, keeps one zeroed lock buffer per device and implements an upstream-style autotuner (cudarc event timing of compatible shapes × grid sizes, cached per shape key); `src/gpu.rs` uses it by default when `EXLLAMA_PACKED_INT8` is off. Two local patches (MSVC smem macro, reduced instance set) are documented in the vendored README. 27B decode 2.45 -> 11.71 tok/s with the static selector -> **16.33 tok/s** with autotuning (3-run median, SHA `F82BE1A392DDDD38` unchanged vs upstream). `cuda_exllamav3_gemm_matches_host_reference` pins 5/2.5 bpw and an lm_head-shaped tile against the exact f32 oracle. Experimental `EXLLAMA_PACKED_F16=1` (fp16 GEMM output + f32 conversion) measured 16.24 tok/s — not worth enabling; an f16 activation lane across the whole forward would be needed to match upstream's 19.55. Tests: 132 / 163 / 11 real-GPU (185 on the CUDA host). See `IMPROVEMENT_PLAN.md` Priority 0a.
 - **v0.8.2 (2026-11-29): upstream `sq` INT8 GEMV for `lm_head`.** `third_party/exllamav3/exl3_gemv_int8_ptx.cu` now also instantiates upstream's per-slice-scale (`sq`) INT8 kernel at M=1 / fp32 / residual (K=1..6 integer, 1.5/2.5/3.5 half) into `src/exllamav3_gemv_int8.ptx`. Unlike the cooperative instance it is a **regular** launch (no `grid.sync()`), so it runs on vocab-sized linears: `src/fused.rs` mirrors upstream's `sq` host decomposition (grid from occupancy, per-slice workspace with zeroed counters, per-entry max-smem carveout) and `src/gpu.rs` prefers it whenever `EXLLAMA_PACKED_INT8=1` (`EXLLAMA_PACKED_INT8_SQ=0` forces coop; the coop shape gate stays at n<=8192 so `lm_head` still falls back to exact). Real-GPU test `cuda_exllamav3_int8_sq_gemv_matches_upstream_and_covers_lm_head` pins the upstream INT8 oracle and an lm_head-shaped tile. 27B decode 4.89 -> **14.36 tok/s** (3-run median, unchanged greedy SHA) at unchanged VRAM; 2B MCG checkpoints are unchanged regression controls. Tests: 132 / 163 / 11 real-GPU (185 on the CUDA host). See `IMPROVEMENT_PLAN.md` Priority 0a.

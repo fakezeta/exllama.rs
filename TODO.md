@@ -91,7 +91,7 @@ and the opt-in benchmark harness.
   dependency); `tokenizer::tests` additionally verify added-token protection
   against the real tokenizer when available.
 - [x] **(P2) Test streaming SSE end-to-end.** std-only HTTP tests in
-  `server::tests` verify chunk framing, `[DONE]`, `reasoning_content` deltas,
+  `api::tests` / `engine::tests` verify chunk framing, `[DONE]`, `reasoning_content` deltas,
   usage chunks, and CORS against a tiny synthetic model. Real-client
   compatibility (`curl -N` / OpenAI SDK) still worth a manual smoke test.
 - [x] **(P0) Phase 0 hardening.** JSON parser depth cap + strict strings;
