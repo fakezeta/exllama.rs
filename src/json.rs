@@ -15,10 +15,6 @@ pub enum Json {
 }
 
 impl Json {
-    pub fn obj() -> Self {
-        Json::Obj(Vec::new())
-    }
-
     pub fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Obj(m) => m.iter().find(|(k, _)| k == key).map(|(_, v)| v),
@@ -72,11 +68,6 @@ impl Json {
             Json::Obj(m) => Some(m),
             _ => None,
         }
-    }
-
-    /// True when the value is an object or array (i.e. "structured").
-    pub fn is_structured(&self) -> bool {
-        matches!(self, Json::Obj(_) | Json::Arr(_))
     }
 
     pub fn is_null(&self) -> bool {
@@ -369,16 +360,6 @@ pub fn write_json_string(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
         }
     }
     write!(f, "\"")
-}
-
-/// Build a JSON object from key/value string pairs, preserving order.
-pub fn obj(pairs: &[(&str, Json)]) -> Json {
-    Json::Obj(
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.clone()))
-            .collect(),
-    )
 }
 
 #[cfg(test)]

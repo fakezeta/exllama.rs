@@ -1,0 +1,2344 @@
+//! In-process inference engine: the generation loop, prefill reuse, and
+//! sampling. One `Engine` owns a pool of model instances and hands out
+//! exclusive leases; `api.rs` dispatches requests, `gpu.rs` mirrors the
+//! sampler for device-resident decoding.
+
+use crate::chat::{apply_chat_template, tools_system_prompt, Message};
+#[cfg(feature = "gpu")]
+use crate::gpu::SampleSpec;
+use crate::model::Model;
+use crate::params::{apply_response_format_chat, apply_response_format_text, Params};
+use crate::rng::Rng;
+use crate::tokenizer::Tokenizer;
+use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// A single generation holds the model mutex, so bound its wall-clock time
+/// regardless of the requested token count.
+pub(crate) const MAX_GENERATION_SECONDS: u64 = 300;
+
+/// A single token's log probability (used for top_logprobs entries).
+#[derive(Clone, Debug)]
+pub struct Logprob {
+    pub token: String,
+    pub token_id: u32,
+    pub logprob: f32,
+}
+
+/// Log probability of a generated token plus its most likely alternatives.
+#[derive(Clone, Debug)]
+pub struct TokenLogprob {
+    pub token: String,
+    pub token_id: u32,
+    pub logprob: f32,
+    pub top: Vec<Logprob>,
+}
+
+pub struct GenResult {
+    pub text: String,
+    /// Thinking trace emitted between `<think>` and `</think>` (Qwen3.5).
+    pub reasoning_content: String,
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub finish_reason: String,
+    /// One entry per generated completion token (empty unless `logprobs` is on).
+    /// Delimiters and stop tokens are excluded, matching `completion_tokens`.
+    pub logprobs: Vec<TokenLogprob>,
+    /// Seconds spent in the prompt forward pass(es). `0.0` when the prompt was
+    /// restored from a shared `PrefillState` (its cost is amortized elsewhere).
+    pub prefill_seconds: f64,
+    /// Seconds spent in the decode loop (sampling + one forward per token).
+    pub decode_seconds: f64,
+}
+
+/// Post-prefill state that can be restored for every choice when `n > 1`,
+/// avoiding an O(n) repetition of the prompt forward pass.
+pub(crate) struct PrefillState {
+    model: crate::model::ModelState,
+    logits: Vec<f32>,
+    prompt_tokens: usize,
+}
+
+/// Qwen3.5 added-token ids used as reasoning delimiters.
+const TOK_THINK_START: u32 = 248068;
+
+const TOK_THINK_END: u32 = 248069;
+
+/// Emit the longest valid UTF-8 prefix of `pending`, buffering the rest.
+fn flush_utf8(pending: &mut Vec<u8>, target: &mut String) -> String {
+    let valid = match std::str::from_utf8(pending) {
+        Ok(_) => pending.len(),
+        Err(e) => e.valid_up_to(),
+    };
+    if valid == 0 {
+        return String::new();
+    }
+    let chunk = String::from_utf8_lossy(&pending[..valid]).into_owned();
+    pending.drain(..valid);
+    target.push_str(&chunk);
+    chunk
+}
+
+/// Monotonic counter used for request ids and for seeding unseeded requests.
+/// Wall-clock time alone collides for concurrent requests in the same second.
+static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Routes generated text into the answer and reasoning streams.
+///
+/// Three jobs, all of which matter for streaming:
+///   1. Assemble UTF-8 characters that are split across token boundaries.
+///   2. Hold back a short tail of *answer* text so a `stop` string can be
+///      removed before any chunk is sent to the client.
+///   3. Track `<think>` / `</think>` and flush buffered text to the stream
+///      that was active when that text was generated.
+struct OutputRouter {
+    split_reasoning: bool,
+    in_reasoning: bool,
+    stops: Vec<String>,
+    max_stop_len: usize,
+    /// Bytes of an incomplete UTF-8 character at the token boundary.
+    bytes: Vec<u8>,
+    /// Complete characters withheld for stop-string detection, and the stream
+    /// they belong to (a delimiter can switch streams while text is held).
+    held: String,
+    held_reasoning: bool,
+    content: String,
+    reasoning: String,
+}
+
+impl OutputRouter {
+    fn new(split_reasoning: bool, start_in_reasoning: bool, stops: Vec<String>) -> Self {
+        // Longest first: `stop: ["OP", "STOP"]` must strip the whole "STOP",
+        // not leave "ST" because the shorter suffix happened to be listed
+        // first. Tie order does not matter.
+        let mut stops: Vec<String> = stops.into_iter().filter(|s| !s.is_empty()).collect();
+        stops.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        let max_stop_len = stops.iter().map(|s| s.len()).max().unwrap_or(0);
+        OutputRouter {
+            split_reasoning,
+            in_reasoning: split_reasoning && start_in_reasoning,
+            stops,
+            max_stop_len,
+            bytes: Vec::new(),
+            held: String::new(),
+            held_reasoning: false,
+            content: String::new(),
+            reasoning: String::new(),
+        }
+    }
+
+    fn is_delimiter(&self, tok: u32) -> bool {
+        self.split_reasoning && (tok == TOK_THINK_START || tok == TOK_THINK_END)
+    }
+
+    /// Switch stream after a reasoning delimiter. Text buffered for the old
+    /// stream (including the withheld stop-tail) is emitted before toggling.
+    /// Returns true if a stop string matched or the client disconnected.
+    fn toggle(&mut self, tok: u32, emit: &mut dyn FnMut(&str, bool) -> bool) -> bool {
+        let was = self.in_reasoning;
+        let mut stopped = self.flush_complete(emit);
+        // Incomplete bytes belong to the stream that was active when they
+        // were generated; a delimiter can never complete them, so emit them
+        // lossily now instead of letting them leak into the other stream.
+        if !self.bytes.is_empty() {
+            let chunk = String::from_utf8_lossy(&self.bytes).into_owned();
+            self.bytes.clear();
+            if was {
+                self.reasoning.push_str(&chunk);
+            } else {
+                self.content.push_str(&chunk);
+            }
+            stopped |= self.emit_chunk(&chunk, was, emit);
+        }
+        if !self.held.is_empty() {
+            let rest = std::mem::take(&mut self.held);
+            let held_reasoning = self.held_reasoning;
+            if !emit(&rest, held_reasoning) {
+                stopped = true;
+            }
+        }
+        self.in_reasoning = tok == TOK_THINK_START;
+        stopped
+    }
+
+    /// Feed the decoded bytes of a normal token. Returns true when a stop
+    /// string matched or the client disconnected.
+    fn push(&mut self, text: &[u8], emit: &mut dyn FnMut(&str, bool) -> bool) -> bool {
+        self.bytes.extend_from_slice(text);
+        self.flush_complete(emit)
+    }
+
+    /// Flush every complete character currently buffered.
+    fn flush_complete(&mut self, emit: &mut dyn FnMut(&str, bool) -> bool) -> bool {
+        let target = if self.in_reasoning {
+            &mut self.reasoning
+        } else {
+            &mut self.content
+        };
+        let chunk = flush_utf8(&mut self.bytes, target);
+        if chunk.is_empty() {
+            return false;
+        }
+        self.emit_chunk(&chunk, self.in_reasoning, emit)
+    }
+
+    /// Append a complete chunk to the active stream and stream it, withholding
+    /// a short tail for stop-string detection. Stops apply to reasoning text
+    /// too: `<think>` output is still generated text, and a user-supplied stop
+    /// must terminate it rather than being streamed verbatim.
+    fn emit_chunk(
+        &mut self,
+        chunk: &str,
+        in_reasoning: bool,
+        emit: &mut dyn FnMut(&str, bool) -> bool,
+    ) -> bool {
+        self.held.push_str(chunk);
+        self.held_reasoning = in_reasoning;
+
+        // `flush_utf8` already appended `chunk` to the active stream, so it is
+        // the suffix we need to test. Stops are sorted longest-first.
+        let removed = {
+            let target = if in_reasoning {
+                &mut self.reasoning
+            } else {
+                &mut self.content
+            };
+            let before = target.len();
+            for s in &self.stops {
+                if target.ends_with(s.as_str()) {
+                    let stop_len = s.len();
+                    target.truncate(target.len() - stop_len);
+                    break;
+                }
+            }
+            before - target.len()
+        };
+        if removed > 0 {
+            if self.held.len() >= removed {
+                self.held.truncate(self.held.len() - removed);
+            } else {
+                self.held.clear();
+            }
+            let rest = std::mem::take(&mut self.held);
+            if !rest.is_empty() {
+                let _ = emit(&rest, in_reasoning);
+            }
+            return true;
+        }
+
+        // Emit everything except a tail that may still grow into a stop
+        // string, extending the cut to a UTF-8 character boundary.
+        let keep = self.max_stop_len.min(self.held.len());
+        let mut cut = self.held.len() - keep;
+        while cut > 0 && !self.held.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if cut > 0 {
+            let out = self.held[..cut].to_string();
+            self.held = self.held[cut..].to_string();
+            if !emit(&out, in_reasoning) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Called once generation ends: emit the held tail and any leftover bytes.
+    fn finish(&mut self, emit: &mut dyn FnMut(&str, bool) -> bool) {
+        let _ = self.flush_complete(emit);
+        if !self.bytes.is_empty() {
+            let chunk = String::from_utf8_lossy(&self.bytes).into_owned();
+            self.bytes.clear();
+            if self.in_reasoning {
+                self.reasoning.push_str(&chunk);
+            } else {
+                self.content.push_str(&chunk);
+            }
+            let _ = self.emit_chunk(&chunk, self.in_reasoning, emit);
+        }
+        if !self.held.is_empty() {
+            let rest = std::mem::take(&mut self.held);
+            let held_reasoning = self.held_reasoning;
+            let _ = emit(&rest, held_reasoning);
+        }
+    }
+}
+
+/// Bounds requests waiting on (or using) the single model mutex. Without this,
+/// every connection thread can block in `run_chat` while holding a parsed
+/// request; excess callers get a prompt 429 instead of piling up.
+const MAX_QUEUED_REQUESTS: usize = 16;
+
+struct Admission {
+    active: AtomicUsize,
+}
+
+impl Admission {
+    fn try_acquire(&self) -> bool {
+        // `AtomicUsize::try_update` is still unstable on the minimum supported
+        // Rust version, so use a plain CAS loop. The counter only ever moves
+        // between 0 and MAX_QUEUED_REQUESTS, so it cannot overflow here.
+        let mut cur = self.active.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_QUEUED_REQUESTS {
+                return false;
+            }
+            match self.active.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release(&self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Releases an admission slot when a request handler returns (or panics).
+pub(crate) struct AdmissionGuard<'a>(&'a Admission);
+
+impl Drop for AdmissionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// Exclusive use of one model instance. Returning the lease hands the slot
+/// back to the pool so another request can decode with the same shared weights.
+struct ModelLease<'a> {
+    engine: &'a Engine,
+    guard: Option<MutexGuard<'a, Model>>,
+    idx: usize,
+}
+
+impl Drop for ModelLease<'_> {
+    fn drop(&mut self) {
+        self.guard.take(); // release the model before advertising the slot
+        let mut available = self
+            .engine
+            .available
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        available.push(self.idx);
+        self.engine.ready.notify_one();
+    }
+}
+
+impl Deref for ModelLease<'_> {
+    type Target = Model;
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().unwrap()
+    }
+}
+
+impl DerefMut for ModelLease<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().unwrap()
+    }
+}
+
+pub struct Engine {
+    /// Independent instances sharing the loaded weights (Arc-shared core).
+    models: Vec<Mutex<Model>>,
+    available: Mutex<Vec<usize>>,
+    ready: Condvar,
+    tokenizer: Tokenizer,
+    pub model_name: String,
+    pub default_max_tokens: usize,
+    /// Model-size-aware default for chat requests that omit `enable_thinking`.
+    pub default_enable_thinking: bool,
+    admission: Admission,
+}
+
+impl Engine {
+    #[cfg(test)]
+    pub fn new(
+        model: Model,
+        tokenizer: Tokenizer,
+        model_name: String,
+        default_max_tokens: usize,
+        default_enable_thinking: bool,
+    ) -> Self {
+        Self::new_with_instances(
+            model,
+            tokenizer,
+            model_name,
+            default_max_tokens,
+            default_enable_thinking,
+            1,
+        )
+    }
+
+    /// Build `instances` independent decoding states over the same loaded
+    /// weights. Extra instances duplicate only KV/recurrent state, not the
+    /// multi-GB weight matrices.
+    pub fn new_with_instances(
+        model: Model,
+        tokenizer: Tokenizer,
+        model_name: String,
+        default_max_tokens: usize,
+        default_enable_thinking: bool,
+        instances: usize,
+    ) -> Self {
+        let instances = instances.max(1);
+        let mut models = Vec::with_capacity(instances);
+        models.push(Mutex::new(model));
+        for _ in 1..instances {
+            let spawned = models[0].lock().unwrap_or_else(|e| e.into_inner()).spawn();
+            models.push(Mutex::new(spawned));
+        }
+        Engine {
+            models,
+            available: Mutex::new((0..instances).collect()),
+            ready: Condvar::new(),
+            tokenizer,
+            model_name,
+            default_max_tokens,
+            default_enable_thinking,
+            admission: Admission {
+                active: AtomicUsize::new(0),
+            },
+        }
+    }
+
+    /// Wait for a free model instance and hold it until the lease drops.
+    fn acquire_model(&self) -> ModelLease<'_> {
+        let idx = {
+            let mut available = self.available.lock().unwrap_or_else(|e| e.into_inner());
+            while available.is_empty() {
+                available = self
+                    .ready
+                    .wait(available)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            available.pop().unwrap()
+        };
+        let guard = self.models[idx].lock().unwrap_or_else(|e| e.into_inner());
+        ModelLease {
+            engine: self,
+            guard: Some(guard),
+            idx,
+        }
+    }
+
+    /// Try to reserve one of the bounded request slots. `None` means the
+    /// server is saturated and the caller should answer 429.
+    pub fn try_admit(&self) -> Option<AdmissionGuard<'_>> {
+        self.admission
+            .try_acquire()
+            .then(|| AdmissionGuard(&self.admission))
+    }
+
+    /// Run the prompt forward pass once and capture the state needed to
+    /// decode any number of choices from that same prefix.
+    pub fn prepare_prefill(
+        &self,
+        prompt_ids: &[u32],
+        deadline: Option<Instant>,
+    ) -> Result<PrefillState, String> {
+        if prompt_ids.is_empty() {
+            return Err("empty prompt: no tokens to generate from".into());
+        }
+        let mut model = self.acquire_model();
+        model.reset();
+        const PROMPT_BATCH: usize = 32;
+        let prompt_start = std::time::Instant::now();
+        let mut logits = Vec::new();
+        let device = model.device_sampling_available();
+        let mut processed = 0usize;
+        for chunk in prompt_ids.chunks(PROMPT_BATCH) {
+            // The decode-loop deadline starts at the request, not after the
+            // prompt pass: a huge prompt must not hold the model indefinitely.
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err("deadline exceeded during prefill".into());
+            }
+            // On the device path the logits stay on device for sampling; the
+            // post-prefill GpuSnapshot carries them into each `n` choice.
+            if device {
+                model.forward_device(chunk)?;
+            } else {
+                logits = model.forward(chunk)?;
+            }
+            processed += chunk.len();
+            let secs = prompt_start.elapsed().as_secs_f64().max(1e-6);
+            eprintln!(
+                "[prompt] {}/{} tokens  ({:.1} tok/s)",
+                processed,
+                prompt_ids.len(),
+                processed as f64 / secs
+            );
+        }
+        Ok(PrefillState {
+            model: model.snapshot(),
+            logits,
+            prompt_tokens: prompt_ids.len(),
+        })
+    }
+
+    /// Shared generation core. `prompt_ids` is the already-tokenized prompt.
+    /// `split_reasoning` enables Qwen3.5 `<think>`/`</think>` splitting; when
+    /// false all decoded text is treated as content (raw completions).
+    /// `on_token` receives (chunk, is_reasoning) and returns false when the
+    /// client has gone away, which aborts generation promptly.
+    #[cfg(test)]
+    fn generate<F>(
+        &self,
+        prompt_ids: Vec<u32>,
+        params: &Params,
+        split_reasoning: bool,
+        start_in_reasoning: bool,
+        on_token: F,
+    ) -> Result<GenResult, String>
+    where
+        F: FnMut(&str, bool) -> bool,
+    {
+        self.generate_inner(
+            prompt_ids,
+            params,
+            split_reasoning,
+            start_in_reasoning,
+            None,
+            on_token,
+            |_| {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_inner<F, G>(
+        &self,
+        prompt_ids: Vec<u32>,
+        params: &Params,
+        split_reasoning: bool,
+        start_in_reasoning: bool,
+        prefill: Option<&PrefillState>,
+        mut on_token: F,
+        mut on_logprob: G,
+    ) -> Result<GenResult, String>
+    where
+        F: FnMut(&str, bool) -> bool,
+        G: FnMut(&TokenLogprob),
+    {
+        let requested_tokens = if params.max_tokens == 0 {
+            self.default_max_tokens
+        } else {
+            params.max_tokens
+        };
+        // One deadline for the whole request. It must be created *before*
+        // prefill: for `n == 1` the prompt pass runs inline below, and a slow
+        // prompt must not hold the model mutex indefinitely.
+        let deadline = params
+            .deadline
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(MAX_GENERATION_SECONDS));
+
+        let mut model = self.acquire_model();
+        let device_sampling = model.device_sampling_available();
+        // A supplied PrefillState lets `n > 1` choices share one prompt pass:
+        // restore the post-prefill KV/DeltaNet state and the final logits.
+        // Track prefill and decode time separately so callers (and benchmarks)
+        // can report a meaningful decode rate instead of dividing completion
+        // tokens by the total request time, which includes the prompt pass.
+        let (prompt_tokens, prefill_secs, mut logits) = match prefill {
+            Some(ps) => {
+                model.restore(&ps.model);
+                (ps.prompt_tokens, 0.0, ps.logits.clone())
+            }
+            None => {
+                if prompt_ids.is_empty() {
+                    return Err("empty prompt: no tokens to generate from".into());
+                }
+                model.reset();
+                // Prompt prefill in batches so we can report progress + tok/s.
+                const PROMPT_BATCH: usize = 32;
+                let prompt_start = std::time::Instant::now();
+                let mut logits = Vec::new();
+                let mut processed = 0usize;
+                for chunk in prompt_ids.chunks(PROMPT_BATCH) {
+                    if Instant::now() >= deadline {
+                        return Err("deadline exceeded during prefill".into());
+                    }
+                    if device_sampling {
+                        model.forward_device(chunk)?;
+                    } else {
+                        logits = model.forward(chunk)?;
+                    }
+                    processed += chunk.len();
+                    let secs = prompt_start.elapsed().as_secs_f64().max(1e-6);
+                    eprintln!(
+                        "[prompt] {}/{} tokens  ({:.1} tok/s)",
+                        processed,
+                        prompt_ids.len(),
+                        processed as f64 / secs
+                    );
+                }
+                (
+                    prompt_ids.len(),
+                    prompt_start.elapsed().as_secs_f64().max(1e-6),
+                    logits,
+                )
+            }
+        };
+        // Clamp the generation budget to the room left in the KV cache.
+        // Otherwise the final `forward(&[tok])` can cross context_size and
+        // fail with a 500 after the client has already received many tokens.
+        let available = model.context_size().saturating_sub(prompt_tokens);
+        let max_tokens = requested_tokens.min(available);
+        if max_tokens == 0 {
+            eprintln!(
+                "[done] 0 tokens (prompt fills context: {}/{}) finish_reason=length",
+                prompt_tokens,
+                model.context_size()
+            );
+            return Ok(GenResult {
+                text: String::new(),
+                reasoning_content: String::new(),
+                prompt_tokens,
+                completion_tokens: 0,
+                finish_reason: "length".into(),
+                logprobs: Vec::new(),
+                prefill_seconds: prefill_secs,
+                decode_seconds: 0.0,
+            });
+        }
+
+        let mut rng = Rng::new(params.seed.unwrap_or_else(default_seed));
+        let mut completion: Vec<u32> = Vec::with_capacity(max_tokens);
+        let mut logprobs: Vec<TokenLogprob> = Vec::new();
+        let mut router =
+            OutputRouter::new(split_reasoning, start_in_reasoning, params.stop.clone());
+        let mut finish = String::from("length");
+
+        #[cfg(feature = "gpu")]
+        let device_spec = SampleSpec {
+            temperature: params.temperature,
+            top_p: params.top_p,
+            top_k: params.top_k,
+            repetition_penalty: params.repetition_penalty,
+            presence_penalty: params.presence_penalty,
+            frequency_penalty: params.frequency_penalty,
+            logit_bias: params.logit_bias.clone(),
+            top_n: if params.logprobs {
+                params.top_logprobs
+            } else {
+                0
+            },
+        };
+        let debug = std::env::var("EXLLAMA_DEBUG").is_ok();
+        const DECODE_BATCH: usize = 16;
+        let decode_start = std::time::Instant::now();
+        for (step, _) in (0..max_tokens).enumerate() {
+            if Instant::now() >= deadline {
+                finish = "length".into();
+                break;
+            }
+            if debug && step < 5 && !device_sampling {
+                let mut stats = logits.iter().fold(
+                    (f32::INFINITY, f32::NEG_INFINITY, 0usize, 0usize),
+                    |(mn, mx, nan, inf), &v| {
+                        (
+                            mn.min(v),
+                            mx.max(v),
+                            nan + v.is_nan() as usize,
+                            inf + v.is_infinite() as usize,
+                        )
+                    },
+                );
+                stats.0 = logits.iter().cloned().fold(f32::INFINITY, f32::min);
+                eprintln!(
+                    "[dbg] step {} logits min={} max={} nan={} inf={}",
+                    step, stats.0, stats.1, stats.2, stats.3
+                );
+                let mut top: Vec<(usize, f32)> =
+                    logits.iter().enumerate().map(|(i, &v)| (i, v)).collect();
+                top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                for (id, v) in top.iter().take(6) {
+                    eprintln!(
+                        "[dbg]   tok {} logit {} text={:?}",
+                        id,
+                        v,
+                        self.tokenizer.decode(&[*id as u32], false)
+                    );
+                }
+            }
+            // On the device path the logits never leave the GPU: sample there
+            // and receive only the token id (plus compact logprob info).
+            #[cfg(feature = "gpu")]
+            let (tok, lp_info) = if device_sampling {
+                let sampled =
+                    model.sample_device(&device_spec, &completion, rng.next_f64() as f32)?;
+                let info = params.logprobs.then(|| TokenLogprob {
+                    token: self.tokenizer.decode(&[sampled.token], false),
+                    token_id: sampled.token,
+                    logprob: sampled.logprob,
+                    top: sampled
+                        .top
+                        .into_iter()
+                        .map(|(id, lp)| Logprob {
+                            token: self.tokenizer.decode(&[id], false),
+                            token_id: id,
+                            logprob: lp,
+                        })
+                        .collect(),
+                });
+                (sampled.token, info)
+            } else {
+                let tok = sample(&logits, params, &mut rng, &completion);
+                (
+                    tok,
+                    params.logprobs.then(|| {
+                        logprob_info(
+                            &logits,
+                            params,
+                            &completion,
+                            tok,
+                            params.top_logprobs,
+                            &self.tokenizer,
+                        )
+                    }),
+                )
+            };
+            #[cfg(not(feature = "gpu"))]
+            let (tok, lp_info) = {
+                let tok = sample(&logits, params, &mut rng, &completion);
+                (
+                    tok,
+                    params.logprobs.then(|| {
+                        logprob_info(
+                            &logits,
+                            params,
+                            &completion,
+                            tok,
+                            params.top_logprobs,
+                            &self.tokenizer,
+                        )
+                    }),
+                )
+            };
+            if is_stop_token(tok, &self.tokenizer) || params.stop_tokens.contains(&tok) {
+                finish = "stop".into();
+                break;
+            }
+
+            // Reasoning delimiters toggle the output stream but are never
+            // emitted. They must still be fed through the model: skipping
+            // forward() would desync the KV cache / recurrent state / position
+            // from the token sequence the model itself generated.
+            if router.is_delimiter(tok) {
+                if device_sampling {
+                    model.forward_device(&[tok])?;
+                } else {
+                    logits = model.forward(&[tok])?;
+                }
+                if router.toggle(tok, &mut on_token) {
+                    finish = "stop".into();
+                    break;
+                }
+                continue;
+            }
+            completion.push(tok);
+            if let Some(info) = lp_info {
+                logprobs.push(info);
+            }
+
+            // Decode bytes are assembled into complete UTF-8 characters, then
+            // routed through the stop-string tail buffer before streaming.
+            let stopped = if !self.tokenizer.is_special(tok) {
+                router.push(&self.tokenizer.decode_token_bytes(tok), &mut on_token)
+            } else {
+                false
+            };
+            // Emit the logprob delta *after* this token's content delta. The
+            // old order put logprobs before content, which is not how OpenAI
+            // chunks a token's output position.
+            if params.logprobs {
+                if let Some(info) = logprobs.last() {
+                    on_logprob(info);
+                }
+            }
+            if stopped {
+                finish = "stop".into();
+                break;
+            }
+            if device_sampling {
+                model.forward_device(&[tok])?;
+            } else {
+                logits = model.forward(&[tok])?;
+            }
+
+            // Report decode progress every DECODE_BATCH generated tokens.
+            let generated = step + 1;
+            if generated.is_multiple_of(DECODE_BATCH) {
+                let secs = decode_start.elapsed().as_secs_f64().max(1e-6);
+                eprintln!(
+                    "[decode] {} tokens generated  ({:.2} tok/s)",
+                    generated,
+                    generated as f64 / secs
+                );
+            }
+        }
+        let decode_secs = decode_start.elapsed().as_secs_f64().max(1e-6);
+
+        // Emit the withheld tail and any trailing UTF-8 bytes.
+        router.finish(&mut on_token);
+
+        let result = GenResult {
+            text: router.content,
+            reasoning_content: router.reasoning,
+            prompt_tokens,
+            completion_tokens: completion.len(),
+            finish_reason: finish,
+            logprobs,
+            prefill_seconds: prefill_secs,
+            decode_seconds: decode_secs,
+        };
+        eprintln!(
+            "[done] {} tokens in {:.2}s  ({:.2} tok/s)  finish_reason={}  (prefill {:.2}s, decode {:.2}s)",
+            result.completion_tokens,
+            result.decode_seconds,
+            result.completion_tokens as f64 / result.decode_seconds,
+            result.finish_reason,
+            result.prefill_seconds,
+            result.decode_seconds
+        );
+
+        Ok(result)
+    }
+
+    #[cfg(test)]
+    pub fn run_chat<F>(
+        &self,
+        messages: &[Message],
+        params: &Params,
+        on_token: F,
+    ) -> Result<GenResult, String>
+    where
+        F: FnMut(&str, bool) -> bool,
+    {
+        self.run_chat_inner(messages, params, on_token, |_| {})
+    }
+
+    #[cfg(test)]
+    pub fn run_chat_inner<F, G>(
+        &self,
+        messages: &[Message],
+        params: &Params,
+        on_token: F,
+        on_logprob: G,
+    ) -> Result<GenResult, String>
+    where
+        F: FnMut(&str, bool) -> bool,
+        G: FnMut(&TokenLogprob),
+    {
+        self.run_chat_inner_with_prefill(messages, params, None, on_token, on_logprob)
+    }
+
+    /// Prefill once for a chat request so several choices can share it.
+    pub fn prepare_chat_prefill(
+        &self,
+        messages: &[Message],
+        params: &Params,
+    ) -> Result<PrefillState, String> {
+        let prompt = self.render_chat_prompt(messages, params);
+        let ids = self.tokenizer.encode(&prompt);
+        self.prepare_prefill(&ids, params.deadline)
+    }
+
+    fn render_chat_prompt(&self, messages: &[Message], params: &Params) -> String {
+        // With `tools`, Qwen3.5 injects a tool-definition preamble into the
+        // system turn (merged with any user-supplied system message).
+        let mut rendered: Vec<Message> =
+            apply_response_format_chat(messages, params.response_format);
+        if let Some(tools) = &params.tools {
+            let mut sys = tools_system_prompt(tools);
+            if rendered.first().is_some_and(|m| m.role == "system") {
+                let user_sys = rendered[0].content.trim();
+                if !user_sys.is_empty() {
+                    sys.push_str("\n\n");
+                    sys.push_str(user_sys);
+                }
+                rendered.remove(0);
+            }
+            rendered.insert(
+                0,
+                Message {
+                    role: "system".into(),
+                    content: sys,
+                    ..Default::default()
+                },
+            );
+        }
+        apply_chat_template(&rendered, true, params.enable_thinking)
+    }
+
+    pub fn run_chat_inner_with_prefill<F, G>(
+        &self,
+        messages: &[Message],
+        params: &Params,
+        prefill: Option<&PrefillState>,
+        on_token: F,
+        on_logprob: G,
+    ) -> Result<GenResult, String>
+    where
+        F: FnMut(&str, bool) -> bool,
+        G: FnMut(&TokenLogprob),
+    {
+        let prompt = self.render_chat_prompt(messages, params);
+        let prompt_ids = self.tokenizer.encode(&prompt);
+        self.generate_inner(
+            prompt_ids,
+            params,
+            true,
+            params.enable_thinking,
+            prefill,
+            on_token,
+            on_logprob,
+        )
+    }
+
+    /// Prefill once for a completions request so several choices can share it.
+    pub fn prepare_completion_prefill(
+        &self,
+        prompt: &str,
+        params: &Params,
+    ) -> Result<PrefillState, String> {
+        let prompt = apply_response_format_text(prompt, params.response_format);
+        let ids = self.tokenizer.encode(&prompt);
+        self.prepare_prefill(&ids, params.deadline)
+    }
+
+    pub fn run_completion_inner_with_prefill<F, G>(
+        &self,
+        prompt: &str,
+        params: &Params,
+        prefill: Option<&PrefillState>,
+        on_token: F,
+        on_logprob: G,
+    ) -> Result<GenResult, String>
+    where
+        F: FnMut(&str, bool) -> bool,
+        G: FnMut(&TokenLogprob),
+    {
+        let prompt = apply_response_format_text(prompt, params.response_format);
+        let prompt_ids = self.tokenizer.encode(&prompt);
+        self.generate_inner(
+            prompt_ids, params, false, false, prefill, on_token, on_logprob,
+        )
+    }
+}
+
+fn is_stop_token(tok: u32, tokz: &Tokenizer) -> bool {
+    tokz.eos_id().map(|e| tok == e).unwrap_or(false)
+}
+
+/// Repetition penalty + temperature + top-k + top-p sampling.
+/// `history` is the tokens generated so far; each distinct token in it gets
+/// its logit divided by `repetition_penalty` (positive) or multiplied (negative),
+/// which breaks greedy repetition loops when the penalty is > 1.
+pub(crate) fn prepare_logits<'a>(
+    logits: &'a [f32],
+    params: &Params,
+    history: &[u32],
+    buf: &'a mut Vec<f32>,
+) -> &'a [f32] {
+    let rep = params.repetition_penalty;
+    let need_copy = (rep > 0.0 && rep != 1.0)
+        || params.presence_penalty != 0.0
+        || params.frequency_penalty != 0.0
+        || !params.logit_bias.is_empty();
+    // Only copy the logits when some logit adjustment actually applies.
+    if !need_copy {
+        return logits;
+    }
+    buf.clear();
+    buf.extend_from_slice(logits);
+    {
+        let penalized = &mut buf[..];
+        let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for &t in history {
+            let i = t as usize;
+            if i < penalized.len() && rep > 0.0 && rep != 1.0 && seen.insert(t) {
+                if penalized[i] > 0.0 {
+                    penalized[i] /= rep;
+                } else {
+                    penalized[i] *= rep;
+                }
+            }
+        }
+        if params.presence_penalty != 0.0 || params.frequency_penalty != 0.0 {
+            let mut counts: HashMap<u32, usize> = HashMap::new();
+            for &t in history {
+                *counts.entry(t).or_insert(0) += 1;
+            }
+            for (&t, &count) in &counts {
+                let i = t as usize;
+                if i < penalized.len() {
+                    penalized[i] -= params.presence_penalty;
+                    penalized[i] -= params.frequency_penalty * count as f32;
+                }
+            }
+        }
+        for &(id, bias) in &params.logit_bias {
+            let i = id as usize;
+            if i < penalized.len() {
+                penalized[i] += bias;
+            }
+        }
+    }
+    buf
+}
+
+/// Sample after applying logit processors (penalties and bias), sharing that
+/// work with `logprob_info` so reported probabilities match the distribution
+/// the token was drawn from.
+pub(crate) fn sample(logits: &[f32], params: &Params, rng: &mut Rng, history: &[u32]) -> u32 {
+    let mut buf = Vec::new();
+    let logits = prepare_logits(logits, params, history, &mut buf);
+
+    let temp = params.temperature;
+    if temp <= 0.0 {
+        return argmax(logits);
+    }
+
+    let n = logits.len();
+    let top_k = if (1..n).contains(&params.top_k) {
+        params.top_k
+    } else {
+        0
+    };
+
+    // Plain temperature sampling needs neither a sort nor an allocation.
+    if top_k == 0 && params.top_p >= 1.0 {
+        return sample_softmax(logits, temp, rng);
+    }
+
+    // One candidate list; top-k uses an O(n) partition followed by a sort of
+    // only the retained candidates instead of sorting the whole vocabulary.
+    let mut scores: Vec<(usize, f32)> = logits
+        .iter()
+        .enumerate()
+        .map(|(i, &l)| (i, l / temp))
+        .collect();
+    if top_k > 0 {
+        scores.select_nth_unstable_by(top_k, |a, b| {
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        scores.truncate(top_k);
+    }
+    scores.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    if scores.is_empty() {
+        return 0;
+    }
+
+    // `exp` is monotonic, so logit order equals probability order. Two passes
+    // over the candidates avoid a separate probability vector.
+    let max = scores[0].1;
+    // Draw in f64: casting a near-1.0 f64 to f32 can round it up to exactly
+    // 1.0, making `target == mass` and biasing the last candidate.
+    let sum: f64 = scores.iter().map(|&(_, s)| (s - max).exp() as f64).sum();
+    let mass = sum * params.top_p.clamp(0.0, 1.0) as f64;
+    let target = rng.next_f64() * mass;
+    let mut cum = 0.0f64;
+    for &(idx, s) in &scores {
+        cum += (s - max).exp() as f64;
+        if cum >= target {
+            return idx as u32;
+        }
+    }
+    scores.last().map(|&(idx, _)| idx as u32).unwrap_or(0)
+}
+
+/// Weighted sampling over every logit with no helper vector: one pass for the
+/// softmax denominator, one to draw from the CDF.
+fn sample_softmax(logits: &[f32], temp: f32, rng: &mut Rng) -> u32 {
+    if logits.is_empty() {
+        return 0;
+    }
+    let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max) / temp;
+    let sum: f64 = logits.iter().map(|&l| (l / temp - max).exp() as f64).sum();
+    let target = rng.next_f64() * sum;
+    let mut cum = 0.0f64;
+    for (i, &l) in logits.iter().enumerate() {
+        cum += (l / temp - max).exp() as f64;
+        if cum >= target {
+            return i as u32;
+        }
+    }
+    (logits.len() - 1) as u32
+}
+
+fn argmax(v: &[f32]) -> u32 {
+    let mut best = 0usize;
+    let mut bv = f32::NEG_INFINITY;
+    for (i, &x) in v.iter().enumerate() {
+        if x > bv {
+            bv = x;
+            best = i;
+        }
+    }
+    best as u32
+}
+
+/// Each choice gets a distinct RNG stream; with a supplied seed choice 0 keeps
+/// that exact seed and later choices use increasing seeds. Greedy (temp 0)
+/// requests still produce identical choices, as with OpenAI.
+pub(crate) fn choice_seeds(params: &Params, n: usize) -> Vec<Option<u64>> {
+    let base = params.seed.unwrap_or_else(default_seed);
+    (0..n).map(|i| Some(base.wrapping_add(i as u64))).collect()
+}
+
+/// Log probability of `tok` plus the `top_n` most likely alternatives, taken
+/// from the same processed logits used for sampling (before temperature/top-p).
+pub(crate) fn logprob_info(
+    logits: &[f32],
+    params: &Params,
+    history: &[u32],
+    tok: u32,
+    top_n: usize,
+    tokz: &Tokenizer,
+) -> TokenLogprob {
+    let mut buf = Vec::new();
+    let p = prepare_logits(logits, params, history, &mut buf);
+    let (max, sum) = if p.is_empty() {
+        (0.0f64, 1.0f64)
+    } else {
+        let max = p.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let max = if max.is_finite() { max } else { 0.0 };
+        let sum: f64 = p.iter().map(|&v| (v as f64 - max).exp()).sum();
+        (max, sum)
+    };
+    let lp = |v: f32| (v as f64 - max - sum.ln()) as f32;
+
+    // Bounded top-k: collecting and sorting the whole vocabulary allocated a
+    // ~4 MB Vec per token with logprobs enabled. Keep only `top_n` entries,
+    // in descending score order, while scanning once.
+    let k = top_n.min(p.len());
+    let mut top: Vec<(usize, f32)> = Vec::with_capacity(k);
+    for (i, &v) in p.iter().enumerate() {
+        if top.len() < k {
+            top.push((i, v));
+            if top.len() == k {
+                top.sort_unstable_by(|a, b| {
+                    b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+        } else if k > 0 && v > top[k - 1].1 {
+            top[k - 1] = (i, v);
+            let mut j = k - 1;
+            while j > 0 && top[j].1 > top[j - 1].1 {
+                top.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+    }
+    let top = top
+        .into_iter()
+        .map(|(id, v)| Logprob {
+            token: tokz.decode(&[id as u32], false),
+            token_id: id as u32,
+            logprob: lp(v),
+        })
+        .collect();
+
+    let id = (tok as usize).min(p.len().saturating_sub(1));
+    TokenLogprob {
+        token: tokz.decode(&[tok], false),
+        token_id: tok,
+        logprob: p.get(id).map(|&v| lp(v)).unwrap_or(f32::NEG_INFINITY),
+        top,
+    }
+}
+
+pub(crate) fn now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as f64)
+        .unwrap_or(0.0)
+}
+
+/// Generate a seed for unseeded requests. Wall-clock time alone repeats for
+/// concurrent requests, so mix in the pid and a monotonic counter.
+pub(crate) fn default_seed() -> u64 {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let c = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    t ^ (std::process::id() as u64).wrapping_mul(0x9E3779B97F4A7C15)
+        ^ c.wrapping_mul(0xBF58476D1CE4E5B9)
+}
+
+pub(crate) fn gen_id(prefix: &str) -> String {
+    let c = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "{}-{:016x}",
+        prefix,
+        now() as u64 ^ ((std::process::id() as u64) << 32) ^ c
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::ResponseFormat;
+    use crate::testutil::tiny_engine;
+    use std::sync::Arc;
+
+    #[test]
+
+    fn repetition_penalty_breaks_greedy_loop() {
+        let mut params = Params {
+            temperature: 0.0, // greedy
+
+            ..Default::default()
+        };
+
+        let mut rng = Rng::new(1);
+
+        // Token 5 has the highest logit; with a history containing it, a
+
+        // repetition penalty > 1 should make a different token win.
+
+        let logits = [1.0f32, 2.0, 3.0, 4.0, 5.0, 10.0];
+
+        assert_eq!(sample(&logits, &params, &mut rng, &[]), 5);
+
+        params.repetition_penalty = 2.0;
+
+        assert_eq!(sample(&logits, &params, &mut rng, &[5]), 4);
+
+        // Repeated history entries must not stack (HashSet dedup).
+
+        assert_eq!(sample(&logits, &params, &mut rng, &[5, 5, 5]), 4);
+    }
+
+    #[test]
+
+    fn generation_is_clamped_to_remaining_context() {
+        let engine = Engine::new(
+            crate::model::Model::tiny(),
+            Tokenizer::tiny(),
+            "tiny-model".into(),
+            64,
+            true,
+        );
+
+        let params = Params {
+            temperature: 0.0,
+
+            max_tokens: 1000,
+
+            enable_thinking: false,
+
+            ..Default::default()
+        };
+
+        let messages = vec![Message {
+            role: "user".into(),
+
+            content: "hi".into(),
+
+            ..Default::default()
+        }];
+
+        let res = engine.run_chat(&messages, &params, |_, _| true).unwrap();
+
+        assert!(res.completion_tokens > 0);
+
+        assert!(res.completion_tokens <= 64 - res.prompt_tokens);
+
+        assert_eq!(res.finish_reason, "length");
+
+        // A prompt that already fills the context returns cleanly instead of
+
+        // failing in `forward` on the first decode step.
+
+        let full = engine
+            .generate(vec![0u32; 64], &params, false, false, |_, _| true)
+            .unwrap();
+
+        assert_eq!(full.completion_tokens, 0);
+
+        assert_eq!(full.finish_reason, "length");
+
+        assert!(full.text.is_empty());
+
+        // An empty prompt has no distribution to sample from.
+
+        assert!(engine
+            .generate(vec![], &params, false, false, |_, _| true)
+            .is_err());
+    }
+
+    #[test]
+
+    fn generation_deadline_stops_before_first_token() {
+        let engine = tiny_engine();
+
+        let params = Params {
+            temperature: 0.0,
+
+            max_tokens: 64,
+
+            enable_thinking: false,
+
+            deadline: Some(Instant::now()), // already expired
+
+            ..Default::default()
+        };
+
+        let messages = vec![Message {
+            role: "user".into(),
+
+            content: "hi".into(),
+
+            ..Default::default()
+        }];
+
+        // An expired deadline is now rejected during prefill, before the
+
+        // first token is sampled (both for n == 1 and the shared-prefill path).
+
+        let err = engine
+            .run_chat(&messages, &params, |_, _| true)
+            .err()
+            .unwrap();
+
+        assert!(err.contains("deadline"), "unexpected error: {}", err);
+    }
+
+    #[test]
+
+    fn generation_deadline_stops_during_decode() {
+        let engine = tiny_engine();
+
+        let params = Params {
+            temperature: 0.0,
+
+            max_tokens: 64,
+
+            enable_thinking: false,
+
+            // Enough time for the tiny prefill, not for a slow decode loop.
+            deadline: Some(Instant::now() + Duration::from_millis(100)),
+
+            ..Default::default()
+        };
+
+        let messages = vec![Message {
+            role: "user".into(),
+
+            content: "hi".into(),
+
+            ..Default::default()
+        }];
+
+        let res = engine
+            .run_chat(&messages, &params, |_, _| {
+                std::thread::sleep(Duration::from_millis(120));
+
+                true
+            })
+            .unwrap();
+
+        assert!(
+            res.completion_tokens < 64,
+            "generation ran past the deadline"
+        );
+
+        assert_eq!(res.finish_reason, "length");
+    }
+
+    #[test]
+
+    fn generation_reports_prefill_and_decode_time_separately() {
+        let engine = tiny_engine();
+
+        let params = Params {
+            temperature: 0.0,
+
+            max_tokens: 4,
+
+            enable_thinking: false,
+
+            ..Default::default()
+        };
+
+        let messages = vec![Message {
+            role: "user".into(),
+
+            content: "hi".into(),
+
+            ..Default::default()
+        }];
+
+        // A fresh request times both phases.
+
+        let fresh = engine.run_chat(&messages, &params, |_, _| true).unwrap();
+
+        assert!(fresh.prefill_seconds > 0.0, "fresh prefill must be timed");
+
+        assert!(fresh.decode_seconds > 0.0, "decode loop must be timed");
+
+        assert!(fresh.completion_tokens > 0);
+
+        // A shared (restored) prefill reports 0 for that phase — its cost is
+
+        // accounted for by the request that prepared it — but decode is timed.
+
+        let prefill = engine.prepare_chat_prefill(&messages, &params).unwrap();
+
+        let restored = engine
+            .run_chat_inner_with_prefill(&messages, &params, Some(&prefill), |_, _| true, |_| {})
+            .unwrap();
+
+        assert_eq!(restored.prompt_tokens, fresh.prompt_tokens);
+
+        assert_eq!(restored.prefill_seconds, 0.0);
+
+        assert!(restored.decode_seconds > 0.0);
+    }
+
+    #[test]
+
+    fn multiple_instances_serve_concurrent_requests() {
+        let engine = Arc::new(Engine::new_with_instances(
+            crate::model::Model::tiny(),
+            Tokenizer::tiny(),
+            "tiny-model".into(),
+            8,
+            false,
+            2,
+        ));
+
+        let params = Params {
+            temperature: 0.0,
+
+            max_tokens: 4,
+
+            enable_thinking: false,
+
+            ..Default::default()
+        };
+
+        let mut handles = Vec::new();
+
+        for _ in 0..2 {
+            let engine = engine.clone();
+
+            let p = params.clone();
+
+            handles.push(std::thread::spawn(move || {
+                let messages = vec![Message {
+                    role: "user".into(),
+
+                    content: "hi".into(),
+
+                    ..Default::default()
+                }];
+
+                engine
+                    .run_chat(&messages, &p, |_, _| true)
+                    .expect("concurrent generation should succeed")
+            }));
+        }
+
+        for h in handles {
+            let res = h.join().expect("worker thread panicked");
+
+            assert!(res.completion_tokens > 0);
+        }
+    }
+
+    #[test]
+
+    fn admission_bounds_queued_requests() {
+        let engine = tiny_engine();
+
+        let guards: Vec<_> = (0..MAX_QUEUED_REQUESTS)
+            .map(|_| engine.try_admit().expect("slot should be available"))
+            .collect();
+
+        assert!(
+            engine.try_admit().is_none(),
+            "over-admission must be rejected"
+        );
+
+        drop(guards);
+
+        assert!(
+            engine.try_admit().is_some(),
+            "slots must be released on drop"
+        );
+    }
+
+    #[test]
+
+    fn prefill_honours_request_deadline() {
+        let engine = tiny_engine();
+
+        let ids = engine.tokenizer.encode("hello");
+
+        let err = engine
+            .prepare_prefill(&ids, Some(Instant::now()))
+            .err()
+            .unwrap();
+
+        assert!(err.contains("deadline"), "unexpected error: {}", err);
+
+        assert!(engine.prepare_prefill(&ids, None).is_ok());
+
+        // The n == 1 path prefills inline in generate_inner, not through
+
+        // prepare_prefill: it must honour the same deadline.
+
+        let messages = vec![Message {
+            role: "user".into(),
+
+            content: "hello".into(),
+
+            ..Default::default()
+        }];
+
+        let params = Params {
+            max_tokens: 4,
+
+            deadline: Some(Instant::now()),
+
+            ..Default::default()
+        };
+
+        let err = engine
+            .run_chat(&messages, &params, |_, _| true)
+            .err()
+            .unwrap();
+
+        assert!(err.contains("deadline"), "unexpected error: {}", err);
+    }
+
+    #[test]
+
+    fn prefill_reuse_matches_fresh_prefill() {
+        let engine = tiny_engine();
+
+        let messages = vec![Message {
+            role: "user".into(),
+
+            content: "hi".into(),
+
+            ..Default::default()
+        }];
+
+        let params = Params {
+            temperature: 0.0,
+
+            max_tokens: 16,
+
+            enable_thinking: false,
+
+            seed: Some(123),
+
+            ..Default::default()
+        };
+
+        // Old behavior: every choice re-runs the prompt forward pass.
+
+        let fresh = engine.run_chat(&messages, &params, |_, _| true).unwrap();
+
+        // New behavior: one prefill, restored for the choice.
+
+        let prefill = engine.prepare_chat_prefill(&messages, &params).unwrap();
+
+        let reused = engine
+            .run_chat_inner_with_prefill(&messages, &params, Some(&prefill), |_, _| true, |_| {})
+            .unwrap();
+
+        assert_eq!(fresh.text, reused.text);
+
+        assert_eq!(fresh.reasoning_content, reused.reasoning_content);
+
+        assert_eq!(fresh.completion_tokens, reused.completion_tokens);
+
+        assert_eq!(fresh.finish_reason, reused.finish_reason);
+
+        assert_eq!(fresh.logprobs.len(), reused.logprobs.len());
+
+        for (a, b) in fresh.logprobs.iter().zip(&reused.logprobs) {
+            assert_eq!(a.token_id, b.token_id);
+
+            assert!((a.logprob - b.logprob).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+
+    fn flush_utf8_buffers_incomplete_chars() {
+        let mut buf = Vec::new();
+
+        let mut target = String::new();
+
+        // Emoji 😊 = 4 bytes F0 9F 98 8A. Feed first 3 bytes: nothing emitted.
+
+        buf.extend_from_slice(&[0xF0, 0x9F, 0x98]);
+
+        assert_eq!(flush_utf8(&mut buf, &mut target), "");
+
+        assert_eq!(buf.len(), 3);
+
+        assert!(target.is_empty());
+
+        // Complete the char: emit it.
+
+        buf.push(0x8A);
+
+        assert_eq!(flush_utf8(&mut buf, &mut target), "😊");
+
+        assert_eq!(target, "😊");
+
+        assert!(buf.is_empty());
+
+        // ASCII after multibyte works too.
+
+        buf.extend_from_slice(b"ok!");
+
+        assert_eq!(flush_utf8(&mut buf, &mut target), "ok!");
+
+        assert_eq!(target, "😊ok!");
+    }
+
+    #[test]
+
+    fn router_delimiters_toggle_streams_and_flush_before_switch() {
+        let mut r = OutputRouter::new(true, true, vec![]);
+
+        let mut emitted: Vec<(String, bool)> = Vec::new();
+
+        assert!(r.in_reasoning);
+
+        assert!(r.is_delimiter(TOK_THINK_START));
+
+        assert!(r.is_delimiter(TOK_THINK_END));
+
+        assert!(!r.is_delimiter(248_000));
+
+        // Text generated as reasoning is flushed to that stream before </think>.
+
+        {
+            let mut emit = |s: &str, reasoning: bool| {
+                emitted.push((s.into(), reasoning));
+
+                true
+            };
+
+            assert!(!r.push(b"think", &mut emit));
+
+            assert!(!r.toggle(TOK_THINK_END, &mut emit));
+        }
+
+        assert!(!r.in_reasoning);
+
+        assert_eq!(r.reasoning, "think");
+
+        assert!(emitted.iter().any(|(s, b)| s == "think" && *b));
+
+        // Subsequent text goes to the answer stream.
+
+        {
+            let mut emit = |s: &str, reasoning: bool| {
+                emitted.push((s.into(), reasoning));
+
+                true
+            };
+
+            assert!(!r.push(b"answer", &mut emit));
+
+            r.finish(&mut emit);
+        }
+
+        assert_eq!(r.content, "answer");
+
+        assert!(emitted.iter().any(|(s, b)| s == "answer" && !*b));
+    }
+
+    #[test]
+
+    fn router_multibyte_char_does_not_cross_stream_switch() {
+        let mut r = OutputRouter::new(true, false, vec![]);
+
+        let mut emitted: Vec<(String, bool)> = Vec::new();
+
+        let mut emit = |s: &str, reasoning: bool| {
+            emitted.push((s.into(), reasoning));
+
+            true
+        };
+
+        r.toggle(TOK_THINK_START, &mut emit);
+
+        assert!(r.in_reasoning);
+
+        // First three bytes of an emoji, then a delimiter before the last byte.
+
+        r.push(&[0xF0, 0x9F, 0x98], &mut emit);
+
+        r.toggle(TOK_THINK_END, &mut emit);
+
+        r.push(&[0x8A], &mut emit);
+
+        r.finish(&mut emit);
+
+        // The partial bytes were flushed to the reasoning stream before the
+
+        // switch; the leftover continuation byte cannot form an emoji in the
+
+        // answer stream.
+
+        assert!(r.reasoning.contains('\u{fffd}'));
+
+        assert!(emitted.iter().any(|(s, b)| s.contains('\u{fffd}') && *b));
+
+        assert!(!r.content.contains('😊'));
+
+        assert!(!emitted.iter().any(|(s, b)| !*b && s.contains('😊')));
+    }
+
+    #[test]
+
+    fn router_strips_stop_string_before_streaming() {
+        let mut r = OutputRouter::new(false, false, vec!["STOP".into()]);
+
+        let mut emitted: Vec<String> = Vec::new();
+
+        let mut emit = |s: &str, _: bool| {
+            emitted.push(s.to_string());
+
+            true
+        };
+
+        assert!(!r.push(b"Hello ", &mut emit));
+
+        assert!(!r.push(b"world", &mut emit));
+
+        assert!(!r.push(b"ST", &mut emit));
+
+        assert!(r.push(b"OP", &mut emit));
+
+        r.finish(&mut emit);
+
+        assert_eq!(r.content, "Hello world");
+
+        let streamed: String = emitted.concat();
+
+        assert!(!streamed.contains("STOP"), "streamed={:?}", streamed);
+
+        assert_eq!(streamed, "Hello world");
+    }
+
+    #[test]
+
+    fn router_strips_overlapping_stop_strings() {
+        let mut r = OutputRouter::new(false, false, vec!["STOP".into(), "OP".into()]);
+
+        let mut emitted = String::new();
+
+        let mut emit = |s: &str, _: bool| {
+            emitted.push_str(s);
+
+            true
+        };
+
+        assert!(!r.push(b"answer ", &mut emit));
+
+        assert!(r.push(b"STOP", &mut emit));
+
+        assert_eq!(r.content, "answer ");
+
+        assert_eq!(emitted, "answer ");
+    }
+
+    #[test]
+
+    fn router_strips_longest_overlapping_stop_regardless_of_order() {
+        // The shorter suffix is listed first on purpose: matching in user
+
+        // order used to leave "ST" in the answer.
+
+        let mut r = OutputRouter::new(false, false, vec!["OP".into(), "STOP".into()]);
+
+        let mut emitted = String::new();
+
+        let mut emit = |s: &str, _: bool| {
+            emitted.push_str(s);
+
+            true
+        };
+
+        assert!(!r.push(b"answer ", &mut emit));
+
+        assert!(r.push(b"STOP", &mut emit));
+
+        assert_eq!(r.content, "answer ");
+
+        assert_eq!(emitted, "answer ");
+    }
+
+    #[test]
+
+    fn router_applies_stop_strings_inside_reasoning() {
+        let mut r = OutputRouter::new(true, true, vec!["HALT".into()]);
+
+        let mut emitted: Vec<(String, bool)> = Vec::new();
+
+        let mut emit = |s: &str, reasoning: bool| {
+            emitted.push((s.to_string(), reasoning));
+
+            true
+        };
+
+        assert!(!r.push(b"think ", &mut emit));
+
+        assert!(r.push(b"HALT", &mut emit));
+
+        assert_eq!(r.reasoning, "think ");
+
+        assert!(emitted.iter().all(|(_, is_reasoning)| *is_reasoning));
+
+        let text: String = emitted.iter().map(|(s, _)| s.as_str()).collect();
+
+        assert!(!text.contains("HALT"), "streamed={:?}", text);
+    }
+
+    #[test]
+
+    fn logprob_info_matches_log_softmax_and_applies_penalties() {
+        let tokz = Tokenizer::tiny();
+
+        let p = Params::default();
+
+        let logits = [1.0f32, 2.0, 3.0, 4.0];
+
+        let info = logprob_info(&logits, &p, &[], 3, 2, &tokz);
+
+        let max = 4.0f64;
+
+        let sum: f64 = logits.iter().map(|&v| (v as f64 - max).exp()).sum();
+
+        let expected = (4.0f64 - max) - sum.ln();
+
+        assert!((info.logprob as f64 - expected).abs() < 1e-5);
+
+        assert_eq!(info.token_id, 3);
+
+        assert_eq!(info.top.len(), 2);
+
+        assert_eq!(info.top[0].token_id, 3); // highest logit first
+
+        assert!(info.top[0].logprob >= info.top[1].logprob);
+
+        // top_n is capped by the vocabulary size.
+
+        assert_eq!(logprob_info(&logits, &p, &[], 0, 99, &tokz).top.len(), 4);
+
+        // Repetition penalties are applied before logprobs are computed.
+
+        let mut penalized = Params {
+            repetition_penalty: 2.0,
+
+            ..Default::default()
+        };
+
+        penalized.temperature = 0.0;
+
+        let before = logprob_info(&logits, &p, &[], 3, 0, &tokz).logprob;
+
+        let after = logprob_info(&logits, &penalized, &[3], 3, 0, &tokz).logprob;
+
+        assert!(after < before, "before={} after={}", before, after);
+    }
+
+    #[test]
+
+    fn choice_seeds_and_response_format_hints() {
+        let p = Params {
+            seed: Some(123),
+
+            ..Default::default()
+        };
+
+        assert_eq!(choice_seeds(&p, 3), vec![Some(123), Some(124), Some(125)]);
+
+        assert_eq!(apply_response_format_text("hi", ResponseFormat::Text), "hi");
+
+        let hinted = apply_response_format_text("hi", ResponseFormat::JsonObject);
+
+        assert!(hinted.starts_with("hi"));
+
+        assert!(hinted.contains("valid JSON object"));
+
+        let msgs = vec![Message {
+            role: "user".into(),
+
+            content: "hi".into(),
+
+            ..Default::default()
+        }];
+
+        let out = apply_response_format_chat(&msgs, ResponseFormat::JsonObject);
+
+        assert_eq!(out.len(), 1);
+
+        assert!(out[0].content.contains("valid JSON object"));
+
+        // A trailing assistant turn gets a fresh user turn with the hint.
+
+        let msgs = vec![Message {
+            role: "assistant".into(),
+
+            content: "hi".into(),
+
+            ..Default::default()
+        }];
+
+        let out = apply_response_format_chat(&msgs, ResponseFormat::JsonObject);
+
+        assert_eq!(out.len(), 2);
+
+        assert_eq!(out[1].role, "user");
+    }
+
+    /// The pre-Phase-1 sampling algorithm, kept as a reference for equivalence.
+    fn reference_sample(logits: &[f32], p: &Params, rng: &mut Rng, history: &[u32]) -> u32 {
+        let mut logits = logits.to_vec();
+
+        if p.repetition_penalty > 0.0 && p.repetition_penalty != 1.0 {
+            let mut seen = std::collections::HashSet::new();
+
+            for &t in history {
+                let i = t as usize;
+
+                if i < logits.len() && seen.insert(t) {
+                    if logits[i] > 0.0 {
+                        logits[i] /= p.repetition_penalty;
+                    } else {
+                        logits[i] *= p.repetition_penalty;
+                    }
+                }
+            }
+        }
+
+        if p.temperature <= 0.0 {
+            return argmax(&logits);
+        }
+
+        let mut scores: Vec<(usize, f32)> = logits
+            .iter()
+            .enumerate()
+            .map(|(i, &l)| (i, l / p.temperature))
+            .collect();
+
+        if (1..=logits.len()).contains(&p.top_k) {
+            scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+            scores.truncate(p.top_k);
+        }
+
+        let max = scores
+            .iter()
+            .map(|(_, s)| *s)
+            .fold(f32::NEG_INFINITY, f32::max);
+
+        let mut exps: Vec<f32> = scores.iter().map(|(_, s)| (s - max).exp()).collect();
+
+        let sum: f32 = exps.iter().sum();
+
+        for e in exps.iter_mut() {
+            *e /= sum;
+        }
+
+        let mut order: Vec<usize> = (0..scores.len()).collect();
+
+        order.sort_by(|&a, &b| {
+            exps[b]
+                .partial_cmp(&exps[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let mut cum = 0.0f32;
+
+        let mut keep = Vec::new();
+
+        for &i in &order {
+            keep.push(i);
+
+            cum += exps[i];
+
+            if cum >= p.top_p {
+                break;
+            }
+        }
+
+        let ksum: f32 = keep.iter().map(|&i| exps[i]).sum();
+
+        let r = rng.next_f64() as f32 * ksum;
+
+        let mut cdf = 0.0f32;
+
+        for &i in &keep {
+            cdf += exps[i];
+
+            if r <= cdf {
+                return i as u32;
+            }
+        }
+
+        keep.last().copied().unwrap_or(0) as u32
+    }
+
+    #[test]
+
+    fn greedy_sample_matches_reference() {
+        let logits: Vec<f32> = (0..256)
+            .map(|i| ((i * 7919) % 10007) as f32 * 0.01 - 3.0)
+            .collect();
+
+        let p = Params {
+            temperature: 0.0,
+
+            repetition_penalty: 1.2,
+
+            ..Default::default()
+        };
+
+        let history = [3u32, 3, 17];
+
+        let mut a = Rng::new(1);
+
+        let mut b = Rng::new(1);
+
+        assert_eq!(
+            sample(&logits, &p, &mut a, &history),
+            reference_sample(&logits, &p, &mut b, &history)
+        );
+    }
+
+    #[test]
+
+    fn sample_fast_path_distribution_matches_reference() {
+        let logits = [3.0f32, 2.0, 1.0, 0.0];
+
+        let p = Params {
+            temperature: 1.0,
+
+            ..Default::default()
+        };
+
+        let n = 20_000u64;
+
+        let mut new_counts = [0usize; 4];
+
+        let mut ref_counts = [0usize; 4];
+
+        for seed in 1..=n {
+            new_counts[sample(&logits, &p, &mut Rng::new(seed), &[]) as usize] += 1;
+
+            ref_counts[reference_sample(&logits, &p, &mut Rng::new(seed), &[]) as usize] += 1;
+        }
+
+        for i in 0..4 {
+            let a = new_counts[i] as f64 / n as f64;
+
+            let b = ref_counts[i] as f64 / n as f64;
+
+            assert!((a - b).abs() < 0.02, "token {}: new={} ref={}", i, a, b);
+        }
+    }
+
+    #[test]
+
+    fn sample_respects_top_p() {
+        // The dominant logit carries > 1 - 1e-4 of the mass, so a 0.5 nucleus
+
+        // must always keep only that token.
+
+        let logits = [10.0f32, 1.0, 0.0, -1.0];
+
+        let p = Params {
+            temperature: 1.0,
+
+            top_p: 0.5,
+
+            ..Default::default()
+        };
+
+        for seed in 0..128u64 {
+            assert_eq!(sample(&logits, &p, &mut Rng::new(seed), &[]), 0);
+        }
+    }
+
+    #[test]
+
+    fn sample_respects_top_k() {
+        let mut logits = vec![-5.0f32; 64];
+
+        logits[10] = 4.0;
+
+        logits[42] = 3.0;
+
+        let p = Params {
+            temperature: 0.7,
+
+            top_k: 2,
+
+            ..Default::default()
+        };
+
+        for seed in 0..64u64 {
+            let tok = sample(&logits, &p, &mut Rng::new(seed), &[]);
+
+            assert!(tok == 10 || tok == 42, "unexpected token {}", tok);
+        }
+    }
+
+    #[test]
+
+    fn request_ids_and_default_seeds_are_unique() {
+        assert_ne!(gen_id("chatcmpl"), gen_id("chatcmpl"));
+
+        assert_ne!(default_seed(), default_seed());
+    }
+
+    /// Thread count for the opt-in benchmarks: all available CPUs by default
+    /// (like the server), overridable with `EXLLAMA_BENCH_THREADS`.
+    fn bench_threads() -> usize {
+        std::env::var("EXLLAMA_BENCH_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+            })
+    }
+
+    /// Weight cache mode for the opt-in benchmarks (`--weight-mode` equivalent).
+    fn bench_weight_mode() -> String {
+        std::env::var("EXLLAMA_BENCH_WEIGHT_MODE").unwrap_or_else(|_| "f32".into())
+    }
+
+    /// Compute backend for the opt-in benchmarks (`--compute` equivalent).
+    /// Set to `scalar`, `blas` or `gpu` to A/B the decode paths on a given host.
+    fn bench_compute() -> String {
+        std::env::var("EXLLAMA_BENCH_COMPUTE").unwrap_or_else(|_| "auto".into())
+    }
+
+    /// Opt-in end-to-end throughput benchmark. Requires a real EXL3 model:
+    ///   EXLLAMA_BENCH_MODEL=/path/to/model cargo test --release \
+    ///       bench_generation_throughput -- --ignored --nocapture
+    /// Optional: EXLLAMA_BENCH_THREADS=N EXLLAMA_BENCH_WEIGHT_MODE=f16|f32|packed
+    ///           EXLLAMA_BENCH_COMPUTE=auto|scalar|blas|gpu
+    #[test]
+    #[ignore]
+    fn bench_generation_throughput() {
+        let dir = match std::env::var("EXLLAMA_BENCH_MODEL") {
+            Ok(p) => p,
+
+            Err(_) => return,
+        };
+
+        let threads = bench_threads();
+
+        let weight_mode = bench_weight_mode();
+
+        let compute = bench_compute();
+
+        // The server calls both at startup; benchmarks must do the same.
+
+        // Without them matmuls run sequentially (no threadpool) and fall back
+
+        // to single-threaded sgemm, making the numbers unrepresentative.
+
+        crate::threadpool::init(threads);
+
+        let backend = crate::compute::init(&compute, threads);
+
+        eprintln!(
+            "BENCH config: threads={} weight_mode={} compute={} backend={}",
+            threads,
+            weight_mode,
+            compute,
+            backend.name()
+        );
+
+        let model = crate::model::Model::load(&dir, 4096, threads, &weight_mode, "f16").unwrap();
+
+        let tok_path = std::path::Path::new(&dir).join("tokenizer.json");
+
+        let tokenizer = Tokenizer::load(&tok_path.to_string_lossy()).unwrap();
+
+        let engine = Engine::new(model, tokenizer, "bench".into(), 32, true);
+
+        let params = Params {
+            temperature: 0.0,
+
+            max_tokens: 32,
+
+            enable_thinking: false,
+
+            ..Default::default()
+        };
+
+        let messages = vec![Message {
+            role: "user".into(),
+
+            content: "Count: 1, 2, 3, 4,".into(),
+
+            ..Default::default()
+        }];
+
+        let t0 = std::time::Instant::now();
+
+        let res = engine.run_chat(&messages, &params, |_, _| true).unwrap();
+
+        let secs = t0.elapsed().as_secs_f64().max(1e-6);
+
+        let total = res.prompt_tokens + res.completion_tokens;
+
+        // Time the two phases separately: completion tokens / total request
+
+        // time was mislabeled "decode tok/s" (it included the prompt pass).
+
+        let prefill_rate = if res.prefill_seconds > 0.0 {
+            res.prompt_tokens as f64 / res.prefill_seconds
+        } else {
+            0.0
+        };
+
+        let decode_rate = if res.decode_seconds > 0.0 {
+            res.completion_tokens as f64 / res.decode_seconds
+        } else {
+            0.0
+        };
+
+        eprintln!(
+
+                "BENCH generation: {} prompt + {} completion tokens in {:.2}s ({:.2} tok/s overall, {:.2} prefill tok/s, {:.2} decode tok/s, finish={})",
+
+                res.prompt_tokens,
+
+                res.completion_tokens,
+
+                secs,
+
+                total as f64 / secs,
+
+                prefill_rate,
+
+                decode_rate,
+
+                res.finish_reason
+
+            );
+    }
+
+    /// Opt-in benchmark for the `n > 1` prefill reuse. Compare the time for
+    /// `n` fresh prefills against one prefill + n restored decodes.
+    ///   EXLLAMA_BENCH_MODEL=/path cargo test --release \
+    ///       bench_n_choices_prefill_reuse -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_n_choices_prefill_reuse() {
+        let dir = match std::env::var("EXLLAMA_BENCH_MODEL") {
+            Ok(p) => p,
+
+            Err(_) => return,
+        };
+
+        let threads = bench_threads();
+
+        let weight_mode = bench_weight_mode();
+
+        let compute = bench_compute();
+
+        crate::threadpool::init(threads);
+
+        let backend = crate::compute::init(&compute, threads);
+
+        eprintln!(
+            "BENCH config: threads={} weight_mode={} compute={} backend={}",
+            threads,
+            weight_mode,
+            compute,
+            backend.name()
+        );
+
+        let model = crate::model::Model::load(&dir, 4096, threads, &weight_mode, "f16").unwrap();
+
+        let tok_path = std::path::Path::new(&dir).join("tokenizer.json");
+
+        let tokenizer = Tokenizer::load(&tok_path.to_string_lossy()).unwrap();
+
+        let engine = Engine::new(model, tokenizer, "bench".into(), 32, false);
+
+        let params = Params {
+            temperature: 0.0,
+
+            max_tokens: 16,
+
+            enable_thinking: false,
+
+            ..Default::default()
+        };
+
+        let messages = vec![Message {
+            role: "user".into(),
+
+            content: "Count: 1, 2, 3, 4,".into(),
+
+            ..Default::default()
+        }];
+
+        const N: usize = 8;
+
+        let t0 = std::time::Instant::now();
+
+        for _ in 0..N {
+            engine.run_chat(&messages, &params, |_, _| true).unwrap();
+        }
+
+        let fresh = t0.elapsed().as_secs_f64();
+
+        let t0 = std::time::Instant::now();
+
+        let prefill = engine.prepare_chat_prefill(&messages, &params).unwrap();
+
+        for _ in 0..N {
+            engine
+                .run_chat_inner_with_prefill(
+                    &messages,
+                    &params,
+                    Some(&prefill),
+                    |_, _| true,
+                    |_| {},
+                )
+                .unwrap();
+        }
+
+        let reused = t0.elapsed().as_secs_f64();
+
+        eprintln!(
+            "BENCH n={}: fresh={:.2}s reused={:.2}s speedup={:.2}x",
+            N,
+            fresh,
+            reused,
+            fresh / reused.max(1e-6)
+        );
+    }
+}

@@ -30,14 +30,6 @@ impl F16Matrix {
 }
 
 impl Matrix {
-    pub fn zeros(rows: usize, cols: usize) -> Self {
-        Matrix {
-            rows,
-            cols,
-            data: vec![0.0f32; rows * cols],
-        }
-    }
-
     pub fn from_vec(rows: usize, cols: usize, data: Vec<f32>) -> Self {
         assert_eq!(data.len(), rows * cols, "matrix size mismatch");
         Matrix { rows, cols, data }
@@ -45,18 +37,6 @@ impl Matrix {
 
     pub fn row(&self, i: usize) -> &[f32] {
         &self.data[i * self.cols..(i + 1) * self.cols]
-    }
-
-    pub fn row_mut(&mut self, i: usize) -> &mut [f32] {
-        &mut self.data[i * self.cols..(i + 1) * self.cols]
-    }
-
-    pub fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
     }
 }
 
@@ -202,8 +182,11 @@ pub fn matmul_t_scalar(
 
 /// A raw mutable pointer that is explicitly `Send`, for sharing a base
 /// address across scoped threads that each write to disjoint regions.
+///
+/// Rust 1.100: `NonNull<f32>` and `*mut f32` are not `Send`, so this newtype
+/// carries the unsafe `Send` impl in one place.
 #[derive(Clone, Copy)]
-struct SharedPtr(*mut f32);
+pub(crate) struct SharedPtr(pub(crate) *mut f32);
 unsafe impl Send for SharedPtr {}
 
 impl SharedPtr {
@@ -213,9 +196,20 @@ impl SharedPtr {
     /// Caller must ensure `off` indexes a live element of the original
     /// allocation and that no other thread writes the same element.
     #[inline(always)]
-    fn write_at(&self, off: usize, v: f32) {
+    pub(crate) fn write_at(&self, off: usize, v: f32) {
         unsafe {
             *self.0.add(off) = v;
+        }
+    }
+
+    /// Accumulate `v` at element offset `off` from the base address.
+    ///
+    /// # Safety
+    /// Same discipline as `write_at` — disjoint regions per thread.
+    #[inline(always)]
+    pub(crate) fn add_at(&self, off: usize, v: f32) {
+        unsafe {
+            *self.0.add(off) += v;
         }
     }
 }

@@ -17,7 +17,6 @@ pub struct ModelConfig {
     pub num_attention_heads: usize,
     pub num_key_value_heads: usize,
     pub head_dim: usize,
-    pub intermediate_size: usize,
     pub layer_types: Vec<String>,
     pub full_attention_interval: usize,
     pub linear_conv_kernel_dim: usize,
@@ -28,7 +27,6 @@ pub struct ModelConfig {
     pub rms_norm_eps: f32,
     pub rope_theta: f32,
     pub partial_rotary_factor: f32,
-    pub tie_word_embeddings: bool,
     /// From config.json / text_config (`eos_token_id`), when present.
     pub eos_token_id: Option<u32>,
     /// Explicit `enable_thinking` from config, when present.
@@ -330,7 +328,6 @@ impl Model {
             num_attention_heads: cfg_num(tc, "num_attention_heads", 16),
             num_key_value_heads: cfg_num(tc, "num_key_value_heads", 4),
             head_dim: cfg_num(tc, "head_dim", 256),
-            intermediate_size: cfg_num(tc, "intermediate_size", 12288),
             layer_types,
             full_attention_interval: cfg_num(tc, "full_attention_interval", 4),
             linear_conv_kernel_dim: cfg_num(tc, "linear_conv_kernel_dim", 4),
@@ -341,10 +338,6 @@ impl Model {
             rms_norm_eps: cfg_f32(tc, "rms_norm_eps", 1e-6),
             rope_theta: cfg_f32(rope, "rope_theta", 1e7),
             partial_rotary_factor: cfg_f32(rope, "partial_rotary_factor", 0.25),
-            tie_word_embeddings: cfg
-                .get("tie_word_embeddings")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
             eos_token_id: tc
                 .get("eos_token_id")
                 .or_else(|| cfg.get("eos_token_id"))
@@ -1277,7 +1270,6 @@ impl Model {
             num_attention_heads: 1,
             num_key_value_heads: 1,
             head_dim: 4,
-            intermediate_size: 4,
             layer_types: vec!["full_attention".into()],
             full_attention_interval: 4,
             linear_conv_kernel_dim: 4,
@@ -1288,7 +1280,6 @@ impl Model {
             rms_norm_eps: 1e-6,
             rope_theta: 1e4,
             partial_rotary_factor: 0.5,
-            tie_word_embeddings: false,
             eos_token_id: None,
             enable_thinking: None,
         };
@@ -1372,7 +1363,6 @@ mod tests {
             num_attention_heads: 2,
             num_key_value_heads: 1,
             head_dim: 4,
-            intermediate_size: 4,
             layer_types: Vec::new(),
             full_attention_interval: 4,
             linear_conv_kernel_dim: 4,
@@ -1383,7 +1373,6 @@ mod tests {
             rms_norm_eps: 1e-6,
             rope_theta: 1e4,
             partial_rotary_factor: 0.5,
-            tie_word_embeddings: false,
             eos_token_id: None,
             enable_thinking: None,
         }

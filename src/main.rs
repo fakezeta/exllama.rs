@@ -3,11 +3,10 @@
 //!
 //! Focus: the `Qwen3_5ForConditionalGeneration` architecture (text decoder).
 
-// Several helpers are intentionally kept for future use / API completeness.
-#![allow(dead_code)]
-
+mod api;
 mod chat;
 mod compute;
+mod engine;
 mod exl3;
 #[cfg(feature = "gpu")]
 mod fused;
@@ -18,10 +17,13 @@ mod gpu;
 mod http;
 mod json;
 mod model;
+mod params;
 mod regex;
 mod rng;
-mod server;
+mod sse;
 mod tensor;
+#[cfg(test)]
+mod testutil;
 mod threadpool;
 mod tokenizer;
 
@@ -29,8 +31,10 @@ use std::env;
 use std::net::{TcpListener, ToSocketAddrs};
 use std::process::ExitCode;
 
+use api::{handle_chat, handle_completions};
+use engine::Engine;
 use http::{respond, Request};
-use server::{json_error, Engine};
+use params::json_error;
 
 struct Cli {
     model: String,
@@ -246,7 +250,6 @@ fn main() -> ExitCode {
         tokenizer,
         name.clone(),
         cli.max_tokens,
-        cli.threads,
         default_enable_thinking,
         cli.instances,
     );
@@ -298,10 +301,10 @@ pub(crate) fn route(
             respond(&mut stream, 200, "application/json", "{\"status\":\"ok\"}");
         }
         ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => {
-            server::handle_chat(stream, req, engine);
+            handle_chat(stream, req, engine);
         }
         ("POST", "/v1/completions") | ("POST", "/completions") => {
-            server::handle_completions(stream, req, engine);
+            handle_completions(stream, req, engine);
         }
         _ => {
             let (status, body) = json_error(

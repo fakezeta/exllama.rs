@@ -130,7 +130,6 @@ pub struct Tokenizer {
     eos_id: Option<u32>,
     pre_tokenizer: Regex,
     vocab_size: usize,
-    chat_template: Option<String>,
 }
 
 impl Tokenizer {
@@ -292,12 +291,6 @@ impl Tokenizer {
         let pre_tokenizer = Regex::compile(&spec.pattern)
             .map_err(|e| format!("compile pre-tokenizer regex: {}", e))?;
 
-        // Chat template (stored for reference / chat.rs).
-        let chat_template = json
-            .get("chat_template")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
         let vocab_size = *vocab.values().max().unwrap_or(&0) as usize + 1;
 
         Ok(Tokenizer {
@@ -312,7 +305,6 @@ impl Tokenizer {
             eos_id,
             pre_tokenizer,
             vocab_size,
-            chat_template,
         })
     }
 
@@ -328,10 +320,6 @@ impl Tokenizer {
     /// authoritative than the tokenizer's fallback for raw completions.
     pub fn set_eos_id(&mut self, id: u32) {
         self.eos_id = Some(id);
-    }
-
-    pub fn chat_template(&self) -> Option<&str> {
-        self.chat_template.as_deref()
     }
 
     pub fn is_special(&self, id: u32) -> bool {
@@ -516,7 +504,6 @@ impl Tokenizer {
             eos_id: Some(257),
             pre_tokenizer: Regex::compile(r"\s+|[^\s]+").unwrap(),
             vocab_size: 261,
-            chat_template: None,
         }
     }
 }

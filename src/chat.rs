@@ -14,7 +14,10 @@ pub struct Message {
     pub reasoning_content: Option<String>,
     /// Assistant tool calls to render into the prompt.
     pub tool_calls: Option<Vec<ToolCall>>,
-    /// Optional speaker name from the OpenAI API.
+    /// Optional speaker name from the OpenAI API. Accepted for compatibility
+    /// and preserved through parsing, but not rendered by the template (the
+    /// upstream Qwen3.5 template has no name slot).
+    #[allow(dead_code)]
     pub name: Option<String>,
 }
 
@@ -149,21 +152,20 @@ pub fn apply_chat_template(
         start = 1;
     }
 
-    // Find the last real user query (not a tool_response), scanning in reverse.
+    // Find the last real user query (not a tool_response), scanning in
+    // reverse; the first hit is the last one. If none is found, the template
+    // raises — we fall back to the last index so we still produce something
+    // usable.
     let mut last_query_index = messages.len().saturating_sub(1);
-    let mut multi_step_tool = true;
     for (idx, m) in messages.iter().enumerate().rev() {
-        if multi_step_tool && m.role == "user" {
+        if m.role == "user" {
             let c = m.content.trim();
             if !(c.starts_with("<tool_response>") && c.ends_with("</tool_response>")) {
-                multi_step_tool = false;
                 last_query_index = idx;
+                break;
             }
         }
     }
-    // If no user query was found, the template raises. We fall back to the
-    // last index so we still produce something usable.
-    let _ = multi_step_tool;
 
     for (idx, m) in messages.iter().enumerate().skip(start) {
         let content = m.content.trim();

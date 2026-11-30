@@ -90,7 +90,7 @@ fn fuzz_regex_compile_and_match() {
 #[test]
 fn fuzz_api_params_chat_and_tokenizer() {
     let engine =
-        crate::server::Engine::new(Model::tiny(), Tokenizer::tiny(), "tiny".into(), 8, 1, true);
+        crate::engine::Engine::new(Model::tiny(), Tokenizer::tiny(), "tiny".into(), 8, true);
     let mut rng = Lcg(0x0123_4567_89ab_cdef);
     for _ in 0..800 {
         let len = rng.pick(120);
@@ -100,9 +100,9 @@ fn fuzz_api_params_chat_and_tokenizer() {
         let Ok(body) = crate::json::parse(&s) else {
             continue;
         };
-        let _ = crate::server::parse_params(&body, &engine);
-        let _ = crate::server::parse_completion_params(&body, &engine);
-        if let Ok(messages) = crate::server::parse_messages(&body) {
+        let _ = crate::params::parse_params(&body, &engine);
+        let _ = crate::params::parse_completion_params(&body, &engine);
+        if let Ok(messages) = crate::params::parse_messages(&body) {
             for thinking in [true, false] {
                 let _ = apply_chat_template(&messages, true, thinking);
             }

@@ -17,18 +17,7 @@ const MAX_CONNECTIONS: usize = 64;
 pub struct Request {
     pub method: String,
     pub path: String,
-    pub query: String,
-    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
-}
-
-impl Request {
-    pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
 }
 
 /// Read a full HTTP request (request line, headers, body).
@@ -52,12 +41,12 @@ pub fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
     let mut parts = request_line.split_whitespace();
     let method = parts.next().ok_or("bad request line")?.to_string();
     let target = parts.next().ok_or("bad request line")?.to_string();
-    let (path, query) = match target.find('?') {
-        Some(i) => (target[..i].to_string(), target[i + 1..].to_string()),
-        None => (target, String::new()),
+    // Strip the query string; handlers match on the path only.
+    let path = match target.find('?') {
+        Some(i) => target[..i].to_string(),
+        None => target,
     };
 
-    let mut headers: Vec<(String, String)> = Vec::new();
     let mut content_length: Option<usize> = None;
     let mut transfer_encoding: Option<String> = None;
     let mut header_bytes = request_line.len();
@@ -92,7 +81,6 @@ pub fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
                 }
                 transfer_encoding = Some(v.to_ascii_lowercase());
             }
-            headers.push((k, v));
         }
     }
     // Chunked bodies are not supported. Rejecting them (especially together
@@ -118,13 +106,7 @@ pub fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
         got += n;
     }
 
-    Ok(Request {
-        method,
-        path,
-        query,
-        headers,
-        body,
-    })
+    Ok(Request { method, path, body })
 }
 
 /// Write a complete, non-streaming HTTP response and close the connection.
@@ -335,8 +317,6 @@ mod tests {
         let req = server.join().unwrap().unwrap();
         assert_eq!(req.method, "POST");
         assert_eq!(req.path, "/v1/chat/completions");
-        assert_eq!(req.query, "x=1");
         assert_eq!(req.body, b"body");
-        assert_eq!(req.header("host"), Some("localhost"));
     }
 }

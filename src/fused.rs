@@ -15,26 +15,84 @@ use candle_core::{
 };
 use half::f16;
 
+/// Process-wide env-var flag, read once and never changed.
+pub(crate) struct EnvBool {
+    name: &'static str,
+    cell: OnceLock<bool>,
+}
+
+impl EnvBool {
+    pub(crate) const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            cell: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn is_set(&self) -> bool {
+        *self
+            .cell
+            .get_or_init(|| std::env::var_os(self.name).is_some())
+    }
+}
+
 /// `EXLLAMA_DISABLE_FUSED=1` skips the custom kernels and uses the original
 /// candle-op sequence. Useful for A/B testing on a real GPU without rebuilding.
+static FUSED_DISABLED: EnvBool = EnvBool::new("EXLLAMA_DISABLE_FUSED");
+
 fn fused_enabled() -> bool {
-    static DISABLED: OnceLock<bool> = OnceLock::new();
-    !*DISABLED.get_or_init(|| std::env::var_os("EXLLAMA_DISABLE_FUSED").is_some())
+    !FUSED_DISABLED.is_set()
 }
 
-static RMS_OK: AtomicBool = AtomicBool::new(true);
-static ROPE_OK: AtomicBool = AtomicBool::new(true);
-
-fn report_once(slot: &'static OnceLock<()>, op: &str, err: &str) {
-    let _ = slot.set(());
-    eprintln!("[fused] {op} kernel unavailable ({err}); using fallback for this process");
+/// Per-op gate for the fused-kernel fast path. The first launch/load failure
+/// disables the op process-wide (so a bad PTX is not recompiled on every
+/// call) and reports the failure once on stderr.
+pub(crate) struct FusedOp {
+    name: &'static str,
+    ok: AtomicBool,
+    reported: OnceLock<()>,
 }
+
+impl FusedOp {
+    pub(crate) const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            ok: AtomicBool::new(true),
+            reported: OnceLock::new(),
+        }
+    }
+
+    /// `true` while the fused kernel may still be attempted.
+    pub(crate) fn ready(&self) -> bool {
+        fused_enabled() && self.ok.load(Ordering::Relaxed)
+    }
+
+    /// Report once (stderr) and disable the op for the process.
+    pub(crate) fn disable(&self, err: &str) {
+        if self.reported.set(()).is_ok() {
+            eprintln!(
+                "[fused] {} kernel unavailable ({}); using fallback for this process",
+                self.name, err
+            );
+        }
+        self.ok.store(false, Ordering::Relaxed);
+    }
+
+    /// `disable` + run the fallback.
+    pub(crate) fn fallback<T>(&self, err: &str, fallback: impl FnOnce() -> T) -> T {
+        self.disable(err);
+        fallback()
+    }
+}
+
+static RMS_OP: FusedOp = FusedOp::new("rms_norm");
+static ROPE_OP: FusedOp = FusedOp::new("rope");
 
 // ---------------------------------------------------------------------------
 // Packed EXL3: fused input/output H128 + sign vectors
 // ---------------------------------------------------------------------------
 
-static INPUT_H_OK: AtomicBool = AtomicBool::new(true);
+static INPUT_H_OP: FusedOp = FusedOp::new("input_h128");
 
 /// Normalized Sylvester H128, in place, one 128-element block. This is the
 /// exact butterfly used by `exl3::hadamard128` and by the CUDA kernels; keeping
@@ -103,18 +161,13 @@ pub(crate) fn input_hadamard(x: &Tensor, suh: &Tensor) -> Result<Tensor, String>
             suh.elem_count()
         ));
     }
-    if !fused_enabled() || !INPUT_H_OK.load(Ordering::Relaxed) {
+    if !INPUT_H_OP.ready() {
         return input_hadamard_fallback(x, suh);
     }
     let op = FusedInputH;
     match x.apply_op2_no_bwd(suh, &op) {
         Ok(t) => Ok(t),
-        Err(e) => {
-            static REPORTED: OnceLock<()> = OnceLock::new();
-            report_once(&REPORTED, "input_h128", &e.to_string());
-            INPUT_H_OK.store(false, Ordering::Relaxed);
-            input_hadamard_fallback(x, suh)
-        }
+        Err(e) => INPUT_H_OP.fallback(&e.to_string(), || input_hadamard_fallback(x, suh)),
     }
 }
 
@@ -331,18 +384,13 @@ const INPUT_H_PTX: &str = r#"
 /// at load. `x` is 1-D `(cols,)` or 2-D `(rows, cols)`; the reduction is always
 /// over the last dim (one scale per row/head).
 pub(crate) fn rms_norm(x: &Tensor, w1: &Tensor, eps: f32) -> Result<Tensor, String> {
-    if !fused_enabled() || !RMS_OK.load(Ordering::Relaxed) {
+    if !RMS_OP.ready() {
         return rms_norm_fallback(x, w1, eps);
     }
     let op = FusedRmsNorm { eps };
     match x.apply_op2_no_bwd(w1, &op) {
         Ok(t) => Ok(t),
-        Err(e) => {
-            static REPORTED: OnceLock<()> = OnceLock::new();
-            report_once(&REPORTED, "rms_norm", &e.to_string());
-            RMS_OK.store(false, Ordering::Relaxed);
-            rms_norm_fallback(x, w1, eps)
-        }
+        Err(e) => RMS_OP.fallback(&e.to_string(), || rms_norm_fallback(x, w1, eps)),
     }
 }
 
@@ -488,7 +536,7 @@ pub(crate) fn rope(
     head_len: usize,
     half: usize,
 ) -> Result<Tensor, String> {
-    if !fused_enabled() || !ROPE_OK.load(Ordering::Relaxed) {
+    if !ROPE_OP.ready() {
         return rope_fallback(x, cos, sin, heads, head_len, half);
     }
     let op = FusedRope {
@@ -498,12 +546,9 @@ pub(crate) fn rope(
     };
     match x.apply_op3_no_bwd(cos, sin, &op) {
         Ok(t) => Ok(t),
-        Err(e) => {
-            static REPORTED: OnceLock<()> = OnceLock::new();
-            report_once(&REPORTED, "rope", &e.to_string());
-            ROPE_OK.store(false, Ordering::Relaxed);
+        Err(e) => ROPE_OP.fallback(&e.to_string(), || {
             rope_fallback(x, cos, sin, heads, head_len, half)
-        }
+        }),
     }
 }
 
@@ -912,13 +957,14 @@ done:
 // Phase 2b: gated norm, DeltaNet gates, GQA softmax and sigmoid gate
 // ---------------------------------------------------------------------------
 
-static GATED_OK: AtomicBool = AtomicBool::new(true);
-static GATES_OK: AtomicBool = AtomicBool::new(true);
-static SOFTMAX_OK: AtomicBool = AtomicBool::new(true);
-static SIGMOID_OK: AtomicBool = AtomicBool::new(true);
-static QK_OK: AtomicBool = AtomicBool::new(true);
-static KV_OK: AtomicBool = AtomicBool::new(true);
-static CONV_OK: AtomicBool = AtomicBool::new(true);
+static GATED_OP: FusedOp = FusedOp::new("gated_norm");
+static GATES_OP: FusedOp = FusedOp::new("deltanet_gates");
+static SOFTMAX_OP: FusedOp = FusedOp::new("softmax");
+static SIGMOID_OP: FusedOp = FusedOp::new("sigmoid_gate");
+static QK_OP: FusedOp = FusedOp::new("deltanet_qk_norm");
+static KV_OP: FusedOp = FusedOp::new("write_kv_row");
+static CONV_WRITE_OP: FusedOp = FusedOp::new("write_conv_row");
+static CONV_OP: FusedOp = FusedOp::new("conv_step");
 
 fn read2(s: &[f32], l: &Layout, r: usize, c: usize) -> f32 {
     s[l.start_offset() + r * l.stride()[0] + c * l.stride()[1]]
@@ -931,17 +977,12 @@ fn silu(v: f32) -> f32 {
 /// Gated RMSNorm for the DeltaNet output: per row,
 /// `o / sqrt(mean(o^2) + eps) * w * silu(z)`. `w` is the *raw* norm weight.
 pub(crate) fn gated_norm(o: &Tensor, w: &Tensor, z: &Tensor, eps: f32) -> Result<Tensor, String> {
-    if !fused_enabled() || !GATED_OK.load(Ordering::Relaxed) {
+    if !GATED_OP.ready() {
         return gated_norm_fallback(o, w, z, eps);
     }
     match o.apply_op3_no_bwd(w, z, &FusedGatedNorm { eps }) {
         Ok(t) => Ok(t),
-        Err(e) => {
-            static REPORTED: OnceLock<()> = OnceLock::new();
-            report_once(&REPORTED, "gated_norm", &e.to_string());
-            GATED_OK.store(false, Ordering::Relaxed);
-            gated_norm_fallback(o, w, z, eps)
-        }
+        Err(e) => GATED_OP.fallback(&e.to_string(), || gated_norm_fallback(o, w, z, eps)),
     }
 }
 
@@ -1077,17 +1118,12 @@ impl CustomOp3 for FusedGatedNorm {
 /// `ab = a + dt_bias`, `b` and `A_log` are `(nvh,)`. Returns `(2, nvh)`:
 /// row 0 is `g`, row 1 is `beta`.
 pub(crate) fn deltanet_gates(ab: &Tensor, b: &Tensor, alog: &Tensor) -> Result<Tensor, String> {
-    if !fused_enabled() || !GATES_OK.load(Ordering::Relaxed) {
+    if !GATES_OP.ready() {
         return deltanet_gates_fallback(ab, b, alog);
     }
     match ab.apply_op3_no_bwd(b, alog, &FusedDeltaNetGates) {
         Ok(t) => Ok(t),
-        Err(e) => {
-            static REPORTED: OnceLock<()> = OnceLock::new();
-            report_once(&REPORTED, "deltanet_gates", &e.to_string());
-            GATES_OK.store(false, Ordering::Relaxed);
-            deltanet_gates_fallback(ab, b, alog)
-        }
+        Err(e) => GATES_OP.fallback(&e.to_string(), || deltanet_gates_fallback(ab, b, alog)),
     }
 }
 
@@ -1221,17 +1257,12 @@ impl CustomOp3 for FusedDeltaNetGates {
 /// Stable softmax over dim 1 of a `(nkv, tlen, groups)` tensor, after scaling
 /// each score by `scale`.
 pub(crate) fn softmax(x: &Tensor, scale: f32) -> Result<Tensor, String> {
-    if !fused_enabled() || !SOFTMAX_OK.load(Ordering::Relaxed) {
+    if !SOFTMAX_OP.ready() {
         return softmax_fallback(x, scale);
     }
     match x.apply_op1_no_bwd(&FusedSoftmax { scale }) {
         Ok(t) => Ok(t),
-        Err(e) => {
-            static REPORTED: OnceLock<()> = OnceLock::new();
-            report_once(&REPORTED, "softmax", &e.to_string());
-            SOFTMAX_OK.store(false, Ordering::Relaxed);
-            softmax_fallback(x, scale)
-        }
+        Err(e) => SOFTMAX_OP.fallback(&e.to_string(), || softmax_fallback(x, scale)),
     }
 }
 
@@ -1346,17 +1377,12 @@ pub(crate) fn sigmoid_gate(out: &Tensor, gate: &Tensor) -> Result<Tensor, String
     // kernels below index it linearly, so make the operands contiguous first.
     let out = out.contiguous().map_err(|e| e.to_string())?;
     let gate = gate.contiguous().map_err(|e| e.to_string())?;
-    if !fused_enabled() || !SIGMOID_OK.load(Ordering::Relaxed) {
+    if !SIGMOID_OP.ready() {
         return sigmoid_gate_fallback(&out, &gate);
     }
     match out.apply_op2_no_bwd(&gate, &FusedSigmoidGate) {
         Ok(t) => Ok(t),
-        Err(e) => {
-            static REPORTED: OnceLock<()> = OnceLock::new();
-            report_once(&REPORTED, "sigmoid_gate", &e.to_string());
-            SIGMOID_OK.store(false, Ordering::Relaxed);
-            sigmoid_gate_fallback(&out, &gate)
-        }
+        Err(e) => SIGMOID_OP.fallback(&e.to_string(), || sigmoid_gate_fallback(&out, &gate)),
     }
 }
 
@@ -1442,18 +1468,15 @@ pub(crate) fn deltanet_qk_norm(
     nvh: usize,
     kd: usize,
 ) -> Result<Tensor, String> {
-    if !fused_enabled() || !QK_OK.load(Ordering::Relaxed) {
+    if !QK_OP.ready() {
         return deltanet_qk_norm_fallback(q, k, nkh, nvh, kd);
     }
     let op = FusedDeltanetQkNorm { nkh, nvh, kd };
     match q.apply_op2_no_bwd(k, &op) {
         Ok(t) => Ok(t),
-        Err(e) => {
-            static REPORTED: OnceLock<()> = OnceLock::new();
-            report_once(&REPORTED, "deltanet_qk_norm", &e.to_string());
-            QK_OK.store(false, Ordering::Relaxed);
+        Err(e) => QK_OP.fallback(&e.to_string(), || {
             deltanet_qk_norm_fallback(q, k, nkh, nvh, kd)
-        }
+        }),
     }
 }
 
@@ -2132,14 +2155,10 @@ done:
 /// Write one fp16 KV row in place instead of copying the whole cache with
 /// `slice_scatter` on every generated token.
 pub(crate) fn write_kv_row(dst: &mut Tensor, row: &Tensor, pos: usize) -> Result<(), String> {
-    if fused_enabled() && KV_OK.load(Ordering::Relaxed) {
+    if KV_OP.ready() {
         match dst.inplace_op2(row, &WriteKvRow { pos }) {
             Ok(()) => return Ok(()),
-            Err(e) => {
-                static REPORTED: OnceLock<()> = OnceLock::new();
-                report_once(&REPORTED, "write_kv_row", &e.to_string());
-                KV_OK.store(false, Ordering::Relaxed);
-            }
+            Err(e) => KV_OP.disable(&e.to_string()),
         }
     }
     // Fallback: rebuild the cache with one row replaced.
@@ -2281,18 +2300,15 @@ pub(crate) fn conv_step(
     pos: usize,
     kernel: usize,
 ) -> Result<Tensor, String> {
-    if !fused_enabled() || !CONV_OK.load(Ordering::Relaxed) {
+    if !CONV_OP.ready() {
         return conv_step_fallback(conv, cur, cw, pos, kernel);
     }
     let op = FusedConvStep { pos, kernel };
     match conv.apply_op3_no_bwd(cur, cw, &op) {
         Ok(t) => Ok(t),
-        Err(e) => {
-            static REPORTED: OnceLock<()> = OnceLock::new();
-            report_once(&REPORTED, "conv_step", &e.to_string());
-            CONV_OK.store(false, Ordering::Relaxed);
+        Err(e) => CONV_OP.fallback(&e.to_string(), || {
             conv_step_fallback(conv, cur, cw, pos, kernel)
-        }
+        }),
     }
 }
 
@@ -2526,14 +2542,10 @@ done:
 
 /// In-place fp32 row write for the DeltaNet conv circular buffer.
 pub(crate) fn write_conv_row(dst: &mut Tensor, row: &Tensor, pos: usize) -> Result<(), String> {
-    if fused_enabled() && KV_OK.load(Ordering::Relaxed) {
+    if CONV_WRITE_OP.ready() {
         match dst.inplace_op2(row, &WriteRowF32 { pos }) {
             Ok(()) => return Ok(()),
-            Err(e) => {
-                static REPORTED: OnceLock<()> = OnceLock::new();
-                report_once(&REPORTED, "write_conv_row", &e.to_string());
-                KV_OK.store(false, Ordering::Relaxed);
-            }
+            Err(e) => CONV_WRITE_OP.disable(&e.to_string()),
         }
     }
     let cols = dst.dim(1).map_err(|e| e.to_string())?;
@@ -2680,7 +2692,7 @@ done:
 
 use crate::exl3::PackedLayout;
 
-static PACKED_OK: AtomicBool = AtomicBool::new(true);
+static PACKED_OP: FusedOp = FusedOp::new("exl3_packed_single");
 
 /// One EXL3 quantized linear, entirely on device from the packed trellis:
 /// `y = svh * H128(W_hat^T @ xr)`. The input Hadamard is `input_hadamard`;
@@ -2704,7 +2716,7 @@ pub(crate) fn packed_linear(
             layout.n
         ));
     }
-    if !fused_enabled() || !PACKED_OK.load(Ordering::Relaxed) {
+    if !PACKED_OP.ready() {
         return packed_linear_fallback(trellis, xr, lut, svh, layout);
     }
     let t = if dp4a_enabled() {
@@ -2730,7 +2742,7 @@ fn packed_dot_split(
     lut: &Tensor,
     layout: PackedLayout,
 ) -> Result<Tensor, String> {
-    if !fused_enabled() || !PACKED_OK.load(Ordering::Relaxed) {
+    if !PACKED_OP.ready() {
         return packed_dot_split_fallback(trellis, xr, lut, layout);
     }
     let op = FusedPackedDotSplit {
@@ -2739,12 +2751,9 @@ fn packed_dot_split(
     };
     match trellis.apply_op2_no_bwd(xr, &op) {
         Ok(t) => Ok(t),
-        Err(e) => {
-            static REPORTED: OnceLock<()> = OnceLock::new();
-            report_once(&REPORTED, "exl3_packed_single", &e.to_string());
-            PACKED_OK.store(false, Ordering::Relaxed);
+        Err(e) => PACKED_OP.fallback(&e.to_string(), || {
             packed_dot_split_fallback(trellis, xr, lut, layout)
-        }
+        }),
     }
 }
 
@@ -2787,13 +2796,16 @@ fn packed_dot_split_fallback(
 
 // Opt-in INT8 dp4a variant. On-the-fly decode approximation; the trellis is
 // never requantized or stored as INT8. Enabled with EXLLAMA_PACKED_DP4A=1.
+static DP4A: EnvBool = EnvBool::new("EXLLAMA_PACKED_DP4A");
+
 fn dp4a_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("EXLLAMA_PACKED_DP4A").is_some())
+    DP4A.is_set()
 }
 
 struct FusedPackedDp4a {
     lut_i8: Tensor,
+    // Read only by the CUDA launch (plain-GPU builds still carry it).
+    #[allow(dead_code)]
     w_scale: f32,
     layout: PackedLayout,
 }
@@ -3095,18 +3107,13 @@ pub(crate) fn output_hadamard(t: &Tensor, svh: &Tensor) -> Result<Tensor, String
             svh.elem_count()
         ));
     }
-    static OUTPUT_H_OK: AtomicBool = AtomicBool::new(true);
-    if !fused_enabled() || !OUTPUT_H_OK.load(Ordering::Relaxed) {
+    static OUTPUT_H_OP: FusedOp = FusedOp::new("output_h128");
+    if !OUTPUT_H_OP.ready() {
         return output_hadamard_fallback(t, svh);
     }
     match t.apply_op2_no_bwd(svh, &FusedOutputH) {
         Ok(y) => Ok(y),
-        Err(e) => {
-            static REPORTED: OnceLock<()> = OnceLock::new();
-            report_once(&REPORTED, "output_h128", &e.to_string());
-            OUTPUT_H_OK.store(false, Ordering::Relaxed);
-            output_hadamard_fallback(t, svh)
-        }
+        Err(e) => OUTPUT_H_OP.fallback(&e.to_string(), || output_hadamard_fallback(t, svh)),
     }
 }
 
@@ -4205,7 +4212,7 @@ fn cuda_conv_step_matches_fallback() {
 #[cfg(feature = "gpu-cuda")]
 const EXLLAMAV3_GEMV_PTX: &str = include_str!("exllamav3_gemv.ptx");
 
-static EXLLAMA_GEMV_OK: AtomicBool = AtomicBool::new(true);
+static GEMV_OP: FusedOp = FusedOp::new("exllamav3_gemv");
 
 #[cfg(feature = "gpu-cuda")]
 fn exllama_gemv_entry(bits: usize, cb: usize, cfg: usize) -> Option<&'static str> {
@@ -4325,11 +4332,18 @@ struct FusedExllamaGemv {
     lut: Tensor,
     suh: Tensor,
     svh: Tensor,
+    // Read only by the CUDA launch (plain-GPU builds still carry them).
+    #[allow(dead_code)]
     suh_f16: Tensor,
+    #[allow(dead_code)]
     svh_f16: Tensor,
     layout: PackedLayout,
+    // Read only by the CUDA launch (plain-GPU builds still carry it).
+    #[allow(dead_code)]
     cb: usize,
     /// 0 = narrow (512 threads / 32 columns), 1 = wide (256 / 64).
+    // Read only by the CUDA launch (plain-GPU builds still carry it).
+    #[allow(dead_code)]
     cfg: usize,
 }
 
@@ -4540,10 +4554,7 @@ pub(crate) fn exllama_gemv_with_cfg(
     layout: PackedLayout,
     cfg: usize,
 ) -> Result<Tensor, String> {
-    if !fused_enabled()
-        || !EXLLAMA_GEMV_OK.load(Ordering::Relaxed)
-        || !exllama_gemv_entry_cfg(layout.k_bits_int, cb, cfg)
-    {
+    if !GEMV_OP.ready() || !exllama_gemv_entry_cfg(layout.k_bits_int, cb, cfg) {
         return exllama_gemv_fallback(trellis, x, suh, svh, lut, layout);
     }
     // 8 bpw's instance has no grid barriers; run the two Hadamard stages here.
@@ -4571,12 +4582,9 @@ pub(crate) fn exllama_gemv_with_cfg(
                 Ok(t)
             }
         }
-        Err(e) => {
-            static REPORTED: OnceLock<()> = OnceLock::new();
-            report_once(&REPORTED, "exllamav3_gemv", &e.to_string());
-            EXLLAMA_GEMV_OK.store(false, Ordering::Relaxed);
+        Err(e) => GEMV_OP.fallback(&e.to_string(), || {
             exllama_gemv_fallback(trellis, x, suh, svh, lut, layout)
-        }
+        }),
     }
 }
 
@@ -4854,9 +4862,12 @@ fn exllama_gemv_int8_sq_entry(bits: usize, half: bool) -> Option<&'static str> {
 
 // Host mirror of the sq kernel's constants (upstream exl3_gemv_int8_kernel.cuh).
 // M = 1, c_fp32 = true, residual = true are fixed for our instances.
+#[cfg(feature = "gpu-cuda")]
 const SQ_KSPLIT_CAP: usize = 64;
 const SQ_COUNTERS_CAP: usize = 4096;
+#[cfg(feature = "gpu-cuda")]
 const SQ_WS_RESERVED: usize = SQ_COUNTERS_CAP + 4 * SQ_KSPLIT_CAP * 4;
+#[cfg(feature = "gpu-cuda")]
 const SQ_ROWS_MAX: usize = 512;
 
 /// Mirror of the sq kernel's on-device work decomposition. The host must use
@@ -4936,10 +4947,17 @@ fn cuda_num_sms() -> usize {
 }
 
 struct FusedExllamaGemvInt8 {
+    // Read only by the CUDA launch (plain-GPU builds still carry them).
+    #[allow(dead_code)]
     suh_f16: Tensor,
+    #[allow(dead_code)]
     svh_f16: Tensor,
+    // Read only by the CUDA launch (plain-GPU builds still carry it).
+    #[allow(dead_code)]
     layout: PackedLayout,
     /// Regular-launch per-slice-scale instance (no cooperative residency).
+    // Read only by the CUDA launch (plain-GPU builds still carry it).
+    #[allow(dead_code)]
     sq: bool,
 }
 
@@ -5237,6 +5255,7 @@ const GEMM_SHAPES: [(usize, usize, usize, usize, usize, usize); 4] = [
 ];
 
 // MAX_TILES_C + 2 * MAX_BARRIERS + MOE_SCHED_INTS, from exl3_devctx.cuh.
+#[cfg(feature = "gpu-cuda")]
 const GEMM_LOCK_INTS: usize = 1024 * 1024 + 2 * 1024 + 66;
 const GEMM_SMEM_MAX: usize = 90 * 1024;
 
@@ -5332,6 +5351,7 @@ fn exllama_gemm_shape(k: usize, n: usize, sel_bits: usize, bits: usize, half: bo
 
 /// Grid sizes tried by the autotuner: powers of two up to the maximum, plus
 /// the maximum itself (upstream also probes intermediate concurrency values).
+#[cfg(feature = "gpu-cuda")]
 fn gemm_grid_candidates(max: usize) -> Vec<usize> {
     let mut grids: Vec<usize> = (0..)
         .map(|i| 1usize << i)
@@ -5372,11 +5392,20 @@ pub(crate) fn exllama_gemm_supported(layout: PackedLayout, cb: usize) -> bool {
 }
 
 struct FusedExllamaGemm {
+    // Read only by the CUDA launch (plain-GPU builds still carry them).
+    #[allow(dead_code)]
     suh_f16: Tensor,
+    #[allow(dead_code)]
     svh_f16: Tensor,
+    // Read only by the CUDA launch (plain-GPU builds still carry it).
+    #[allow(dead_code)]
     layout: PackedLayout,
+    // Read only by the CUDA launch (plain-GPU builds still carry it).
+    #[allow(dead_code)]
     shape: usize,
     /// Experimental fp16-output instance (EXLLAMA_PACKED_F16=1).
+    // Read only by the CUDA launch (plain-GPU builds still carry it).
+    #[allow(dead_code)]
     f16_out: bool,
 }
 
@@ -5645,8 +5674,8 @@ pub(crate) fn exllama_gemm(
         layout.k_bits_int,
         layout.k_half,
     );
-    static F16: OnceLock<bool> = OnceLock::new();
-    let f16_out = *F16.get_or_init(|| std::env::var_os("EXLLAMA_PACKED_F16").is_some());
+    static F16: EnvBool = EnvBool::new("EXLLAMA_PACKED_F16");
+    let f16_out = F16.is_set();
     let op = FusedExllamaGemm {
         suh_f16: suh_f16.clone(),
         svh_f16: svh_f16.clone(),

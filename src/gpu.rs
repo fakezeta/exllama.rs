@@ -105,11 +105,6 @@ pub(crate) struct GpuWeights {
     mats: HashMap<String, Tensor>,
     /// Quantized linears, either folded f16 matrices or packed trellises.
     qhat: HashMap<String, QuantWeight>,
-    /// Exact f32 codebook decode tables, one per codebook actually used.
-    luts: Vec<Option<Tensor>>,
-    /// INT8 decode tables + dequantization scales for the dp4a variant.
-    luts_i8: Vec<Option<Tensor>>,
-    w_scales: Vec<f32>,
     /// 1-D tensors (norms, conv weights, A_log, dt_bias), F32.
     vecs: HashMap<String, Tensor>,
     /// `1 + w` for every `*norm.weight` vector, precomputed at load. RMSNorm
@@ -119,8 +114,6 @@ pub(crate) struct GpuWeights {
     /// RoPE tables, (context, rope_half) F32.
     rope_cos: Tensor,
     rope_sin: Tensor,
-    /// Normalized Sylvester H128, (128, 128) F32.
-    h128: Tensor,
 }
 
 impl GpuWeights {
@@ -240,25 +233,13 @@ impl GpuWeights {
                 .map_err(|e| format!("{}: upload embedding: {}", name, e))?;
             mats.insert(name.clone(), t);
         }
-        let scale = 1.0 / (128.0f32).sqrt();
-        let mut h = vec![0.0f32; 128 * 128];
-        for i in 0..128 {
-            for j in 0..128 {
-                h[i * 128 + j] = if (i & j).count_ones() % 2 == 0 {
-                    scale
-                } else {
-                    -scale
-                };
-            }
-        }
-        let h128 = Tensor::from_slice(&h, (128, 128), device).ce()?;
         // Default: `upload_device` folds both Hadamards into W_hat on the host
         // and uploads only the final matrix, so the device never needs the
         // full-size intermediates a device-side fold would allocate.
         // Packed: upload the trellis verbatim and decode it in the forward.
         let mut luts: Vec<Option<Tensor>> = vec![None, None, None];
         let mut luts_i8: Vec<Option<Tensor>> = vec![None, None, None];
-        let mut w_scales = vec![0.0f32; 3];
+        let mut w_scales = [0.0f32; 3];
         let mut qhat = HashMap::new();
         let mut qhat_bytes = 0usize;
         for (name, ql) in &ex.linears {
@@ -372,14 +353,10 @@ impl GpuWeights {
             },
             mats,
             qhat,
-            luts,
-            luts_i8,
-            w_scales,
             vecs,
             norm1,
             rope_cos: rope_cos_t,
             rope_sin: rope_sin_t,
-            h128,
         }))
     }
 
@@ -427,7 +404,9 @@ impl GpuWeights {
     }
 
     /// hadamard H128 applied independently to each 128-element block.
-    fn hadamard(&self, v: &Tensor) -> Result<Tensor, String> {
+    // Test-only reference path; production uses the host-folded weight.
+    #[cfg(test)]
+    fn hadamard(&self, v: &Tensor, h128: &Tensor) -> Result<Tensor, String> {
         let len = v.elem_count();
         if len == 0 || !len.is_multiple_of(128) {
             return Err(format!(
@@ -436,7 +415,7 @@ impl GpuWeights {
             ));
         }
         let blocks = len / 128;
-        let out = matmul_c(&v.reshape((blocks, 128)).ce()?, &self.h128)?;
+        let out = matmul_c(&v.reshape((blocks, 128)).ce()?, h128)?;
         out.flatten_all().ce()
     }
 
@@ -458,6 +437,8 @@ impl GpuWeights {
     /// One EXL3 quantized linear, entirely on device. Both Hadamards and both
     /// sign vectors are baked into `w` at load time, so this is a single GEMV
     /// (`y = B @ x`) with no pointwise scaling kernels.
+    // Test-only reference path; production uses matmul_w on the folded weight.
+    #[cfg(test)]
     fn q_matmul(&self, w: &Tensor, x: &Tensor) -> Result<Tensor, String> {
         Self::matmul_w(w, x)
     }
@@ -465,15 +446,15 @@ impl GpuWeights {
     /// `EXLLAMA_PACKED_EXACT=1` selects the hand-written exact kernel instead
     /// of the vendored ExLlamaV3 GEMV (useful for A/B and bit-exact checks).
     fn exact_packed() -> bool {
-        static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *EXACT.get_or_init(|| std::env::var_os("EXLLAMA_PACKED_EXACT").is_some())
+        static EXACT: crate::fused::EnvBool = crate::fused::EnvBool::new("EXLLAMA_PACKED_EXACT");
+        EXACT.is_set()
     }
 
     /// `EXLLAMA_PACKED_INT8=1` opts into the vendored upstream INT8-activation
     /// GEMV for mul1 linears (residual mode).
     fn int8_packed() -> bool {
-        static INT8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *INT8.get_or_init(|| std::env::var_os("EXLLAMA_PACKED_INT8").is_some())
+        static INT8: crate::fused::EnvBool = crate::fused::EnvBool::new("EXLLAMA_PACKED_INT8");
+        INT8.is_set()
     }
 
     /// The per-slice-scale ("sq") INT8 kernel is a regular launch and also
@@ -606,6 +587,8 @@ impl GpuWeights {
 
     /// RMSNorm with a raw norm weight. Used by tests and non-standard callers;
     /// the forward path calls `rms_norm_with` with a precomputed `(1 + w)`.
+    // Test-only reference path; the forward path uses rms_norm_with.
+    #[cfg(test)]
     fn rms_norm(&self, x: &Tensor, w: &Tensor) -> Result<Tensor, String> {
         let w1 = w.affine(1.0, 1.0).ce()?;
         self.rms_norm_with(x, &w1)
@@ -900,10 +883,6 @@ impl GpuRunner {
             .ce()
     }
 
-    pub(crate) fn has_logits(&self) -> bool {
-        self.state.logits.is_some()
-    }
-
     fn forward_full_attn(
         &mut self,
         layer: usize,
@@ -1154,7 +1133,7 @@ impl GpuRunner {
     }
 }
 
-/// Sampling parameters mirrored from `server::Params` for the device path.
+/// Sampling parameters mirrored from `params::Params` for the device path.
 #[derive(Clone, Debug)]
 pub(crate) struct SampleSpec {
     pub temperature: f32,
@@ -1239,7 +1218,7 @@ impl GpuRunner {
         let neg_inf = Tensor::from_slice(&[f32::NEG_INFINITY], (1,), dev).ce()?;
         let neg_forty = Tensor::from_slice(&[-40.0f32], (1,), dev).ce()?;
 
-        // ---- logit processors (mirrors server::prepare_logits) ----
+        // ---- logit processors (mirrors engine::prepare_logits) ----
         let need_penalty = (spec.repetition_penalty > 0.0 && spec.repetition_penalty != 1.0)
             || spec.presence_penalty != 0.0
             || spec.frequency_penalty != 0.0;
@@ -1330,7 +1309,7 @@ impl GpuRunner {
             let scores = p.affine((1.0 / temp) as f64, 0.0).ce()?;
             let smax = scores.max(0).ce()?;
             let w = scores.broadcast_sub(&smax).ce()?.exp().ce()?;
-            // Defense in depth: `server::parse_params` caps top_k, but Params
+            // Defense in depth: `params::parse_params` caps top_k, but Params
             // can be constructed programmatically in tests/embeddings. Each
             // retained candidate costs a full vocab-sized device tensor here.
             let top_k = spec.top_k.min(vocab).min(1024);
@@ -1472,6 +1451,7 @@ fn layer_idx(w: &GpuWeights, layer: usize, _is_full: bool) -> usize {
 /// block and `H_k` to each 128-column block (both H matrices are symmetric and
 /// orthogonal). `(n, k)` is preserved — transposing it silently breaks every
 /// non-square quantized linear with an opaque `matmul` dimension error.
+#[cfg(test)]
 pub(crate) fn fold_hadamards(w: &Tensor, h128: &Tensor) -> Result<Tensor, String> {
     // W_hat is stored (n, k): output features first, input features second.
     let n = w.dim(0).ce()?;
@@ -1549,6 +1529,8 @@ fn gqa_attention(
 }
 
 /// One Gated DeltaNet recurrence step, entirely on device.
+// Test-only reference path; production uses deltanet_step_all.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn deltanet_step(
     state: &Tensor,
@@ -1585,23 +1567,11 @@ fn deltanet_step(
     Ok((s2, o))
 }
 
+#[cfg(test)]
 fn k_add_eps(v: &Tensor) -> Result<Tensor, String> {
     v.sqr()
         .ce()?
         .sum(0)
-        .ce()?
-        .affine(1.0, 1e-6)
-        .ce()?
-        .sqrt()
-        .ce()
-}
-
-/// Row-wise L2 norm with the same `+1e-6` epsilon as `k_add_eps`, for a
-/// `(rows, dim)` tensor. Returns `(rows,)`.
-fn k_add_eps_rows(v: &Tensor) -> Result<Tensor, String> {
-    v.sqr()
-        .ce()?
-        .sum(1)
         .ce()?
         .affine(1.0, 1e-6)
         .ce()?
@@ -1664,6 +1634,23 @@ fn deltanet_step_all(
 mod tests {
     use super::*;
 
+    /// Normalized Sylvester H128 as an F32 device tensor, for the test-only
+    /// fold/hadamard reference paths.
+    fn h128_sylvester(dev: &Device) -> Tensor {
+        let mut h = vec![0.0f32; 128 * 128];
+        let scale = 1.0 / (128.0f32).sqrt();
+        for i in 0..128 {
+            for j in 0..128 {
+                h[i * 128 + j] = if (i & j).count_ones() % 2 == 0 {
+                    scale
+                } else {
+                    -scale
+                };
+            }
+        }
+        Tensor::from_slice(&h, (128, 128), dev).unwrap()
+    }
+
     #[test]
     fn hadamard_matrix_matches_butterfly() {
         // H is symmetric and normalized: H @ v must equal the CPU butterfly.
@@ -1722,14 +1709,10 @@ mod tests {
             cfg,
             mats: HashMap::new(),
             qhat: HashMap::new(),
-            luts: vec![None, None, None],
-            luts_i8: vec![None, None, None],
-            w_scales: vec![0.0f32; 3],
             vecs: HashMap::new(),
             norm1: HashMap::new(),
             rope_cos: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
             rope_sin: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
-            h128: Tensor::zeros((128, 128), DType::F32, &dev).unwrap(),
         };
         let got = gw.rms_norm(&x, &w).unwrap().to_vec1::<f32>().unwrap();
         let ss: f32 = [3.0f32, 4.0, 0.0, -2.0].iter().map(|v| v * v).sum();
@@ -1775,14 +1758,10 @@ mod tests {
             cfg,
             mats: HashMap::new(),
             qhat: HashMap::new(),
-            luts: vec![None, None, None],
-            luts_i8: vec![None, None, None],
-            w_scales: vec![0.0f32; 3],
             vecs: HashMap::new(),
             norm1: HashMap::new(),
             rope_cos: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
             rope_sin: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
-            h128: Tensor::zeros((128, 128), DType::F32, &dev).unwrap(),
         };
         let x = Tensor::from_slice(&[3.0f32, 4.0, 5.0, 12.0], (2, 2), &dev).unwrap();
         let w = Tensor::from_slice(&[0.0f32, 0.0], (2,), &dev).unwrap();
@@ -1831,15 +1810,11 @@ mod tests {
             cfg,
             mats: HashMap::new(),
             qhat: HashMap::new(),
-            luts: vec![None, None, None],
-            luts_i8: vec![None, None, None],
-            w_scales: vec![0.0f32; 3],
             vecs: HashMap::new(),
             norm1: HashMap::new(),
             // pos 0: cos=0.8, sin=0.6 for both rotary pairs.
             rope_cos: Tensor::from_slice(&[0.8f32, 0.8, 0.8, 0.8], (2, half), &dev).unwrap(),
             rope_sin: Tensor::from_slice(&[0.6f32, 0.6, 0.6, 0.6], (2, half), &dev).unwrap(),
-            h128: Tensor::zeros((128, 128), DType::F32, &dev).unwrap(),
         };
         let x: Vec<f32> = (0..(heads * hd)).map(|i| i as f32).collect();
         let got = gw
@@ -2159,14 +2134,10 @@ mod tests {
             cfg,
             mats,
             qhat: HashMap::new(),
-            luts: vec![None, None, None],
-            luts_i8: vec![None, None, None],
-            w_scales: vec![0.0f32; 3],
             vecs,
             norm1: HashMap::new(),
             rope_cos: tiny_f32_mat(&dev, 4, 1),
             rope_sin: tiny_f32_mat(&dev, 4, 1),
-            h128: Tensor::zeros((128, 128), DType::F32, &dev).unwrap(),
         });
         (gw.cfg.clone(), gw)
     }
@@ -2234,7 +2205,6 @@ mod tests {
             num_attention_heads: cfg.num_attention_heads,
             num_key_value_heads: cfg.num_key_value_heads,
             head_dim: cfg.head_dim,
-            intermediate_size: cfg.hidden_size * 2,
             layer_types: cfg.layer_types.clone(),
             full_attention_interval: cfg.full_attention_interval,
             linear_conv_kernel_dim: cfg.linear_conv_kernel_dim,
@@ -2245,7 +2215,6 @@ mod tests {
             rms_norm_eps: cfg.rms_norm_eps,
             rope_theta: 1e4,
             partial_rotary_factor: factor,
-            tie_word_embeddings: false,
             eos_token_id: None,
             enable_thinking: None,
         };
@@ -2319,31 +2288,15 @@ mod tests {
             cfg,
             mats: HashMap::new(),
             qhat: HashMap::new(),
-            luts: vec![None, None, None],
-            luts_i8: vec![None, None, None],
-            w_scales: vec![0.0f32; 3],
             vecs: HashMap::new(),
             norm1: HashMap::new(),
             rope_cos: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
             rope_sin: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
-            h128: {
-                let scale = 1.0 / 128.0f32.sqrt();
-                let mut h = vec![0.0f32; 128 * 128];
-                for i in 0..128 {
-                    for j in 0..128 {
-                        h[i * 128 + j] = if (i & j).count_ones() % 2 == 0 {
-                            scale
-                        } else {
-                            -scale
-                        };
-                    }
-                }
-                Tensor::from_slice(&h, (128, 128), &dev).unwrap()
-            },
         };
         // q_matmul consumes one weight with the Hadamards and sign vectors
         // folded in. Build it from the device-side fold reference here.
-        let folded = fold_hadamards(&parts.0, &gw.h128)
+        let h128 = h128_sylvester(&dev);
+        let folded = fold_hadamards(&parts.0, &h128)
             .unwrap()
             .to_dtype(DType::F32)
             .unwrap()
@@ -2408,14 +2361,10 @@ mod tests {
             cfg,
             mats: HashMap::new(),
             qhat: HashMap::new(),
-            luts: vec![None, None, None],
-            luts_i8: vec![None, None, None],
-            w_scales: vec![0.0f32; 3],
             vecs: HashMap::new(),
             norm1: HashMap::new(),
             rope_cos: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
             rope_sin: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
-            h128: h128.clone(),
         };
         let w = Tensor::from_slice(&wf, (n, k), &dev).unwrap();
         let suh = Tensor::from_slice(&su, (k,), &dev).unwrap();
@@ -2423,9 +2372,9 @@ mod tests {
         let xt = Tensor::from_slice(&x, (k,), &dev).unwrap();
 
         // Old decode path: two f32 Hadamard GEMMs around one f16 W_hat GEMV.
-        let xr = gw.hadamard(&xt.mul(&suh).unwrap()).unwrap();
+        let xr = gw.hadamard(&xt.mul(&suh).unwrap(), &h128).unwrap();
         let t = GpuWeights::matmul_w(&w, &xr).unwrap();
-        let t = gw.hadamard(&t).unwrap();
+        let t = gw.hadamard(&t, &h128).unwrap();
         let expected = t.mul(&svh).unwrap().to_vec1::<f32>().unwrap();
 
         // New decode path: one GEMV. Test both the device-side reference fold
@@ -2568,14 +2517,10 @@ mod tests {
             cfg,
             mats,
             qhat,
-            luts: vec![None, None, None],
-            luts_i8: vec![None, None, None],
-            w_scales: vec![0.0f32; 3],
             vecs: HashMap::new(),
             norm1: HashMap::new(),
             rope_cos: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
             rope_sin: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
-            h128,
         };
         let x: Vec<f32> = (0..k).map(|i| (i % 7) as f32 / 10.0 - 0.3).collect();
         let xt = Tensor::from_slice(&x, (k,), &dev).unwrap();
@@ -2654,14 +2599,10 @@ mod tests {
             cfg,
             mats: HashMap::new(),
             qhat: HashMap::new(),
-            luts: vec![None, None, None],
-            luts_i8: vec![None, None, None],
-            w_scales: vec![0.0f32; 3],
             vecs: HashMap::new(),
             norm1: HashMap::new(),
             rope_cos: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
             rope_sin: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
-            h128: Tensor::zeros((128, 128), DType::F32, &dev).unwrap(),
         });
         let mut r = GpuRunner::new(gw).unwrap();
         r.state.logits = Some(Tensor::from_slice(logits, (logits.len(),), &dev).unwrap());
@@ -2672,8 +2613,8 @@ mod tests {
         (0..64).map(|i| ((i * 7) % 23) as f32 / 5.0 - 2.0).collect()
     }
 
-    fn sample_params(spec: &SampleSpec) -> crate::server::Params {
-        crate::server::Params {
+    fn sample_params(spec: &SampleSpec) -> crate::params::Params {
+        crate::params::Params {
             temperature: spec.temperature,
             top_p: spec.top_p,
             top_k: spec.top_k,
@@ -2681,7 +2622,7 @@ mod tests {
             presence_penalty: spec.presence_penalty,
             frequency_penalty: spec.frequency_penalty,
             logit_bias: spec.logit_bias.clone(),
-            ..crate::server::Params::default()
+            ..crate::params::Params::default()
         }
     }
 
@@ -2705,7 +2646,7 @@ mod tests {
         let got = sampler_runner(&logits)
             .sample(&base, &history, 0.5)
             .unwrap();
-        let host = crate::server::sample(
+        let host = crate::engine::sample(
             &logits,
             &sample_params(&base),
             &mut crate::rng::Rng::new(1),
@@ -2724,7 +2665,7 @@ mod tests {
             .sample(&spec, &history, u as f32)
             .unwrap();
         let mut buf = Vec::new();
-        let p = crate::server::prepare_logits(&logits, &sample_params(&spec), &history, &mut buf);
+        let p = crate::engine::prepare_logits(&logits, &sample_params(&spec), &history, &mut buf);
         let max = p.iter().cloned().fold(f32::NEG_INFINITY, f32::max) / spec.temperature;
         let sum: f64 = p
             .iter()
@@ -2765,7 +2706,7 @@ mod tests {
             .unwrap();
 
         let mut buf = Vec::new();
-        let p = crate::server::prepare_logits(&logits, &sample_params(&spec), &history, &mut buf);
+        let p = crate::engine::prepare_logits(&logits, &sample_params(&spec), &history, &mut buf);
         let by_id: Vec<f64> = p.iter().map(|&l| (l / spec.temperature) as f64).collect();
         let mut ranked: Vec<(usize, f64)> = by_id.iter().copied().enumerate().collect();
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
@@ -2825,7 +2766,7 @@ mod tests {
             .sample(&spec, &history, 0.5)
             .unwrap();
         let mut buf = Vec::new();
-        let p = crate::server::prepare_logits(&logits, &sample_params(&spec), &history, &mut buf);
+        let p = crate::engine::prepare_logits(&logits, &sample_params(&spec), &history, &mut buf);
         let max = p.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
         let sum: f64 = p.iter().map(|&v| (v as f64 - max).exp()).sum();
         let lp = |v: f32| (v as f64 - max - sum.ln()) as f32;
@@ -2921,14 +2862,10 @@ mod tests {
             cfg,
             mats,
             qhat: HashMap::new(),
-            luts: vec![None, None, None],
-            luts_i8: vec![None, None, None],
-            w_scales: vec![0.0f32; 3],
             vecs,
             norm1: HashMap::new(),
             rope_cos: Tensor::zeros((8, 1), DType::F32, &dev).unwrap(),
             rope_sin: Tensor::zeros((8, 1), DType::F32, &dev).unwrap(),
-            h128: Tensor::zeros((128, 128), DType::F32, &dev).unwrap(),
         });
         let mut runner = GpuRunner::new(gw).unwrap();
         let spec = SampleSpec {

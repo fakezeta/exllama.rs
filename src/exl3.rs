@@ -16,7 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::json::Json;
-use crate::tensor::{F16Matrix, Matrix};
+use crate::tensor::{F16Matrix, Matrix, SharedPtr};
 use crate::threadpool::SendSlice;
 
 /// Best-effort resident-set size in MiB. `std` has no portable RSS API, so
@@ -353,6 +353,7 @@ fn unpack_tile_bits(
 }
 
 /// Unpack one tile into 256 decoded f32 weights (integer or half-integer K).
+#[cfg(test)]
 fn unpack_tile(
     packed: &[u16],
     k_bits_int: usize,
@@ -419,6 +420,7 @@ pub(crate) fn hadamard128(data: &mut [f32], base: usize, stride: usize, scale: f
 /// Apply H_k (transform each 128-row block, for every column): `W = H_k @ W`.
 /// Requires `rows` to be a multiple of 128; any tail block would be left
 /// untransformed. Load-time validation enforces this for quantized linears.
+#[cfg(any(test, feature = "gpu"))]
 pub(crate) fn hadamard_rows(w: &mut [f32], rows: usize, cols: usize) {
     debug_assert!(
         rows.is_multiple_of(128),
@@ -454,6 +456,7 @@ pub(crate) fn hadamard_rows(w: &mut [f32], rows: usize, cols: usize) {
 /// Apply H_n (transform each 128-column block, for every row): `W = W @ H_n`.
 /// Requires `cols` to be a multiple of 128; any tail block would be left
 /// untransformed. Load-time validation enforces this for quantized linears.
+#[cfg(any(test, feature = "gpu"))]
 pub(crate) fn hadamard_cols(w: &mut [f32], rows: usize, cols: usize) {
     debug_assert!(
         cols.is_multiple_of(128),
@@ -543,7 +546,6 @@ pub(crate) struct PackedLayout {
 /// or requantization has been applied to the weights.
 #[cfg(feature = "gpu")]
 pub(crate) struct PackedUpload {
-    pub name: String,
     pub layout: PackedLayout,
     pub codebook: Codebook,
     /// u32 words built from pairs of on-disk u16 trellis words exactly as in
@@ -616,7 +618,6 @@ impl QuantLinear {
             .map(|p| ((p[1] as u32) << 16) | p[0] as u32)
             .collect();
         Ok(PackedUpload {
-            name: self.name.clone(),
             layout: PackedLayout {
                 k: self.k,
                 n: self.n,
@@ -632,31 +633,9 @@ impl QuantLinear {
             svh: self.svh.clone(),
         })
     }
-
-    /// Reference implementation of the device dequant-dot kernel: computes
-    /// `t = W_hat^T @ xr` straight from the packed trellis. Used as the exact
-    /// CPU fallback for the custom op and as a test oracle.
-    pub(crate) fn packed_dot_host(
-        &self,
-        words: &[u32],
-        lut: &[f32],
-        xr: &[f32],
-    ) -> Result<Vec<f32>, String> {
-        let layout = PackedLayout {
-            k: self.k,
-            n: self.n,
-            tiles_k: self.tiles_k,
-            tiles_n: self.tiles_n,
-            words_per_tile: self.words_per_tile,
-            k_bits_int: self.k_bits_int,
-            k_half: self.k_half,
-        };
-        packed_dot_host_impl(words, layout, lut, xr)
-    }
 }
 
-/// Shared host implementation for `QuantLinear::packed_dot_host` and the
-/// CPU fallback of the device custom op.
+/// Shared host implementation for the CPU fallback of the device custom op.
 #[cfg(feature = "gpu")]
 pub(crate) fn packed_dot_host_impl(
     words: &[u32],
@@ -1115,6 +1094,7 @@ fn parse_linear_layout(shards: &Shards, prefix: &str) -> Result<LinearLayout, St
 /// Ground-truth reference used only by unit tests; production multiplies
 /// directly against the packed trellis (or folds it on the GPU at load).
 #[cfg(test)]
+#[cfg(test)]
 fn dequant_linear(shards: &Shards, prefix: &str) -> Result<(Matrix, Option<Vec<f32>>), String> {
     let trellis_name = format!("{}.trellis", prefix);
     let LinearLayout {
@@ -1200,23 +1180,6 @@ fn dequant_linear(shards: &Shards, prefix: &str) -> Result<(Matrix, Option<Vec<f
 // ---------------------------------------------------------------------------
 // Quantized linear: matmul directly against packed weights
 // ---------------------------------------------------------------------------
-
-/// A raw mutable pointer that is explicitly `Send`. Each scoped-thread worker
-/// writes to a disjoint slice of the output vector.
-#[derive(Clone, Copy)]
-struct SharedPtr(*mut f32);
-unsafe impl Send for SharedPtr {}
-
-impl SharedPtr {
-    #[inline]
-    fn add_at(&self, off: usize, v: f32) {
-        unsafe { *self.0.add(off) += v }
-    }
-    #[inline]
-    fn write_at(&self, off: usize, v: f32) {
-        unsafe { *self.0.add(off) = v }
-    }
-}
 
 /// Rows `r0..r1` of an fp16 matrix into disjoint output slots. Shared by the
 /// inline single-thread path and the threaded job closures.
@@ -1548,6 +1511,8 @@ impl QuantLinear {
     /// Derivation (H = normalized Sylvester H128, applied per 128-block):
     ///   W[j,i] = svh[j] * (H_n @ (H_k @ W_hat ⊙ suh))[i,j]
     ///   y[j] = svh[j] * (H_n @ (W_hat^T @ (H_k @ (x ⊙ suh))))[j]
+    /// Plain wrapper used by tests; production uses `matmul_with_scratch`.
+    #[cfg(test)]
     pub fn matmul(&self, x: &[f32], threads: usize) -> Vec<f32> {
         let mut xr = vec![0.0f32; self.k];
         self.matmul_with_scratch(x, &mut xr, threads)
@@ -1994,17 +1959,6 @@ impl Exl3Model {
             linears,
             vectors,
         })
-    }
-
-    /// Resolve a tensor name using the model's prefix convention.
-    pub fn w(&self, name: &str) -> Option<&Matrix> {
-        self.weights.get(name)
-    }
-    pub fn ql(&self, name: &str) -> Option<&QuantLinear> {
-        self.linears.get(name)
-    }
-    pub fn v(&self, name: &str) -> Option<&Vec<f32>> {
-        self.vectors.get(name)
     }
 }
 
