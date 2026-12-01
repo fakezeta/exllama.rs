@@ -434,6 +434,22 @@ impl GpuWeights {
         y.to_dtype(DType::F32).ce()?.flatten_all().ce()
     }
 
+    /// `y = x @ W^T` for a *batch* of rows: `x` is `(n_tokens, in_features)`,
+    /// `w` is `(out_features, in_features)` F16. Used by the batched prefill
+    /// path; the decode path keeps the single-row `matmul_w`.
+    fn matmul_b(w: &Tensor, x: &Tensor) -> Result<Tensor, String> {
+        let in_dim = x.dim(1).ce()?;
+        let k = w.dim(1).ce()?;
+        if k != in_dim {
+            return Err(format!(
+                "matmul: weight input dim {} does not match input length {}",
+                k, in_dim
+            ));
+        }
+        let y = matmul_c(&x.to_dtype(DType::F16).ce()?, &w.t().ce()?)?;
+        y.to_dtype(DType::F32).ce()
+    }
+
     /// One EXL3 quantized linear, entirely on device. Both Hadamards and both
     /// sign vectors are baked into `w` at load time, so this is a single GEMV
     /// (`y = B @ x`) with no pointwise scaling kernels.
@@ -540,6 +556,43 @@ impl GpuWeights {
         self.mats
             .get(&name)
             .or_else(|| self.mats.get("model.embed_tokens.weight"))
+    }
+
+    /// Batched variant of `linear`: `x` is `(n_tokens, in_features)`. Only
+    /// the dense (folded f16) linears support batched input — the packed
+    /// trellis kernels are M=1 GEMVs, so the batched prefill path bails out of
+    /// packed models entirely (see `forward_logits`).
+    fn linear_batch(&self, name: &str, x: &Tensor) -> Result<Tensor, String> {
+        if let Some(w) = self.mat(name) {
+            return Self::matmul_b(w, x);
+        }
+        if let Some(q) = self.q(name) {
+            return match q {
+                QuantWeight::Dense(w) => Self::matmul_b(w, x),
+                QuantWeight::Packed { .. } => Err(format!(
+                    "packed linear `{}` does not support batched prefill",
+                    name
+                )),
+            };
+        }
+        // Tied checkpoints have no separate lm_head: the embedding table is
+        // the output projection. Only try it after the plain and quantized
+        // heads so an untied quantized lm_head is never shadowed.
+        if name == "lm_head.weight" {
+            if let Some(w) = self.embedding_table() {
+                return Self::matmul_b(w, x);
+            }
+        }
+        Err(format!("missing linear weight `{}`", name))
+    }
+
+    /// True when every quantized linear in the model is a dense f16 matrix.
+    /// The batched prefill path uses only dense tensor ops (2-D matmuls and
+    /// fused kernels), so it is only taken when the whole model is dense.
+    fn all_dense(&self) -> bool {
+        self.qhat
+            .values()
+            .all(|q| matches!(q, QuantWeight::Dense(_)))
     }
 
     fn linear(&self, name: &str, x: &Tensor) -> Result<Tensor, String> {
@@ -801,6 +854,13 @@ pub(crate) struct GpuRunner {
     state: GpuState,
 }
 
+/// Stable softmax over one dimension (candle 0.11 has no `Tensor::softmax`).
+fn softmax_last_dim(x: &Tensor, dim: usize) -> Result<Tensor, String> {
+    let m = x.max_keepdim(dim).ce()?;
+    let e = x.broadcast_sub(&m).ce()?.exp().ce()?;
+    e.broadcast_div(&e.sum_keepdim(dim).ce()?).ce()
+}
+
 impl GpuRunner {
     pub(crate) fn new(weights: Arc<GpuWeights>) -> Result<Self, String> {
         let state = GpuState::new(&weights)?;
@@ -828,9 +888,31 @@ impl GpuRunner {
         self.state.position
     }
 
+    /// Whether the batched prefill path is allowed for this model/host.
+    /// Disabled with `EXLLAMA_BATCHED_PREFILL=0` (A/B); it is only used for
+    /// dense (folded-f16) models since the packed trellis kernels are all
+    /// M=1 GEMVs.
+    /// Batched prefill policy. Dynamic (not a `OnceLock`) so tests can toggle
+    /// the A/B switch. `EXLLAMA_BATCHED_PREFILL=0` forces the per-token path;
+    /// the batched path also requires every quantized weight to be dense
+    /// (packed trellis kernels are all M=1 GEMVs — a batched call would error).
+    /// Note the `ids.len() >= 2` gate in `forward_logits`: at k=1 (decode) the
+    /// per-token fused kernels are dramatically faster.
+    fn batched_prefill_enabled(&self) -> bool {
+        if std::env::var_os("EXLLAMA_BATCHED_PREFILL").is_some_and(|v| v == "0") {
+            return false;
+        }
+        self.weights.all_dense()
+    }
+
     /// Run the tokens on device, keeping the resulting logits on device.
     /// Callers that sample on device use this so only a token id crosses back.
-    pub(crate) fn forward_logits(&mut self, ids: &[u32]) -> Result<(), String> {
+    ///
+    /// `need_logits` is false for prefill chunks whose logits will not be
+    /// consumed (only the final prompt token's logits drive the first
+    /// sample): the final norm and `lm_head` are skipped entirely for the
+    /// chunk, which is the single biggest prefill saving.
+    pub(crate) fn forward_logits(&mut self, ids: &[u32], need_logits: bool) -> Result<(), String> {
         // Reject an overlong prompt before mutating any state. (The CPU
         // wrapper checks this too, but the guard here keeps direct callers
         // from leaving a half-written KV/conv state behind on error.)
@@ -848,33 +930,134 @@ impl GpuRunner {
             ));
         }
         if ids.is_empty() {
-            self.state.logits = Some(
-                Tensor::zeros(
-                    (self.weights.cfg.vocab_size,),
-                    DType::F32,
-                    &self.weights.device,
+            self.state.logits = if need_logits {
+                Some(
+                    Tensor::zeros(
+                        (self.weights.cfg.vocab_size,),
+                        DType::F32,
+                        &self.weights.device,
+                    )
+                    .ce()?,
                 )
-                .ce()?,
-            );
+            } else {
+                None
+            };
             return Ok(());
         }
-        let mut logits = Tensor::zeros(
-            (self.weights.cfg.vocab_size,),
-            DType::F32,
-            &self.weights.device,
-        )
-        .ce()?;
-        for &t in ids {
-            logits = self.forward_token(t)?;
+        // The batched path pays off only for genuine prompt chunks: at k=1
+        // (decode) the per-token fused kernels are dramatically faster.
+        if ids.len() >= 2 && self.batched_prefill_enabled() {
+            self.forward_chunk(ids, need_logits)
+        } else {
+            self.forward_loop(ids, need_logits)
         }
-        self.state.logits = Some(logits);
+    }
+
+    /// Legacy per-token path: one full forward per token. Kept as the fallback
+    /// (packed models, `EXLLAMA_BATCHED_PREFILL=0`) and as the reference
+    /// implementation the batched path is tested against.
+    fn forward_loop(&mut self, ids: &[u32], need_logits: bool) -> Result<(), String> {
+        let mut logits = None;
+        for (i, &t) in ids.iter().enumerate() {
+            let is_last = i == ids.len() - 1;
+            if let Some(l) = self.forward_token(t, need_logits && is_last)? {
+                logits = Some(l);
+            }
+        }
+        self.state.logits = logits;
         Ok(())
     }
 
-    /// Run the tokens on device and copy back the final logits (host-sampling
-    /// path and tests).
+    /// Batched prefill: the whole prompt chunk is processed with 2-D tensors
+    /// instead of one token per forward call. The linear-attention recurrence
+    /// and the depthwise conv are inherently sequential (the conv is vectorized
+    /// over the chunk; the recurrence still walks the chunk position by
+    /// position), but the embeddings, norms, projections, MLP, attention and
+    /// the final norm/lm_head all run as single batched ops.
+    fn forward_chunk(&mut self, ids: &[u32], need_logits: bool) -> Result<(), String> {
+        let n = ids.len();
+        let start_pos = self.state.position;
+        let ids_t = Tensor::from_slice(ids, (n,), &self.weights.device).ce()?;
+        let table = self
+            .weights
+            .embedding_table()
+            .ok_or_else(|| "missing embedding tensor `embed_tokens.weight`".to_string())?;
+        let mut x = table
+            .index_select(&ids_t, 0)
+            .ce()?
+            .to_dtype(DType::F32)
+            .ce()?;
+        // One u32 position per token; gathers the matching RoPE rows below.
+        let positions: Vec<u32> = (start_pos..start_pos + n).map(|p| p as u32).collect();
+        let positions_t = Tensor::from_slice(&positions, (n,), &self.weights.device).ce()?;
+
+        let num_layers = self.weights.cfg.num_layers;
+        let vocab = self.weights.cfg.vocab_size;
+        let mut full_idx = 0usize;
+        for i in 0..num_layers {
+            let is_full = self.weights.is_full(i);
+            let (attn, next_full) = if is_full {
+                (
+                    self.forward_full_attn_batch(i, &x, full_idx, &positions_t, start_pos)?,
+                    full_idx + 1,
+                )
+            } else {
+                (
+                    self.forward_linear_attn_batch(i, &x, layer_idx(&self.weights, i, false))?,
+                    full_idx,
+                )
+            };
+            full_idx = next_full;
+            x = x.add(&attn).ce()?;
+            // MLP over the whole chunk in one batched GEMM per projection.
+            let w = &self.weights;
+            let xn = w.rms_norm_with(
+                &x,
+                &w.norm1(&format!("layers.{}.post_attention_layernorm.weight", i))?,
+            )?;
+            let gate = w.linear_batch(&format!("layers.{}.mlp.gate_proj", i), &xn)?;
+            let up = w.linear_batch(&format!("layers.{}.mlp.up_proj", i), &xn)?;
+            let act = gate.silu().ce()?.mul(&up).ce()?;
+            let mlp = w.linear_batch(&format!("layers.{}.mlp.down_proj", i), &act)?;
+            x = x.add(&mlp).ce()?;
+        }
+        self.state.position += n;
+        if need_logits {
+            let w = &self.weights;
+            let last = x.narrow(0, n - 1, 1).ce()?.squeeze(0).ce()?;
+            let xf = w.rms_norm_with(&last, &w.norm1("norm.weight")?)?;
+            let logits = w.linear("lm_head.weight", &xf)?;
+            if logits.dim(0).ce()? != vocab {
+                return Err(format!(
+                    "lm_head produced {} logits, expected {}",
+                    logits.dim(0).ce()?,
+                    vocab
+                ));
+            }
+            self.state.logits = Some(logits);
+        } else {
+            self.state.logits = None;
+        }
+        Ok(())
+    }
+
+    /// Run the tokens on device and copy back the final logits (tests).
+    #[cfg(test)]
     pub(crate) fn forward(&mut self, ids: &[u32]) -> Result<Vec<f32>, String> {
-        self.forward_logits(ids)?;
+        self.forward_with_need(ids, true)
+    }
+
+    /// Like `forward`, but skips the final norm/lm_head when `need_logits`
+    /// is false and returns an empty vector.
+    pub(crate) fn forward_with_need(
+        &mut self,
+        ids: &[u32],
+        need_logits: bool,
+    ) -> Result<Vec<f32>, String> {
+        self.forward_logits(ids, need_logits)?;
+        if !need_logits {
+            return Ok(Vec::new());
+        }
         self.state
             .logits
             .as_ref()
@@ -1091,7 +1274,404 @@ impl GpuRunner {
         Ok(y)
     }
 
-    fn forward_token(&mut self, token: u32) -> Result<Tensor, String> {
+    /// Partial RoPE for a batch of positions: `x` is `(k, heads, head_len)`,
+    /// `cos`/`sin` are `(k, half)` rows gathered from the tables. Only the
+    /// first `2*half` dims of each head rotate; the tail passes through.
+    /// This mirrors the per-token `rope()` exactly.
+    fn rope_batched(
+        &self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        head_len: usize,
+        half: usize,
+    ) -> Result<Tensor, String> {
+        let rotary = half * 2;
+        if head_len < rotary {
+            return Err(format!(
+                "partial rotary dim {} exceeds head_dim {}",
+                rotary, head_len
+            ));
+        }
+        let k = x.dim(0).ce()?;
+        let nh = x.dim(1).ce()?;
+        let rot = x.narrow(2, 0, rotary).ce()?;
+        let a = rot.narrow(2, 0, half).ce()?;
+        let b = rot.narrow(2, half, half).ce()?;
+        let c = cos.reshape((k, 1, half)).ce()?;
+        let s = sin.reshape((k, 1, half)).ce()?;
+        let na = a
+            .broadcast_mul(&c)
+            .ce()?
+            .sub(&b.broadcast_mul(&s).ce()?)
+            .ce()?;
+        let nb = b
+            .broadcast_mul(&c)
+            .ce()?
+            .add(&a.broadcast_mul(&s).ce()?)
+            .ce()?;
+        let rotated = Tensor::cat(&[na, nb], 2).ce()?;
+        let out = if head_len > rotary {
+            let tail = x.narrow(2, rotary, head_len - rotary).ce()?;
+            Tensor::cat(&[rotated, tail], 2).ce()?
+        } else {
+            rotated
+        };
+        out.reshape((k, nh * head_len)).ce()
+    }
+
+    /// Batched full-attention (GQA) for a prompt chunk. `x` is `(k, hidden)`.
+    /// K/V rows are written to the cache before attention; the chunk's
+    /// positions attend to the whole prefix `[0, start_pos + k)` with a
+    /// causal mask over the chunk.
+    fn forward_full_attn_batch(
+        &mut self,
+        layer: usize,
+        x: &Tensor,
+        state_idx: usize,
+        positions: &Tensor,
+        start_pos: usize,
+    ) -> Result<Tensor, String> {
+        let w = &self.weights;
+        let cfg = &w.cfg;
+        let hd = cfg.head_dim;
+        let nh = cfg.num_attention_heads;
+        let nkv = cfg.num_key_value_heads;
+        let groups = nh / nkv;
+        let kv = nkv * hd;
+        let k = x.dim(0).ce()?;
+        let half = cfg.rope_half;
+        let xn = w.rms_norm_with(
+            x,
+            &w.norm1(&format!("layers.{}.input_layernorm.weight", layer))?,
+        )?;
+        let qp = w.linear_batch(&format!("layers.{}.self_attn.q_proj", layer), &xn)?;
+        let kp = w.linear_batch(&format!("layers.{}.self_attn.k_proj", layer), &xn)?;
+        let vp = w.linear_batch(&format!("layers.{}.self_attn.v_proj", layer), &xn)?;
+        if qp.dim(1).ce()? != 2 * nh * hd || kp.dim(1).ce()? != kv || vp.dim(1).ce()? != kv {
+            return Err(format!(
+                "layer {}: q/k/v projection sizes are {}/{}/{} (expected {}/{}/{})",
+                layer,
+                qp.dim(1).ce()?,
+                kp.dim(1).ce()?,
+                vp.dim(1).ce()?,
+                2 * nh * hd,
+                kv,
+                kv
+            ));
+        }
+        // Per head the projection is [query(hd) | gate(hd)], i.e. (nh, hd*2).
+        let qp2 = qp.reshape((k, nh, hd * 2)).ce()?;
+        let q = qp2.narrow(2, 0, hd).ce()?;
+        let gate = qp2.narrow(2, hd, hd).ce()?;
+        let qn_w = w.norm1(&format!("layers.{}.self_attn.q_norm.weight", layer))?;
+        let kn_w = w.norm1(&format!("layers.{}.self_attn.k_norm.weight", layer))?;
+        let qn = w
+            .rms_norm_with(&q.reshape((k * nh, hd)).ce()?, &qn_w)?
+            .reshape((k, nh, hd))
+            .ce()?;
+        let kn = w
+            .rms_norm_with(&kp.reshape((k * nkv, hd)).ce()?, &kn_w)?
+            .reshape((k, nkv, hd))
+            .ce()?;
+
+        // RoPE with per-position tables (only the first 2*half dims rotate).
+        let mut q_rot = qn.reshape((k, nh * hd)).ce()?;
+        let mut k_rot = kn.reshape((k, kv)).ce()?;
+        if half > 0 {
+            let cos = w.rope_cos.index_select(positions, 0).ce()?;
+            let sin = w.rope_sin.index_select(positions, 0).ce()?;
+            q_rot = self.rope_batched(&qn, &cos, &sin, hd, half)?;
+            k_rot = self.rope_batched(&kn, &cos, &sin, hd, half)?;
+        }
+
+        // Write this chunk's K/V rows into the fp16 cache (same in-place
+        // kernel the decode path uses).
+        let k_fp16 = k_rot.to_dtype(DType::F16).ce()?;
+        let v_fp16 = vp.to_dtype(DType::F16).ce()?;
+        {
+            let (kc, vc) = &mut self.state.full[state_idx];
+            for i in 0..k {
+                let krow = k_fp16.narrow(0, i, 1).ce()?;
+                let vrow = v_fp16.narrow(0, i, 1).ce()?;
+                crate::fused::write_kv_row(kc, &krow, start_pos + i)?;
+                crate::fused::write_kv_row(vc, &vrow, start_pos + i)?;
+            }
+        }
+
+        // Attention over the whole prefix [0, start_pos + k).
+        let tlen = start_pos + k;
+        let device = &self.weights.device;
+        let (kc, vc) = &self.state.full[state_idx];
+        let kmat = kc
+            .narrow(0, 0, tlen)
+            .ce()?
+            .reshape((tlen, nkv, hd))
+            .ce()?
+            .to_dtype(DType::F32)
+            .ce()?;
+        let vmat = vc
+            .narrow(0, 0, tlen)
+            .ce()?
+            .reshape((tlen, nkv, hd))
+            .ce()?
+            .to_dtype(DType::F32)
+            .ce()?;
+        // Causal mask for the chunk: chunk position n attends to t <= start_pos + n.
+        let mut mask_rows = vec![f32::NEG_INFINITY; k * tlen];
+        for n in 0..k {
+            let max_t = start_pos + n + 1;
+            for t in 0..max_t {
+                mask_rows[n * tlen + t] = 0.0;
+            }
+        }
+        let mask = Tensor::from_slice(&mask_rows, (k, tlen), device).ce()?;
+        let mask = mask.reshape((k, 1, tlen)).ce()?;
+        let q3 = q_rot.reshape((k, nh, hd)).ce()?;
+        let gate3 = gate.reshape((k, nh, hd)).ce()?;
+        let mut out_parts: Vec<Tensor> = Vec::with_capacity(nkv);
+        for kh in 0..nkv {
+            let q_kh = q3.narrow(1, kh * groups, groups).ce()?;
+            let q_kh = q_kh.reshape((k * groups, hd)).ce()?;
+            let kmat_kh = kmat.narrow(1, kh, 1).ce()?.squeeze(1).ce()?;
+            let scores = matmul_c(&q_kh, &kmat_kh.t().ce()?)?
+                .affine(1.0 / (hd as f64).sqrt(), 0.0)
+                .ce()?;
+            let scores = scores
+                .reshape((k, groups, tlen))
+                .ce()?
+                .broadcast_add(&mask)
+                .ce()?;
+            let probs = softmax_last_dim(&scores, 2)?;
+            let vmat_kh = vmat.narrow(1, kh, 1).ce()?.squeeze(1).ce()?;
+            let out = matmul_c(&probs.reshape((k * groups, tlen)).ce()?, &vmat_kh)?
+                .reshape((k, groups, hd))
+                .ce()?;
+            out_parts.push(out);
+        }
+        let out = Tensor::cat(&out_parts, 1).ce()?;
+        let out = out.reshape((k, nh * hd)).ce()?;
+        let gate_f = gate3.reshape((k, nh * hd)).ce()?;
+        let out = crate::fused::sigmoid_gate(&out, &gate_f)?;
+        let y = w.linear_batch(&format!("layers.{}.self_attn.o_proj", layer), &out)?;
+        if y.dim(0).ce()? != k || y.dim(1).ce()? != cfg.hidden_size {
+            return Err(format!("layer {}: unexpected o_proj shape", layer));
+        }
+        Ok(y)
+    }
+
+    /// Batched Gated DeltaNet linear-attention layer for a chunk. The conv is
+    /// vectorized over the chunk; the recurrence itself is sequential (one
+    /// `deltanet_step_all` per position, as in the decode path).
+    fn forward_linear_attn_batch(
+        &mut self,
+        layer: usize,
+        x: &Tensor,
+        state_idx: usize,
+    ) -> Result<Tensor, String> {
+        let w = &self.weights;
+        let cfg = &w.cfg;
+        let eps = cfg.rms_norm_eps;
+        let k = x.dim(0).ce()?;
+        let kd = cfg.linear_key_head_dim;
+        let vd = cfg.linear_value_head_dim;
+        let nkh = cfg.linear_num_key_heads;
+        let nvh = cfg.linear_num_value_heads;
+        let key_dim = kd * nkh;
+        let val_dim = vd * nvh;
+        let conv_dim = key_dim * 2 + val_dim;
+        let kernel = cfg.linear_conv_kernel_dim;
+        let hist = kernel - 1;
+        let xn = w.rms_norm_with(
+            x,
+            &w.norm1(&format!("layers.{}.input_layernorm.weight", layer))?,
+        )?;
+        let qkv = w.linear_batch(&format!("layers.{}.linear_attn.in_proj_qkv", layer), &xn)?;
+        let z = w.linear_batch(&format!("layers.{}.linear_attn.in_proj_z", layer), &xn)?;
+        let b = w.linear_batch(&format!("layers.{}.linear_attn.in_proj_b", layer), &xn)?;
+        let a = w.linear_batch(&format!("layers.{}.linear_attn.in_proj_a", layer), &xn)?;
+        if qkv.dim(1).ce()? != conv_dim || z.dim(1).ce()? != val_dim {
+            return Err(format!(
+                "layer {}: unexpected qkv/z projection shapes",
+                layer
+            ));
+        }
+        // Per-position gates for the whole chunk: (k, nvh).
+        let alog = w.vec(&format!("layers.{}.linear_attn.A_log", layer))?;
+        let dtbias = w.vec(&format!("layers.{}.linear_attn.dt_bias", layer))?;
+        if a.dim(1).ce()? != nvh
+            || b.dim(1).ce()? != nvh
+            || alog.elem_count() != nvh
+            || dtbias.elem_count() != nvh
+        {
+            return Err(format!(
+                "layer {}: in_proj_a/b, A_log, dt_bias must each have {} rows (got {}/{}/{}/{})",
+                layer,
+                nvh,
+                a.dim(1).ce()?,
+                b.dim(1).ce()?,
+                alog.elem_count(),
+                dtbias.elem_count()
+            ));
+        }
+        let cw = w
+            .vec(&format!("layers.{}.linear_attn.conv1d.weight", layer))?
+            .reshape((conv_dim, kernel))
+            .ce()?;
+
+        let (conv, conv_pos, sstate) = &mut self.state.linear[state_idx];
+        let pos_snapshot = *conv_pos;
+        // Build the sequence [hist rows (oldest -> newest) | qkv rows].
+        let mut parts: Vec<Tensor> = Vec::with_capacity(hist + 1);
+        for j in 0..hist {
+            let row = conv
+                .narrow(0, (pos_snapshot + j) % hist, 1)
+                .ce()?
+                .contiguous()
+                .ce()?;
+            parts.push(row);
+        }
+        parts.push(qkv);
+        let seq = Tensor::cat(&parts, 0).ce()?;
+        // Window for chunk position t: seq[t .. t + kernel].
+        let mut conv_out = seq
+            .narrow(0, 0, k)
+            .ce()?
+            .broadcast_mul(&cw.narrow(1, 0, 1).ce()?.reshape((1, conv_dim)).ce()?)
+            .ce()?;
+        for j in 1..kernel {
+            conv_out = conv_out
+                .add(
+                    &seq.narrow(0, j, k)
+                        .ce()?
+                        .broadcast_mul(&cw.narrow(1, j, 1).ce()?.reshape((1, conv_dim)).ce()?)
+                        .ce()?,
+                )
+                .ce()?;
+        }
+        let conv_out = conv_out.silu().ce()?;
+
+        // Gates for the whole chunk, kept as (k, nvh) rows.
+        let ab = a.broadcast_add(dtbias).ce()?;
+        let softplus = ab
+            .clamp(0.0, f64::INFINITY)
+            .ce()?
+            .add(
+                &ab.abs()
+                    .ce()?
+                    .neg()
+                    .ce()?
+                    .exp()
+                    .ce()?
+                    .affine(1.0, 1.0)
+                    .ce()?
+                    .log()
+                    .ce()?,
+            )
+            .ce()?;
+        let g_all = alog.exp().ce()?.neg().ce()?.broadcast_mul(&softplus).ce()?;
+        let beta_all = b
+            .neg()
+            .ce()?
+            .exp()
+            .ce()?
+            .affine(1.0, 1.0)
+            .ce()?
+            .recip()
+            .ce()?;
+
+        // The conv state: the trailing `hist` rows of seq are the new window.
+        let new_pos = (pos_snapshot + k) % hist;
+        let window = seq.narrow(0, k, hist).ce()?.contiguous().ce()?;
+        for j in 0..hist {
+            let slot = (new_pos + j) % hist;
+            let row = window.narrow(0, j, 1).ce()?.contiguous().ce()?;
+            crate::fused::write_conv_row(conv, &row, slot)?;
+        }
+        *conv_pos = new_pos;
+
+        // Split the conv output and run the recurrence position by position.
+        let q_all = conv_out.narrow(1, 0, key_dim).ce()?.contiguous().ce()?;
+        let k_all = conv_out
+            .narrow(1, key_dim, key_dim)
+            .ce()?
+            .contiguous()
+            .ce()?;
+        let v_all = conv_out
+            .narrow(1, 2 * key_dim, val_dim)
+            .ce()?
+            .contiguous()
+            .ce()?;
+        let mut o_parts: Vec<Tensor> = Vec::with_capacity(k);
+        for i in 0..k {
+            let q_i = q_all
+                .narrow(0, i, 1)
+                .ce()?
+                .squeeze(0)
+                .ce()?
+                .contiguous()
+                .ce()?;
+            let k_i = k_all
+                .narrow(0, i, 1)
+                .ce()?
+                .squeeze(0)
+                .ce()?
+                .contiguous()
+                .ce()?;
+            let v_i = v_all
+                .narrow(0, i, 1)
+                .ce()?
+                .squeeze(0)
+                .ce()?
+                .contiguous()
+                .ce()?;
+            let g_i = g_all
+                .narrow(0, i, 1)
+                .ce()?
+                .squeeze(0)
+                .ce()?
+                .contiguous()
+                .ce()?;
+            let beta_i = beta_all
+                .narrow(0, i, 1)
+                .ce()?
+                .squeeze(0)
+                .ce()?
+                .contiguous()
+                .ce()?;
+            let (new_state, o_i) =
+                deltanet_step_all(sstate, &q_i, &k_i, &v_i, &g_i, &beta_i, nkh, nvh, kd, vd)?;
+            *sstate = new_state;
+            o_parts.push(o_i);
+        }
+        let o_all = Tensor::cat(&o_parts, 0).ce()?.reshape((k, nvh, vd)).ce()?;
+
+        // Gated norm + output projection (per position).
+        let norm_w2 = w.vec(&format!("layers.{}.linear_attn.norm.weight", layer))?;
+        if norm_w2.elem_count() != vd || z.dim(1).ce()? != val_dim {
+            return Err(format!(
+                "layer {}: norm.weight has {} elements (expected {}) and in_proj_z has {} (expected {})",
+                layer,
+                norm_w2.elem_count(),
+                vd,
+                z.dim(1).ce()?,
+                val_dim
+            ));
+        }
+        let nw = norm_w2.reshape((1, vd)).ce()?;
+        let o2 = o_all.reshape((k * nvh, vd)).ce()?;
+        let z2 = z.reshape((k * nvh, vd)).ce()?;
+        let o_norm = crate::fused::gated_norm(&o2, &nw, &z2, eps)?
+            .reshape((k, val_dim))
+            .ce()?;
+        let y = w.linear_batch(&format!("layers.{}.linear_attn.out_proj", layer), &o_norm)?;
+        if y.dim(0).ce()? != k || y.dim(1).ce()? != cfg.hidden_size {
+            return Err(format!("layer {}: unexpected out_proj shape", layer));
+        }
+        Ok(y)
+    }
+
+    fn forward_token(&mut self, token: u32, need_logits: bool) -> Result<Option<Tensor>, String> {
         let weights = Arc::clone(&self.weights);
         let w = weights.as_ref();
         let cfg = &w.cfg;
@@ -1120,6 +1700,9 @@ impl GpuRunner {
             x = x.add(&mlp).ce()?;
         }
         self.state.position += 1;
+        if !need_logits {
+            return Ok(None);
+        }
         let xf = w.rms_norm_with(&x, &w.norm1("norm.weight")?)?;
         let logits = w.linear("lm_head.weight", &xf)?;
         if logits.dim(0).ce()? != cfg.vocab_size {
@@ -1129,7 +1712,7 @@ impl GpuRunner {
                 cfg.vocab_size
             ));
         }
-        Ok(logits)
+        Ok(Some(logits))
     }
 }
 
@@ -2161,6 +2744,86 @@ mod tests {
     /// Cross-implementation guard: the device tests above compare GPU ops to
     /// other GPU ops, so a wrong-but-finite forward could pass. Run the CPU
     /// decoder on the *same* tiny weights and compare the final logits.
+    /// The engine's chunked prefill (no logits on all but the last chunk) must
+    /// match the per-token fallback exactly, including conv-state rollover
+    /// across chunks — the property that keeps batched prefill and decode
+    /// outputs identical to today.
+    #[test]
+    fn chunked_prefill_with_late_logits_matches_per_token_fallback_on_cpu() {
+        let (_cfg, gw) = tiny_forward_fixture();
+        let mut runner_batch = GpuRunner::new(gw.clone()).unwrap();
+        runner_batch.forward_chunk(&[0, 1], false).unwrap();
+        runner_batch.forward_chunk(&[2, 3], true).unwrap();
+        let logits_batch = runner_batch
+            .state
+            .logits
+            .as_ref()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert_eq!(runner_batch.state.position, 4);
+        let mut runner_seq = GpuRunner::new(gw.clone()).unwrap();
+        runner_seq.forward_loop(&[0, 1], false).unwrap();
+        runner_seq.forward_loop(&[2, 3], true).unwrap();
+        let logits_seq = runner_seq
+            .state
+            .logits
+            .as_ref()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert_eq!(runner_seq.state.position, 4);
+        assert_eq!(logits_batch.len(), logits_seq.len());
+        for (i, (a, b)) in logits_batch.iter().zip(logits_seq.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-2,
+                "logit {} differs between chunked batched and per-token paths: batched={} seq={}",
+                i,
+                a,
+                b
+            );
+        }
+    }
+
+    /// The batched prompt prefill must produce the same final logits as the
+    /// per-token fallback on the same weights (this is the CPU-device A/B; the
+    /// CUDA real-GPU parity is covered by the live host tests).
+    #[test]
+    fn batched_prefill_matches_per_token_fallback_on_cpu() {
+        let (_cfg, gw) = tiny_forward_fixture();
+        let ids = &[0u32, 1, 2];
+        let mut runner_batch = GpuRunner::new(gw.clone()).unwrap();
+        runner_batch.forward_chunk(ids, true).unwrap();
+        let logits_batch = runner_batch
+            .state
+            .logits
+            .as_ref()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert_eq!(runner_batch.state.position, 3);
+        let mut runner_seq = GpuRunner::new(gw.clone()).unwrap();
+        runner_seq.forward_loop(ids, true).unwrap();
+        let logits_seq = runner_seq
+            .state
+            .logits
+            .as_ref()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert_eq!(runner_seq.state.position, 3);
+        assert_eq!(logits_batch.len(), logits_seq.len());
+        for (i, (a, b)) in logits_batch.iter().zip(logits_seq.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-2,
+                "logit {} differs between batched and per-token paths: batched={} seq={}",
+                i,
+                a,
+                b
+            );
+        }
+    }
+
     #[test]
     fn device_forward_matches_cpu_forward_on_same_weights() {
         let (cfg, gw) = tiny_forward_fixture();
@@ -2878,12 +3541,12 @@ mod tests {
             logit_bias: vec![(1, 0.5)],
             top_n: 2,
         };
-        runner.forward_logits(&[0, 1, 2]).unwrap();
+        runner.forward_logits(&[0, 1, 2], true).unwrap();
         let history = Vec::new();
         let first = runner.sample(&spec, &history, 0.5).unwrap();
         assert!(first.token < 8 && first.logprob.is_finite());
         assert_eq!(first.top.len(), 2);
-        runner.forward_logits(&[first.token]).unwrap();
+        runner.forward_logits(&[first.token], true).unwrap();
         let second = runner.sample(&spec, &[first.token], 0.25).unwrap();
         assert!(second.token < 8 && second.logprob.is_finite());
     }

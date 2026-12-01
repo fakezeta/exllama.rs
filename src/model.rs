@@ -1056,7 +1056,7 @@ impl Model {
         Ok(embed.row(id).to_vec())
     }
 
-    fn forward_token(&mut self, token: u32) -> Result<Vec<f32>, String> {
+    fn forward_token(&mut self, token: u32, need_logits: bool) -> Result<Option<Vec<f32>>, String> {
         let num_layers = self.core.config.num_layers;
         let hs = self.core.config.hidden_size;
         let vocab = self.core.config.vocab_size;
@@ -1117,7 +1117,11 @@ impl Model {
 
         self.position += 1;
 
-        // Final norm + lm_head.
+        // Final norm + lm_head: only when the caller (the last prompt token or
+        // a decode step) actually consumes the logits.
+        if !need_logits {
+            return Ok(None);
+        }
         let final_w = self.vec("norm.weight")?;
         let xf = Self::rms_norm(&x, final_w, eps);
         let logits = self.linear(&xf, "lm_head.weight")?;
@@ -1128,10 +1132,25 @@ impl Model {
                 vocab
             ));
         }
-        Ok(logits)
+        Ok(Some(logits))
     }
 
+    /// Full forward for the last-`input_ids` span: always computes the
+    /// final logits for the last token (host-sampling path and tests).
     pub fn forward(&mut self, input_ids: &[u32]) -> Result<Vec<f32>, String> {
+        self.forward_prefill(input_ids, true)
+    }
+
+    /// Prefill forward. `need_logits` is false for prompt chunks whose logits
+    /// will not be consumed (only the final prompt token's logits drive the
+    /// first decode sample), which skips the final norm and `lm_head` for the
+    /// whole chunk — the single biggest prefill saving. Returns the last
+    /// token's logits when `need_logits` is true, otherwise an empty vector.
+    pub fn forward_prefill(
+        &mut self,
+        input_ids: &[u32],
+        need_logits: bool,
+    ) -> Result<Vec<f32>, String> {
         if input_ids.len() > self.core.context_size.saturating_sub(self.position) {
             return Err(format!(
                 "context size exceeded: position {} + {} input tokens > context {}",
@@ -1142,18 +1161,26 @@ impl Model {
         }
         #[cfg(feature = "gpu")]
         if let Some(g) = &mut self.gpu {
-            let logits = g.forward(input_ids)?;
+            let logits = g.forward_with_need(input_ids, need_logits)?;
             self.position = g.position();
             return Ok(logits);
         }
         if input_ids.is_empty() {
-            return Ok(vec![0.0f32; self.core.config.vocab_size]);
+            return Ok(if need_logits {
+                vec![0.0f32; self.core.config.vocab_size]
+            } else {
+                Vec::new()
+            });
         }
         // `forward_token` returns a fresh vocab-sized vector; pre-filling one
         // here would allocate (and zero) a second one per decode step.
         let mut logits = Vec::with_capacity(self.core.config.vocab_size);
-        for &t in input_ids {
-            logits = self.forward_token(t)?;
+        let last = input_ids.len() - 1;
+        for (i, &t) in input_ids.iter().enumerate() {
+            let is_last = i == last;
+            if let Some(l) = self.forward_token(t, need_logits && is_last)? {
+                logits = l;
+            }
         }
         Ok(logits)
     }
@@ -1168,8 +1195,9 @@ impl Model {
     }
 
     /// Advance the device forward without copying logits to the host. The
-    /// resulting logits stay on device for `sample_device`.
-    pub fn forward_device(&mut self, input_ids: &[u32]) -> Result<(), String> {
+    /// resulting logits stay on device for `sample_device`. `need_logits`
+    /// mirrors `forward_prefill`.
+    pub fn forward_device(&mut self, input_ids: &[u32], need_logits: bool) -> Result<(), String> {
         #[cfg(not(feature = "gpu"))]
         let _ = input_ids;
         #[cfg(feature = "gpu")]
@@ -1183,7 +1211,7 @@ impl Model {
                 ));
             }
             if let Some(g) = &mut self.gpu {
-                g.forward_logits(input_ids)?;
+                g.forward_logits(input_ids, need_logits)?;
                 self.position = g.position();
                 return Ok(());
             }

@@ -455,18 +455,20 @@ impl Engine {
         let mut logits = Vec::new();
         let device = model.device_sampling_available();
         let mut processed = 0usize;
-        for chunk in prompt_ids.chunks(PROMPT_BATCH) {
+        let total_chunks = prompt_ids.len().div_ceil(PROMPT_BATCH);
+        for (ci, chunk) in prompt_ids.chunks(PROMPT_BATCH).enumerate() {
             // The decode-loop deadline starts at the request, not after the
             // prompt pass: a huge prompt must not hold the model indefinitely.
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Err("deadline exceeded during prefill".into());
             }
+            let is_last = ci + 1 == total_chunks;
             // On the device path the logits stay on device for sampling; the
             // post-prefill GpuSnapshot carries them into each `n` choice.
             if device {
-                model.forward_device(chunk)?;
+                model.forward_device(chunk, is_last)?;
             } else {
-                logits = model.forward(chunk)?;
+                logits = model.forward_prefill(chunk, is_last)?;
             }
             processed += chunk.len();
             let secs = prompt_start.elapsed().as_secs_f64().max(1e-6);
@@ -561,14 +563,16 @@ impl Engine {
                 let prompt_start = std::time::Instant::now();
                 let mut logits = Vec::new();
                 let mut processed = 0usize;
-                for chunk in prompt_ids.chunks(PROMPT_BATCH) {
+                let total_chunks = prompt_ids.len().div_ceil(PROMPT_BATCH);
+                for (ci, chunk) in prompt_ids.chunks(PROMPT_BATCH).enumerate() {
                     if Instant::now() >= deadline {
                         return Err("deadline exceeded during prefill".into());
                     }
+                    let is_last = ci + 1 == total_chunks;
                     if device_sampling {
-                        model.forward_device(chunk)?;
+                        model.forward_device(chunk, is_last)?;
                     } else {
-                        logits = model.forward(chunk)?;
+                        logits = model.forward_prefill(chunk, is_last)?;
                     }
                     processed += chunk.len();
                     let secs = prompt_start.elapsed().as_secs_f64().max(1e-6);
@@ -733,7 +737,7 @@ impl Engine {
             // from the token sequence the model itself generated.
             if router.is_delimiter(tok) {
                 if device_sampling {
-                    model.forward_device(&[tok])?;
+                    model.forward_device(&[tok], true)?;
                 } else {
                     logits = model.forward(&[tok])?;
                 }
@@ -768,7 +772,7 @@ impl Engine {
                 break;
             }
             if device_sampling {
-                model.forward_device(&[tok])?;
+                model.forward_device(&[tok], true)?;
             } else {
                 logits = model.forward(&[tok])?;
             }
