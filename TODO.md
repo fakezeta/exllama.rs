@@ -24,7 +24,7 @@ prefill; rejection of `max_tokens: 0` and finite-f64→infinite-f32 parameters;
 `Transfer-Encoding` rejection; bounded top-logprob scratch; per-instance
 DeltaNet scratch; regex negated classes; and a CPU↔GPU whole-forward parity
 test. That release's baseline was 127 passed / 11 ignored (139 with `gpu`);
-the current baseline is **132 / 11** (163 with `gpu`, 185 with `gpu-cuda`).
+the current baseline is **132 / 12** (165 with `gpu`, 185 with `gpu-cuda`).
 Real-GPU A/B validation was completed on the RTX 5060 Ti host; CI still has no
 GPU, so correctness there is maintained by serial `cuda_*` tests run manually
 and the opt-in benchmark harness.
@@ -185,12 +185,15 @@ These were real bugs found by running the 0.8B EXL3 model, all fixed:
 - [x] **(P2) GPU weight-cache key.** Done — see plan Phase 2 #13: cache keys
   include a sampled-weight fingerprint so a recycled pointer cannot reuse a
   stale device tensor. GPU-only test added.
-- [x] **(P2) Batched / continuous inference (see plan #11).** `n > 1` choices share one prefill; bounded admission (16 slots, 429) prevents pileup; `--instances N` creates independent `Model` instances over an Arc-shared core (weights shared, only KV/recurrent state duplicated) with a pooled lease. Matmul kernels are not batched across requests — that needs batch-aware attention/DeltaNet; see `AGENTS.md` §8.
+- [x] **(P2) Batched / continuous inference (see plan #11).** `n > 1` choices share one prefill; bounded admission (16 slots, 429) prevents pileup; `--instances N` creates independent `Model` instances over an Arc-shared core (weights shared, only KV/recurrent state duplicated) with a pooled lease. **Partial (2026-11-30):** the `threadpool::RUN_LOCK` global dispatch lock was removed — concurrent `run()` calls interleave jobs on the shared workers, so instances' decode matmuls genuinely overlap (see plan Priority 1). Matmul kernels are still **not batched** across requests of one instance — that needs batch-aware attention/DeltaNet; see `AGENTS.md` §8.
 - [x] **(P2) KV cache quantization.** Done — full-attention KV cache stores fp16 bits (2 bytes/value) and decodes the used prefix via the `half_f32` LUT per step, halving context RAM. `model::tests::kv_cache_stores_fp16_bits` added.
 - [x] **(P2) Precompute RoPE cos/sin tables.** Done — tables built once at load; DeltaNet per-head scratch is also reused.
 - [x] **(P1) Guard the global threadpool against concurrent `run()` calls.** Done
-  — see plan Phase 1 #5: a global `RUN_LOCK` serializes whole `run()` calls,
-  with a concurrency stress test covering 8 callers.
+  — see plan Phase 1 #5: per-run `Completion` tracking (atomic pending +
+  caller-side condvar) with workers never blocking at job end replaced the
+  global `RUN_LOCK`, so concurrent callers interleave jobs on the shared
+  workers instead of serializing. A panicking job releases its signal via a
+  guard; a concurrency stress test covers 8 callers.
 - [x] **(P1) Catch dimension mismatches in `tensor::dot()`.** Done — see plan
   Phase 1 #6: `dot()` and `exl3::dot_f16()` assert equal lengths; `parse_cli()`
   uses one iterator and clamps context size / thread count. Tests added.

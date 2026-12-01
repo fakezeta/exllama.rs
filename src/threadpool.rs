@@ -7,17 +7,9 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Barrier, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
-
-/// The pool is global. A `run()` dispatches jobs to distinct workers and then
-/// blocks on a per-call barrier; if two callers interleave their sends, a
-/// worker can be stuck in one call's `BarrierGuard` while another call's job
-/// waits behind it. Serializing whole runs removes that cross-call cycle.
-/// Generation is already serialized by `Engine.model`, so this costs nothing
-/// in normal server operation.
-static RUN_LOCK: Mutex<()> = Mutex::new(());
 
 pub struct Pool {
     senders: Vec<Sender<Job>>,
@@ -49,8 +41,8 @@ pub fn init(threads: usize) {
 
 fn worker(rx: Receiver<Job>) {
     for job in rx {
-        // A panicking job must not kill the worker; the barrier guard inside
-        // the job still releases the caller.
+        // A panicking job must not kill the worker; the completion guard
+        // inside the job still releases the caller.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
     }
 }
@@ -73,11 +65,49 @@ impl<T> SendSlice<T> {
     }
 }
 
-/// Releases the barrier even if the job panics.
-struct BarrierGuard(Arc<Barrier>);
-impl Drop for BarrierGuard {
+/// Tracks a batch of in-flight jobs for one `run()` call. Workers call
+/// `arrive()` when each job finishes (or panics, via the guard below); the
+/// caller waits on `wait()` until the batch is drained. This lets concurrent
+/// `run()` calls interleave jobs on the shared workers with no global lock:
+/// workers never block at job end, so a worker can always pick up the next
+/// job from any caller.
+struct Completion {
+    pending: AtomicUsize,
+    mu: Mutex<()>,
+    cv: Condvar,
+}
+
+impl Completion {
+    fn new(n: usize) -> Arc<Self> {
+        Arc::new(Completion {
+            pending: AtomicUsize::new(n),
+            mu: Mutex::new(()),
+            cv: Condvar::new(),
+        })
+    }
+
+    /// Signal one job completion; wakes the caller on the last one.
+    fn arrive(&self) {
+        if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.cv.notify_all();
+        }
+    }
+
+    /// Block until every job in this batch has completed.
+    fn wait(&self) {
+        let mut guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        while self.pending.load(Ordering::Acquire) != 0 {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Releases the caller's completion signal even if the job panics.
+struct CompletionGuard(Arc<Completion>);
+impl Drop for CompletionGuard {
     fn drop(&mut self) {
-        self.0.wait();
+        self.0.arrive();
     }
 }
 
@@ -93,8 +123,6 @@ pub fn run(jobs: Vec<Job>) {
         }
         return;
     };
-    // Recover from a poisoned lock rather than disabling matmuls permanently.
-    let _run_guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let width = pool.senders.len();
     let mut jobs = jobs.into_iter();
     // Run every job; if there are more than workers, process them in batches.
@@ -108,18 +136,18 @@ pub fn run(jobs: Vec<Job>) {
             continue;
         }
         let n = batch.len();
-        let barrier = Arc::new(Barrier::new(n + 1));
+        let completion = Completion::new(n);
         let start = pool.next.fetch_add(n, Ordering::Relaxed) % width;
         for (i, job) in batch.into_iter().enumerate() {
             let tx = &pool.senders[(start + i) % width];
-            let b = barrier.clone();
+            let completion = completion.clone();
             tx.send(Box::new(move || {
-                let _guard = BarrierGuard(b);
+                let _guard = CompletionGuard(completion.clone());
                 job();
             }))
             .expect("worker thread gone");
         }
-        barrier.wait();
+        completion.wait();
     }
 }
 

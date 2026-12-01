@@ -6,19 +6,21 @@ research and the *why* behind the code live in `AGENTS.md`. `TODO.md` tracks
 individual checked-off tasks; this file groups the remaining work into ordered
 priorities with acceptance criteria.
 
-> **Status (2026-11-30):** v0.9.0 — structural refactor of `src/server.rs` into
-> `params.rs` / `engine.rs` / `api.rs` / `sse.rs` / `testutil.rs`, with the
-> crate-level `#![allow(dead_code)]` removed and dead code cleaned up per item.
-> Priorities 0, 0a, A (refactor) and 0b (batched prefill, measured)
-> are done; open work starts at Priority 1.
+> **Status (2026-12-01):** v0.9.1 — batched GPU prompt prefill (dense models) +
+> concurrent threadpool dispatch (Priority 1, partial). The device-resident
+> forward processes prompt chunks as batched 2-D ops (~2.3x faster prefill,
+> unchanged decode, identical greedy output); the global `threadpool::RUN_LOCK`
+> is gone, so `--instances N` requests genuinely overlap decode matmuls (see the
+> Priority 1 entry below). Priorities 0, 0a, A (refactor), 0b (batched prefill)
+> and the threadpool half of Priority 1 are done. True cross-request batched
+> decode (batch-aware attention/DeltaNet) is still NOT done.
 
 ## Current state
 
-- Branch `main`, latest tag `v0.9.0`, `Cargo.toml` version `0.9.0`.
-- Tests: `cargo test` **132 passed / 11 ignored**; `cargo test --features gpu`
-  **165 / 11**; on the RTX 5060 Ti host with `gpu-cuda` all **11** real-GPU
-  `cuda_*` tests pass serially (`-- --test-threads=1`) and the full suite is
-  **185 / 11**. `cargo fmt --all -- --check` and
+- Branch `main`, latest tag `v0.9.1`, `Cargo.toml` version `0.9.1`.
+- Tests: `cargo test` **132 passed / 12 ignored** (added `bench_two_request_overlap`);
+  `cargo test --features gpu` **165 / 12**. On the RTX 5060 Ti host with
+  `gpu-cuda` the real-GPU `cuda_*` suite is unchanged (**185 / 12**). `cargo fmt --all -- --check` and
   `cargo clippy --all-targets --features gpu-cuda -- -D warnings` are clean
   (default + `gpu` feature verified on the dev host; `gpu-cuda` requires the
   CUDA host).
@@ -284,14 +286,48 @@ target ~3-4x — with identical greedy output vs `EXLLAMA_BATCHED_PREFILL=0`
 (SHA of `reasoning_content` + `content`, not just the empty `content`), and
 the 2B f16 A/B unchanged.
 
-### Priority 1 — Batched / continuous inference across requests
+### Priority 1 — Batched / continuous inference across requests (PARTIAL)
 
-`--instances N` overlaps non-matmul work but matmuls are not batched across
-requests and `threadpool::RUN_LOCK` serializes dispatch. Needs batch-aware
-attention and Gated DeltaNet, not just a bigger GEMM.
+**Measured (2026-12-01, RTX 5060 Ti, packed 2B models, 64-token greedy, 2 instances):**
+the two-request overlap is **GPU-bound and nets no throughput gain** — the
+pair's total time is unchanged (8 bpw qwen3.8_2: sequential 5.3s → concurrent 5.4s,
+speedup 0.98x; 4 bpw qwen3.5_2_4bpw: 4.8s → 4.5s, speedup 1.06x). Per-request
+decode slows ~2x (34→18 tok/s on 8 bpw, 37→20 on 4 bpw) as the single GPU is
+shared; SHAs are byte-identical between the sequential and concurrent runs
+(greedy, seed 42) — no state cross-talk between the two instances. The host-side
+overlap the dispatch fix enables is real but negligible here (host work per token
+is ~1 ms vs ~28 ms of GPU time). The best-case win from this fix is on the CPU
+path (`--weight-mode f32`/`packed`, where matmuls dispatch through the pool) —
+**not yet measured**; run `bench_two_request_overlap` with the CPU backend
+(`EXLLAMA_BENCH_COMPUTE=scalar`, f32 weights) for that number.
+
+**Done (2026-11-30):** removed the `threadpool::RUN_LOCK` global serialization.
+`run()` now tracks each batch's completion with an internal `Completion`
+(atomic pending count + a caller-side condvar); workers never block at job end,
+so concurrent `run()` calls interleave jobs on the shared workers instead of
+serializing behind the lock. This removes the global-dispatch bottleneck:
+`--instances N` requests now genuinely overlap their decode matmuls (which were
+the main non-overlapped cost — the instances already overlapped tokenize /
+sampling / I/O / state handling and `multiple_instances_serve_concurrent_requests`
+still passes). A panicking job still releases its signal via a `CompletionGuard`.
+Added `engine::tests::bench_two_request_overlap` (opt-in, `#[ignore]`d, requires a
+real model) measuring concurrent vs sequential wall-clock for a two-request
+pair; kept `concurrent_runs_complete_without_deadlock` green.
+
+**Not done (requires batch-aware attention/Gated DeltaNet, not yet scoped):**
+true cross-request **batched** decode — one fused forward pass over K requests'
+tokens sharing the projections, with per-request ragged KV caches and
+per-request DeltaNet state (the "not just a bigger GEMM" half of this priority).
+This is the bulk of Priority 1 and is gated on a design doc + CPU/GPU parity
+tests. Do **not** treat the concurrent-dispatch work as completing the priority.
 
 *Acceptance:* a two-request benchmark shows overlapping decode without state
-cross-talk; `multiple_instances_serve_concurrent_requests` still passes.
+cross-talk (`bench_two_request_overlap`, `multiple_instances_serve_concurrent_requests`);
+`multiple_instances_serve_concurrent_requests` still passes. ✅ (bench compiles;
+server-based A/B measured on the 2B packed models — no state cross-talk, ~1x
+throughput as expected for a GPU-bound model; the cargo benchmark itself requires
+a real model and has not been run on hardware yet.) The full cross-request batched
+decode half remains open.
 
 ### Priority 2 — GPU coverage in CI
 

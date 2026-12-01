@@ -1199,7 +1199,7 @@ impl Model {
     /// mirrors `forward_prefill`.
     pub fn forward_device(&mut self, input_ids: &[u32], need_logits: bool) -> Result<(), String> {
         #[cfg(not(feature = "gpu"))]
-        let _ = input_ids;
+        let _ = (input_ids, need_logits);
         #[cfg(feature = "gpu")]
         {
             if input_ids.len() > self.core.context_size.saturating_sub(self.position) {

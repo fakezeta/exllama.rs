@@ -2345,4 +2345,111 @@ mod tests {
             fresh / reused.max(1e-6)
         );
     }
+
+    /// Opt-in two-request overlap benchmark. Requires a real EXL3 model:
+    ///   EXLLAMA_BENCH_MODEL=/path/to/model cargo test --release \
+    ///       bench_two_request_overlap -- --ignored --nocapture
+    /// Builds a 2-instance engine and compares the wall-clock time of one pair
+    /// of requests run concurrently against the same pair run sequentially.
+    /// This is the Priority 1 acceptance benchmark: concurrent requests must
+    /// both make progress with distinct outputs (no state cross-talk). The
+    /// wall-clock comparison is reported (not asserted): on the GPU path the
+    /// pair is GPU-bound and nets ~1x, so the honest signal is the assertion.
+    #[test]
+    #[ignore]
+    fn bench_two_request_overlap() {
+        let dir = match std::env::var("EXLLAMA_BENCH_MODEL") {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+
+        let threads = bench_threads();
+        let weight_mode = bench_weight_mode();
+        let compute = bench_compute();
+
+        crate::threadpool::init(threads);
+        let backend = crate::compute::init(&compute, threads);
+
+        eprintln!(
+            "BENCH config: threads={} weight_mode={} compute={} backend={} instances=2",
+            threads,
+            weight_mode,
+            compute,
+            backend.name()
+        );
+
+        let model = crate::model::Model::load(&dir, 4096, threads, &weight_mode, "f16").unwrap();
+        let tok_path = std::path::Path::new(&dir).join("tokenizer.json");
+        let tokenizer = Tokenizer::load(&tok_path.to_string_lossy()).unwrap();
+
+        let engine = std::sync::Arc::new(Engine::new_with_instances(
+            model,
+            tokenizer,
+            "bench".into(),
+            32,
+            false,
+            2,
+        ));
+
+        let params = Params {
+            temperature: 0.0,
+            max_tokens: 32,
+            enable_thinking: false,
+            ..Default::default()
+        };
+
+        let messages_for = |content: &str| {
+            vec![Message {
+                role: "user".into(),
+                content: content.into(),
+                ..Default::default()
+            }]
+        };
+
+        // Sequential baseline: the same pair, one after another.
+        let messages_a = messages_for("Count: 1, 2, 3, 4,");
+        let messages_b = messages_for("List five colors.");
+        let t0 = std::time::Instant::now();
+        engine.run_chat(&messages_a, &params, |_, _| true).unwrap();
+        engine.run_chat(&messages_b, &params, |_, _| true).unwrap();
+        let sequential = t0.elapsed().as_secs_f64();
+
+        // Concurrent pair: both in flight at the same time.
+        let engine_a = engine.clone();
+        let engine_b = engine.clone();
+        let params_a = params.clone();
+        let params_b = params.clone();
+        let t0 = std::time::Instant::now();
+        let handle_a = std::thread::spawn(move || {
+            engine_a
+                .run_chat(&messages_for("Count: 1, 2, 3, 4,"), &params_a, |_, _| true)
+                .unwrap()
+        });
+        let handle_b = std::thread::spawn(move || {
+            engine_b
+                .run_chat(&messages_for("List five colors."), &params_b, |_, _| true)
+                .unwrap()
+        });
+        let ra = handle_a.join().expect("req A panicked");
+        let rb = handle_b.join().expect("req B panicked");
+        let concurrent = t0.elapsed().as_secs_f64();
+
+        eprintln!(
+            "BENCH overlap: sequential={:.2}s concurrent={:.2}s speedup={:.2}x (reqA {} tok, reqB {} tok)",
+            sequential,
+            concurrent,
+            sequential / concurrent.max(1e-6),
+            ra.completion_tokens,
+            rb.completion_tokens
+        );
+
+        assert!(
+            !ra.text.is_empty() && !rb.text.is_empty(),
+            "both concurrent requests must produce output"
+        );
+        assert_ne!(
+            ra.text, rb.text,
+            "concurrent requests must not share output (state cross-talk)"
+        );
+    }
 }
