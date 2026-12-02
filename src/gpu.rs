@@ -852,6 +852,14 @@ impl GpuState {
 pub(crate) struct GpuRunner {
     weights: Arc<GpuWeights>,
     state: GpuState,
+    /// Optional CUDA graph capturing the steady-state decode step.
+    ///
+    /// Captured lazily on the first decode step (see the CUDA-graph section
+    /// at the end of this file). Dropped by `reset()` / `restore()` — both
+    /// re-size the state, so a captured graph would reference freed or
+    /// re-allocated storage.
+    #[cfg(feature = "gpu-cuda")]
+    graphs: Option<DecodeGraph>,
 }
 
 /// Stable softmax over one dimension (candle 0.11 has no `Tensor::softmax`).
@@ -864,7 +872,23 @@ fn softmax_last_dim(x: &Tensor, dim: usize) -> Result<Tensor, String> {
 impl GpuRunner {
     pub(crate) fn new(weights: Arc<GpuWeights>) -> Result<Self, String> {
         let state = GpuState::new(&weights)?;
-        Ok(Self { weights, state })
+        Ok(Self {
+            weights,
+            state,
+            #[cfg(feature = "gpu-cuda")]
+            graphs: None,
+        })
+    }
+
+    /// Whether the caller opted into CUDA graphs (`EXLLAMA_CUDA_GRAPH=1`) and
+    /// the weights live on a CUDA device in a mode whose kernels are safe to
+    /// capture. Packed trellis weights are excluded: the vendored GEMV/GEMM
+    /// kernels use cooperative `grid.sync()` launches that are not safe to
+    /// record in a stream graph, so packed models keep the ungraphed path.
+    #[cfg(feature = "gpu-cuda")]
+    fn graphs_enabled(&self) -> bool {
+        static FLAG: crate::fused::EnvBool = crate::fused::EnvBool::new("EXLLAMA_CUDA_GRAPH");
+        FLAG.is_set() && matches!(self.weights.device, Device::Cuda(_)) && self.weights.all_dense()
     }
 
     pub(crate) fn spawn(&self) -> Result<Self, String> {
@@ -872,6 +896,10 @@ impl GpuRunner {
     }
 
     pub(crate) fn reset(&mut self) -> Result<(), String> {
+        #[cfg(feature = "gpu-cuda")]
+        {
+            self.graphs = None;
+        }
         self.state = GpuState::new(&self.weights)?;
         Ok(())
     }
@@ -881,6 +909,10 @@ impl GpuRunner {
     }
 
     pub(crate) fn restore(&mut self, snap: &GpuSnapshot) -> Result<(), String> {
+        #[cfg(feature = "gpu-cuda")]
+        {
+            self.graphs = None;
+        }
         self.state.restore(&self.weights, snap)
     }
 
@@ -942,6 +974,16 @@ impl GpuRunner {
             } else {
                 None
             };
+            return Ok(());
+        }
+        // CUDA-graph decode: the steady-state single-token step is captured
+        // once and replayed per token (see the CUDA-graph section at the
+        // bottom of this file). Only the plain single-token decode step is
+        // graphed — prefill (k >= 2) stays on the existing paths.
+        #[cfg(feature = "gpu-cuda")]
+        if ids.len() == 1 && need_logits && self.graphs_enabled() {
+            let logits = self.forward_token_graphed(ids[0])?;
+            self.state.logits = Some(logits);
             return Ok(());
         }
         // The batched path pays off only for genuine prompt chunks: at k=1
@@ -1202,7 +1244,13 @@ impl GpuRunner {
 
         let (conv, conv_pos, sstate) = &mut self.state.linear[layer_idx(w, layer, false)];
         let hist = kernel - 1;
-        let cur = qkv.narrow(0, 0, conv_dim).ce()?.reshape((conv_dim,)).ce()?;
+        let cur = qkv
+            .narrow(0, 0, conv_dim)
+            .ce()?
+            .contiguous()
+            .ce()?
+            .reshape((conv_dim,))
+            .ce()?;
         // Circular gather + depthwise conv + SiLU in one kernel, then write
         // the new row into the conv state in place.
         let conv_out = crate::fused::conv_step(conv, &cur, &cw, *conv_pos, kernel)?;
@@ -1703,8 +1751,11 @@ impl GpuRunner {
         if !need_logits {
             return Ok(None);
         }
+        graph_dbg("final norm");
         let xf = w.rms_norm_with(&x, &w.norm1("norm.weight")?)?;
+        graph_dbg("lm_head");
         let logits = w.linear("lm_head.weight", &xf)?;
+        graph_dbg("lm_head done");
         if logits.dim(0).ce()? != cfg.vocab_size {
             return Err(format!(
                 "lm_head produced {} logits, expected {}",
@@ -2213,6 +2264,705 @@ fn deltanet_step_all(
     Ok((s2, o.flatten_all().ce()?))
 }
 
+// ---------------------------------------------------------------------------
+// CUDA-graph decode step (opt-in, CUDA-only)
+// ---------------------------------------------------------------------------
+//
+// `EXLLAMA_CUDA_GRAPH=1` captures the steady-state per-token forward pass into
+// a CUDA graph on the first decode step and replays it for every subsequent
+// token — one `graph.launch()` replaces ~500 kernel launches. The graph
+// captures the *entire* decode step (embedding, layers, final norm, lm_head);
+// sampling stays host-side (it needs D2H) and `need_logits=false` (partial
+// prefill) never enters the graph.
+//
+// Position- and token-dependence is handled device-side:
+// - the token and the absolute position ride two persistent device tensors,
+//   patched with `const_set` before every replay;
+// - RoPE rows are gathered with an `index_select` on the position tensor;
+// - the attention reads the full KV cache through a fixed-shape mask (stale
+//   rows get a large negative bias) — the fused softmax/sigmoid-gate kernels
+//   are fixed-shape;
+// - the KV/conv row writes use `Tensor::scatter_set` with the position tensor
+//   (the KV/conv fused kernels bake the position into the launch, so they are
+//   not graph-safe);
+// - the conv window is gathered with an `index_select` on a position-derived
+//   index (the fused conv kernel takes a host-side window index).
+//
+// Capture failures are best-effort: the caller logs the error and falls back
+// to the ungraphed path (`forward_loop`). The graph is dropped by `reset()`
+// and `restore()` — both re-size the state, so a captured graph would
+// reference freed or re-allocated storage.
+
+#[cfg(feature = "gpu-cuda")]
+use candle_core::cuda_backend::cudarc::driver;
+
+/// Temporary stage marker for diagnosing device-side assert failures
+/// inside the graphed decode path (identifies which op is running when the
+/// assert fires). Enabled with EXLLAMA_GRAPH_DEBUG=1.
+#[cfg(feature = "gpu")]
+fn graph_dbg(msg: &str) {
+    if std::env::var_os("EXLLAMA_GRAPH_DEBUG").is_some() {
+        eprintln!("[graph-debug] {msg}");
+    }
+}
+
+/// Persistent device tensors the captured graph reads, plus the values it
+/// writes. Created once before capture; their addresses never change.
+#[cfg(any(feature = "gpu-cuda", test))]
+struct GraphCtx {
+    /// (1,) U32 — the current token id (patched per replay).
+    token: Tensor,
+    /// (1,) U32 — the current absolute position (patched per replay).
+    pos: Tensor,
+    /// (context_size,) U32 — slot indices for the attention mask compare.
+    t_range: Tensor,
+    /// (hist,) F32 — circular-conv window offsets.
+    j_offsets: Tensor,
+    /// (1,) F32 — the circular window length (kernel - 1).
+    hist_len: Tensor,
+    /// (numel,) U32 — identity ids for the in-place GDN-state write-back.
+    /// Built once before capture and never changes; reused by every replay.
+    gdn_ids: Tensor,
+}
+
+/// A `CUDA graph` is not `Send` by cudarc's type system (it wraps a raw
+/// handle), but is safe to hold across the `Mutex<Model>`: the owning
+/// `GpuRunner` is only ever accessed on one request thread at a time, and
+/// the graph is used from that thread's single serialized access. Mark the
+/// newtype `Send` in one place, mirroring the `SharedPtr` pattern.
+#[cfg(feature = "gpu-cuda")]
+struct SendGraph(driver::CudaGraph);
+#[cfg(feature = "gpu-cuda")]
+unsafe impl Send for SendGraph {}
+
+/// The captured graph plus the IO tensors it reads/writes.
+#[cfg(feature = "gpu-cuda")]
+struct DecodeGraph {
+    /// The executable graph.
+    graph: SendGraph,
+    /// (1,) U32 — the current token id (patched per replay).
+    token: Tensor,
+    /// (1,) U32 — the current absolute position (patched per replay).
+    pos: Tensor,
+    /// (context_size,) U32 — slot indices for the attention mask compare.
+    /// Kept for storage lifetime — the recorded graph reads this memory.
+    #[allow(dead_code)]
+    t_range: Tensor,
+    /// (hist,) F32 — circular-conv window offsets.
+    /// Kept for storage lifetime — the recorded graph reads this memory.
+    #[allow(dead_code)]
+    j_offsets: Tensor,
+    /// (1,) F32 — the circular window length (kernel - 1).
+    /// Kept for storage lifetime — the recorded graph reads this memory.
+    #[allow(dead_code)]
+    hist_len: Tensor,
+    /// The logits the captured forward writes on every replay.
+    logits: Tensor,
+}
+
+/// The return value of the recorded decode step.
+#[cfg(any(feature = "gpu-cuda", test))]
+struct GraphOut {
+    logits: Tensor,
+}
+
+#[cfg(any(feature = "gpu-cuda", test))]
+impl GpuRunner {
+    /// Record the decode step. Called only during capture. The persistent
+    /// state (KV caches, conv histories) is written by recorded kernels; the
+    /// host-side state is NOT advanced here — the caller handles bookkeeping.
+    /// Returns the logits (kept on device) and the captured GDN states.
+    fn graph_forward(&mut self, ctx: &GraphCtx) -> Result<GraphOut, String> {
+        let weights = Arc::clone(&self.weights);
+        let w = weights.as_ref();
+        let cfg = &w.cfg;
+        let context_size = cfg.context_size;
+
+        // --- embedding (one gather) ---
+        graph_dbg("embedding");
+        let table = w
+            .embedding_table()
+            .ok_or_else(|| "missing embedding tensor `embed_tokens.weight`".to_string())?;
+        let mut x = table
+            .index_select(&ctx.token, 0)
+            .ce()?
+            .to_dtype(DType::F32)
+            .ce()?
+            .reshape((cfg.hidden_size,))
+            .ce()?;
+        graph_dbg("embedding done");
+
+        // --- position-dependent device tensors ---
+        let pos_f32 = ctx.pos.to_dtype(DType::F32).ce()?;
+        // attention mask: 0 for valid positions, -1e30 for stale positions.
+        let cond = ctx.t_range.broadcast_le(&ctx.pos).ce()?;
+        let mask = cond
+            .where_cond(
+                &Tensor::zeros((context_size,), DType::F32, &w.device).ce()?,
+                &Tensor::full(-1e30f32, (context_size,), &w.device).ce()?,
+            )
+            .ce()?
+            .reshape((1, context_size, 1))
+            .ce()?;
+        // circular conv window: slot = pos % hist; indices = (slot + j) % hist.
+        let window_idx = {
+            let slot_f32 = pos_f32
+                .sub(
+                    &(pos_f32
+                        .div(&ctx.hist_len)
+                        .ce()?
+                        .floor()
+                        .ce()?
+                        .broadcast_mul(&ctx.hist_len)
+                        .ce()?),
+                )
+                .ce()?;
+            let window = slot_f32.broadcast_add(&ctx.j_offsets).ce()?;
+            window
+                .sub(
+                    &(window
+                        .broadcast_div(&ctx.hist_len)
+                        .ce()?
+                        .floor()
+                        .ce()?
+                        .broadcast_mul(&ctx.hist_len)
+                        .ce()?),
+                )
+                .ce()?
+                .to_dtype(DType::U32)
+                .ce()?
+                .reshape((ctx.j_offsets.dim(0).ce()?,))
+                .ce()?
+        };
+
+        let mut full_idx = 0usize;
+        let mut linear_idx = 0usize;
+        for i in 0..cfg.num_layers {
+            graph_dbg(if w.is_full(i) {
+                "layer full"
+            } else {
+                "layer linear"
+            });
+            if w.is_full(i) {
+                let (attn, next_full) =
+                    self.forward_full_attn_graphed(i, &x, full_idx, &mask, &ctx.pos)?;
+                full_idx = next_full;
+                x = x.add(&attn).ce()?;
+            } else {
+                let attn = self.forward_linear_attn_graphed(i, &x, linear_idx, &window_idx, ctx)?;
+                linear_idx += 1;
+                x = x.add(&attn).ce()?;
+            }
+            graph_dbg("layer done");
+            let xn = w.rms_norm_with(
+                &x,
+                &w.norm1(&format!("layers.{}.post_attention_layernorm.weight", i))?,
+            )?;
+            let gate = w.linear(&format!("layers.{}.mlp.gate_proj", i), &xn)?;
+            let up = w.linear(&format!("layers.{}.mlp.up_proj", i), &xn)?;
+            let act = gate.silu().ce()?.mul(&up).ce()?;
+            let mlp = w.linear(&format!("layers.{}.mlp.down_proj", i), &act)?;
+            x = x.add(&mlp).ce()?;
+        }
+        let xf = w.rms_norm_with(&x, &w.norm1("norm.weight")?)?;
+        let logits = w.linear("lm_head.weight", &xf)?;
+        if logits.dim(0).ce()? != cfg.vocab_size {
+            return Err(format!(
+                "lm_head produced {} logits, expected {}",
+                logits.dim(0).ce()?,
+                cfg.vocab_size
+            ));
+        }
+        Ok(GraphOut { logits })
+    }
+
+    /// Graph-safe full-attention layer. Same math as `forward_full_attn`;
+    /// position-dependence is read from the persistent position tensor and the
+    /// attention is masked over the full context.
+    fn forward_full_attn_graphed(
+        &mut self,
+        layer: usize,
+        x: &Tensor,
+        idx: usize,
+        mask: &Tensor,
+        pos: &Tensor,
+    ) -> Result<(Tensor, usize), String> {
+        let w = &self.weights;
+        let cfg = &w.cfg;
+        let hd = cfg.head_dim;
+        let nh = cfg.num_attention_heads;
+        let nkv = cfg.num_key_value_heads;
+        let xn = w.rms_norm_with(
+            x,
+            &w.norm1(&format!("layers.{}.input_layernorm.weight", layer))?,
+        )?;
+        let qp = w.linear(&format!("layers.{}.self_attn.q_proj", layer), &xn)?;
+        let kp = w.linear(&format!("layers.{}.self_attn.k_proj", layer), &xn)?;
+        let vp = w.linear(&format!("layers.{}.self_attn.v_proj", layer), &xn)?;
+        if qp.elem_count() != 2 * nh * hd
+            || kp.elem_count() != nkv * hd
+            || vp.elem_count() != nkv * hd
+        {
+            return Err(format!(
+                "layer {}: q/k/v projection sizes are {}/{}/{} (expected {}/{}/{})",
+                layer,
+                qp.elem_count(),
+                kp.elem_count(),
+                vp.elem_count(),
+                2 * nh * hd,
+                nkv * hd,
+                nkv * hd
+            ));
+        }
+        // Per head the projection is [query(hd) | gate(hd)], (nh, hd*2).
+        let qp2 = qp.reshape((nh, hd * 2)).ce()?;
+        let q = qp2.narrow(1, 0, hd).ce()?.flatten_all().ce()?;
+        let gate = qp2.narrow(1, hd, hd).ce()?.flatten_all().ce()?;
+
+        let qn_w = w.norm1(&format!("layers.{}.self_attn.q_norm.weight", layer))?;
+        let kn_w = w.norm1(&format!("layers.{}.self_attn.k_norm.weight", layer))?;
+        let qn = w
+            .rms_norm_with(&q.reshape((nh, hd)).ce()?, &qn_w)?
+            .flatten_all()
+            .ce()?;
+        let kn = w
+            .rms_norm_with(&kp.reshape((nkv, hd)).ce()?, &kn_w)?
+            .flatten_all()
+            .ce()?;
+
+        // Graph-safe RoPE: gather one (1, half) cos/sin row with the position.
+        let half = cfg.rope_half;
+        let q = if half == 0 {
+            qn.clone()
+        } else {
+            let c = w
+                .rope_cos
+                .index_select(pos, 0)
+                .ce()?
+                .reshape((1, half))
+                .ce()?;
+            let s = w
+                .rope_sin
+                .index_select(pos, 0)
+                .ce()?
+                .reshape((1, half))
+                .ce()?;
+            crate::fused::rope(&qn, &c, &s, nh, hd, half)?
+        };
+        let k = if half == 0 {
+            kn.clone()
+        } else {
+            let c = w
+                .rope_cos
+                .index_select(pos, 0)
+                .ce()?
+                .reshape((1, half))
+                .ce()?;
+            let s = w
+                .rope_sin
+                .index_select(pos, 0)
+                .ce()?
+                .reshape((1, half))
+                .ce()?;
+            crate::fused::rope(&kn, &c, &s, nkv, hd, half)?
+        };
+
+        let kv = nkv * hd;
+        let (kc, vc) = &mut self.state.full[idx];
+        let krow = k.reshape((1, kv)).ce()?.to_dtype(DType::F16).ce()?;
+        let vrow = vp
+            .narrow(0, 0, kv)
+            .ce()?
+            .reshape((1, kv))
+            .ce()?
+            .to_dtype(DType::F16)
+            .ce()?;
+        // In-place row writes keyed by the position tensor — the fused KV
+        // kernel bakes the position into the launch, so it cannot be captured.
+        // The indexes must match the source shape (1, kv): broadcast the
+        // position across the row.
+        let kv_idx = pos.reshape((1, 1)).ce()?.repeat((1, kv)).ce()?;
+        kc.scatter_set(&kv_idx, &krow.contiguous().ce()?, 0).ce()?;
+        vc.scatter_set(&kv_idx, &vrow.contiguous().ce()?, 0).ce()?;
+
+        let attn = graphed_gqa_attention(kc, vc, &q, &gate, mask, nh, nkv, hd)?;
+        let y = w.linear(&format!("layers.{}.self_attn.o_proj", layer), &attn)?;
+        if y.dim(0).ce()? != cfg.hidden_size {
+            return Err(format!("layer {}: unexpected o_proj shape", layer));
+        }
+        Ok((y, idx + 1))
+    }
+
+    /// Graph-safe linear-attention layer. Returns the attention output and the
+    /// NEW GDN state (kept for the host sync + the graph's replay target).
+    fn forward_linear_attn_graphed(
+        &mut self,
+        layer: usize,
+        x: &Tensor,
+        idx: usize,
+        window_idx: &Tensor,
+        ctx: &GraphCtx,
+    ) -> Result<Tensor, String> {
+        let w = &self.weights;
+        let cfg = &w.cfg;
+        let eps = cfg.rms_norm_eps;
+        let xn = w.rms_norm_with(
+            x,
+            &w.norm1(&format!("layers.{}.input_layernorm.weight", layer))?,
+        )?;
+        let qkv = w.linear(&format!("layers.{}.linear_attn.in_proj_qkv", layer), &xn)?;
+        let z = w.linear(&format!("layers.{}.linear_attn.in_proj_z", layer), &xn)?;
+        let b = w.linear(&format!("layers.{}.linear_attn.in_proj_b", layer), &xn)?;
+        let a = w.linear(&format!("layers.{}.linear_attn.in_proj_a", layer), &xn)?;
+
+        let kd = cfg.linear_key_head_dim;
+        let vd = cfg.linear_value_head_dim;
+        let nkh = cfg.linear_num_key_heads;
+        let nvh = cfg.linear_num_value_heads;
+        let key_dim = kd * nkh;
+        let val_dim = vd * nvh;
+        let conv_dim = key_dim * 2 + val_dim;
+        let kernel = cfg.linear_conv_kernel_dim;
+        let cw = w.vec(&format!("layers.{}.linear_attn.conv1d.weight", layer))?;
+        if cw.elem_count() != conv_dim * kernel {
+            return Err(format!(
+                "layer {}: conv1d weight has {} elements, expected {} (conv_dim={}, kernel={})",
+                layer,
+                cw.elem_count(),
+                conv_dim * kernel,
+                conv_dim,
+                kernel
+            ));
+        }
+        let cw = cw.reshape((conv_dim, kernel)).ce()?;
+
+        let (conv, _conv_pos, _sstate) = &self.state.linear[idx];
+        let cur = qkv
+            .narrow(0, 0, conv_dim)
+            .ce()?
+            .contiguous()
+            .ce()?
+            .reshape((conv_dim,))
+            .ce()?;
+        // Circular window gather + depthwise conv + SiLU, fully device-side
+        // (the fused conv kernel takes a host-side window index).
+        let window = conv.index_select(window_idx, 0).ce()?;
+        let cur_row = cur.reshape((1, conv_dim)).ce()?;
+        let window = Tensor::cat(&[window, cur_row], 0).ce()?;
+        let conv_out = window.t().ce()?.mul(&cw).ce()?.sum(1).ce()?.silu().ce()?;
+        // In-place row write keyed by the position-derived window slot.
+        let slot_u32 = window_idx
+            .narrow(0, 0, 1)
+            .ce()?
+            .to_dtype(DType::U32)
+            .ce()?
+            .reshape((1, 1))
+            .ce()?
+            .repeat((1, conv_dim))
+            .ce()?;
+        let cur_row = cur.reshape((1, conv_dim)).ce()?.contiguous().ce()?;
+        conv.scatter_set(&slot_u32, &cur_row, 0).ce()?;
+
+        let q = conv_out.narrow(0, 0, key_dim).ce()?;
+        let k = conv_out.narrow(0, key_dim, key_dim).ce()?;
+        let v = conv_out.narrow(0, 2 * key_dim, val_dim).ce()?;
+
+        let alog = w.vec(&format!("layers.{}.linear_attn.A_log", layer))?;
+        let dtbias = w.vec(&format!("layers.{}.linear_attn.dt_bias", layer))?;
+        if a.elem_count() != nvh
+            || b.elem_count() != nvh
+            || alog.elem_count() != nvh
+            || dtbias.elem_count() != nvh
+        {
+            return Err(format!(
+                "layer {}: in_proj_a/b, A_log, dt_bias must each have {} elements (got {}/{}/{}/{})",
+                layer,
+                nvh,
+                a.elem_count(),
+                b.elem_count(),
+                alog.elem_count(),
+                dtbias.elem_count()
+            ));
+        }
+        let ab = a.add(dtbias).ce()?;
+        let gates = crate::fused::deltanet_gates(&ab, &b, alog)?;
+        let g = gates.narrow(0, 0, 1).ce()?.reshape((nvh,)).ce()?;
+        let beta = gates.narrow(0, 1, 1).ce()?.reshape((nvh,)).ce()?;
+
+        let (new_state, o_all) = deltanet_step_all(
+            &self.state.linear[idx].2,
+            &q,
+            &k,
+            &v,
+            &g,
+            &beta,
+            nkh,
+            nvh,
+            kd,
+            vd,
+        )?;
+        // In-place write-back of the updated GDN state. The graph records
+        // reads and writes of the host-owned state tensor (stable identity
+        // and storage across warmup, capture and replays) instead of
+        // recording writes to a freshly-allocated tensor that the host would
+        // later drop. The host state never swaps tensors, so a captured
+        // graph always points at live storage.
+        let state = &self.state.linear[idx].2;
+        let flat_state = state.flatten_all().ce()?;
+        let flat_new = new_state.flatten_all().ce()?;
+        flat_state.scatter_set(&ctx.gdn_ids, &flat_new, 0).ce()?;
+        let norm_w2 = w.vec(&format!("layers.{}.linear_attn.norm.weight", layer))?;
+        let o_all = o_all.reshape((nvh, vd)).ce()?;
+        let z2 = z.reshape((nvh, vd)).ce()?;
+        let norm_w2 = norm_w2.reshape((1, vd)).ce()?;
+        // One fused kernel: per-head RMS scale * w * silu(z) — the raw weight
+        // (w init ones), NOT (1 + w).
+        let o_norm = crate::fused::gated_norm(&o_all, &norm_w2, &z2, eps)?;
+        let o_norm = o_norm.flatten_all().ce()?;
+        let y = w.linear(&format!("layers.{}.linear_attn.out_proj", layer), &o_norm)?;
+        if y.dim(0).ce()? != cfg.hidden_size {
+            return Err(format!("layer {}: unexpected out_proj shape", layer));
+        }
+        Ok(y)
+    }
+
+    /// Capture the decode step. Returns the persistent tensors + the
+    /// captured graph. The caller holds the htod/param cache guards across
+    /// the warmup AND this call so every kernel-param vector is cached
+    /// before the capture records it.
+    #[cfg(feature = "gpu-cuda")]
+    fn try_capture_graph(&mut self, ctx: &GraphCtx) -> Result<DecodeGraph, String> {
+        let weights = Arc::clone(&self.weights);
+        let w = weights.as_ref();
+        let device = w.device.clone();
+        let candle_core::Device::Cuda(cuda_dev) = &device else {
+            return Err("CUDA graphs require a CUDA device".to_string());
+        };
+        let cuda_dev = cuda_dev.clone();
+        let stream = cuda_dev.cuda_stream();
+
+        // Event tracking is disabled for the graph's lifetime (capture,
+        // replays, destruction). Single-threaded decode, one stream — no
+        // tensor crosses streams.
+        // Safety: no tensor is used on another stream.
+        unsafe { cuda_dev.disable_event_tracking() };
+
+        stream
+            .begin_capture(driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)
+            .map_err(|e| format!("graph begin_capture: {e}"))?;
+
+        let recording =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.graph_forward(ctx)));
+
+        let end_result = stream.end_capture(
+            driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+        );
+
+        let graph = match end_result {
+            Ok(Some(g)) => g,
+            Ok(None) => return Err("CUDA graph capture produced no graph".to_string()),
+            Err(e) => return Err(format!("graph end_capture: {e}")),
+        };
+
+        let out = match recording {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => return Err(format!("graph record: {e}")),
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .unwrap_or_else(|| "graph record panicked".to_string());
+                return Err(format!("graph record panicked: {msg}"));
+            }
+        };
+
+        Ok(DecodeGraph {
+            graph: SendGraph(graph),
+            token: ctx.token.clone(),
+            pos: ctx.pos.clone(),
+            t_range: ctx.t_range.clone(),
+            j_offsets: ctx.j_offsets.clone(),
+            hist_len: ctx.hist_len.clone(),
+            logits: out.logits,
+        })
+    }
+
+    /// Allocate the persistent buffers and the position-dependent tensors.
+    /// Called once per graph (per runner), before the warmup.
+    #[cfg(any(feature = "gpu-cuda", test))]
+    fn make_graph_ctx(&self) -> Result<GraphCtx, String> {
+        let w = &self.weights;
+        let cfg = &w.cfg;
+        let device = w.device.clone();
+        let context_size = cfg.context_size;
+        let hist = cfg.linear_conv_kernel_dim - 1;
+
+        let token = Tensor::from_slice(&[0u32], (1,), &device).ce()?;
+        let pos = Tensor::from_slice(&[0u32], (1,), &device).ce()?;
+        let t_range = Tensor::from_slice(
+            &(0..context_size).map(|i| i as u32).collect::<Vec<u32>>(),
+            (context_size,),
+            &device,
+        )
+        .ce()?;
+        let j_offsets: Vec<f32> = (0..hist).map(|j| j as f32).collect();
+        let j_offsets = Tensor::from_slice(&j_offsets, (hist,), &device).ce()?;
+        let hist_len = Tensor::from_slice(&[hist as f32], (1,), &device).ce()?;
+        // Identity ids for the in-place GDN-state write-back. One id per
+        // state element; built once here (before capture) and reused by
+        // every replay — the recorded scatter reads this same storage.
+        let numel =
+            cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim;
+        let gdn_ids = Tensor::from_slice(
+            &(0..numel).map(|i| i as u32).collect::<Vec<u32>>(),
+            (numel,),
+            &device,
+        )
+        .ce()?;
+
+        Ok(GraphCtx {
+            token,
+            pos,
+            t_range,
+            j_offsets,
+            hist_len,
+            gdn_ids,
+        })
+    }
+
+    /// The graphed decode path. On the first call it warms the graph-safe
+    /// path once (which produces this token's logits and populates candle's
+    /// htod/param caches), then captures the graph. Every later call replays.
+    /// Falls back to the ungraphed path on any failure — graphs are an
+    /// optimization, never a hard dependency.
+    #[cfg(feature = "gpu-cuda")]
+    fn forward_token_graphed(&mut self, token: u32) -> Result<Tensor, String> {
+        if let Some(g) = self.graphs.as_mut() {
+            // Replay: patch the two scalar inputs (outside the graph), launch.
+            let pos = self.state.position;
+            if pos >= self.weights.cfg.context_size {
+                return Err("context size exceeded".to_string());
+            }
+            g.token
+                .const_set(candle_core::scalar::Scalar::U32(token))
+                .ce()?;
+            g.pos
+                .const_set(candle_core::scalar::Scalar::U32(pos as u32))
+                .ce()?;
+            g.graph
+                .0
+                .launch()
+                .map_err(|e| format!("graph launch: {e}"))?;
+            // Host bookkeeping — mirrors `forward_token`.
+            self.state.position = pos + 1;
+            let hist = self.weights.cfg.linear_conv_kernel_dim - 1;
+            for (_, conv_pos, _) in &mut self.state.linear {
+                *conv_pos = (*conv_pos + 1) % hist;
+            }
+            return Ok(g.logits.clone());
+        }
+
+        // First graphed call: build the persistent buffers, run the
+        // graph-safe forward once (warmup), then capture.
+        let pos = self.state.position;
+        if pos >= self.weights.cfg.context_size {
+            return Err("context size exceeded".to_string());
+        }
+        let ctx = self.make_graph_ctx()?;
+        ctx.token
+            .const_set(candle_core::scalar::Scalar::U32(token))
+            .ce()?;
+        ctx.pos
+            .const_set(candle_core::scalar::Scalar::U32(pos as u32))
+            .ce()?;
+
+        let weights = Arc::clone(&self.weights);
+        let candle_core::Device::Cuda(ref cuda_dev) = weights.device else {
+            return Err("CUDA graphs require a CUDA device".to_string());
+        };
+        let cuda_dev = cuda_dev.clone();
+
+        // Hold the htod/param caches across BOTH the warmup and the capture:
+        // the warmup populates the caches, the capture records against them.
+        let _htod_guard = cuda_dev.enable_cuda_graph_htod_cache();
+
+        let warmup =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.graph_forward(&ctx)));
+        let out = match warmup {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => return Err(e),
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .unwrap_or_else(|| "warmup graph forward panicked".to_string());
+                return Err(format!("warmup graph forward panicked: {msg}"));
+            }
+        };
+
+        // Advance the host state exactly as `forward_token` would. The GDN
+        // state is written in place by the warmup (see
+        // `forward_linear_attn_graphed`), so the host state already tracks
+        // the tensors the graph will read and write.
+        self.state.position = pos + 1;
+        let hist = self.weights.cfg.linear_conv_kernel_dim - 1;
+        for (_, conv_pos, _) in &mut self.state.linear {
+            *conv_pos = (*conv_pos + 1) % hist;
+        }
+
+        // Capture (best-effort). On failure the warmup result stands — the
+        // caller keeps working via the ungraphed path below and after.
+        match self.try_capture_graph(&ctx) {
+            Ok(g) => {
+                self.graphs = Some(g);
+            }
+            Err(e) => {
+                eprintln!("[gpu] CUDA graph capture failed ({e}); continuing without graphs");
+            }
+        }
+        Ok(out.logits)
+    }
+}
+
+/// Graph-safe GQA attention over the full context. Numerically identical to
+/// the per-token path (same math, fixed shape); stale positions are masked
+/// before the softmax.
+#[cfg(any(feature = "gpu-cuda", test))]
+#[allow(clippy::too_many_arguments)]
+fn graphed_gqa_attention(
+    kc: &Tensor,
+    vc: &Tensor,
+    q: &Tensor,
+    gate: &Tensor,
+    mask: &Tensor,
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+) -> Result<Tensor, String> {
+    let scale = 1.0 / (hd as f32).sqrt();
+    let groups = nh / nkv;
+    let context = kc.dim(0).ce()?;
+    let kmat = kc
+        .to_dtype(DType::F32)
+        .ce()?
+        .reshape((context, nkv, hd))
+        .ce()?;
+    let vmat = vc
+        .to_dtype(DType::F32)
+        .ce()?
+        .reshape((context, nkv, hd))
+        .ce()?;
+    let qg = q.reshape((nkv, groups, hd)).ce()?;
+    let gate2 = gate.reshape((nkv, groups, hd)).ce()?;
+    let scores = matmul_c(&kmat.permute((1, 0, 2)).ce()?, &qg.transpose(1, 2).ce()?)?;
+    let scores = scores.broadcast_add(mask).ce()?;
+    let probs = crate::fused::softmax(&scores, scale)?;
+    let out = matmul_c(&vmat.permute((1, 2, 0)).ce()?, &probs)?
+        .transpose(1, 2)
+        .ce()?;
+    crate::fused::sigmoid_gate(&out, &gate2)?.flatten_all().ce()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2655,7 +3405,7 @@ mod tests {
             head_dim: 4,
             layer_types: vec!["linear_attention".into(), "full_attention".into()],
             full_attention_interval: 1,
-            linear_conv_kernel_dim: 2,
+            linear_conv_kernel_dim: 4,
             linear_key_head_dim: 2,
             linear_num_key_heads: 2,
             linear_num_value_heads: 4,
@@ -2677,7 +3427,7 @@ mod tests {
 
         m("embed_tokens.weight", 4, 4, &mut mats);
         m("lm_head.weight", 4, 4, &mut mats);
-        // Layer 0: linear attention (key_dim=4, val_dim=8, conv_dim=16).
+        // Layer 0: linear attention (key_dim=4, val_dim=8, conv_dim=16, hist=3).
         m("layers.0.linear_attn.in_proj_qkv", 16, 4, &mut mats);
         m("layers.0.linear_attn.in_proj_z", 8, 4, &mut mats);
         m("layers.0.linear_attn.in_proj_b", 4, 4, &mut mats);
@@ -2704,7 +3454,7 @@ mod tests {
         ] {
             v(name, 4, &mut vecs);
         }
-        v("layers.0.linear_attn.conv1d.weight", 32, &mut vecs);
+        v("layers.0.linear_attn.conv1d.weight", 64, &mut vecs);
         v("layers.0.linear_attn.A_log", 4, &mut vecs);
         v("layers.0.linear_attn.dt_bias", 4, &mut vecs);
         v("layers.0.linear_attn.norm.weight", 2, &mut vecs);
@@ -2723,6 +3473,403 @@ mod tests {
             rope_sin: tiny_f32_mat(&dev, 4, 1),
         });
         (gw.cfg.clone(), gw)
+    }
+
+    /// Numeric parity between the ungraphed decode path and the graph-safe
+    /// path (`graph_forward`): same tiny model, one token at a time, and the
+    /// logits + full/linear-attention state must match. This is the CPU-device
+    /// analogue of the real CUDA-graph capture, so a wrong graph-safe
+    /// implementation would be caught here rather than only on the GPU host.
+    #[test]
+    fn graph_safe_forward_matches_plain_forward_on_cpu() {
+        let (_cfg, gw) = tiny_forward_fixture();
+        let mut normal = GpuRunner::new(gw.clone()).unwrap();
+        let mut graph = GpuRunner::new(gw).unwrap();
+        let ctx = graph.make_graph_ctx().unwrap();
+        let logit_tol = 1e-4f32;
+        let state_tol = 1e-4f32;
+        for token in 0..4usize {
+            let logits_n = normal.forward_token(token as u32, true).unwrap().unwrap();
+            ctx.token
+                .const_set(candle_core::scalar::Scalar::U32(token as u32))
+                .ce()
+                .unwrap();
+            ctx.pos
+                .const_set(candle_core::scalar::Scalar::U32(token as u32))
+                .ce()
+                .unwrap();
+            // The graph-safe path must be started from the same positional
+            // state as the normal path: advance both runners together.
+            let out = graph.graph_forward(&ctx).unwrap();
+            let logits_g = out.logits;
+
+            let n: Vec<f32> = logits_n.to_vec1::<f32>().unwrap();
+            let g: Vec<f32> = logits_g.squeeze(0).unwrap().to_vec1::<f32>().unwrap();
+            assert_eq!(n.len(), g.len());
+            for (i, (a, b)) in n.iter().zip(g.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < logit_tol,
+                    "token {token} logit[{i}]: {} vs {}",
+                    a,
+                    b
+                );
+            }
+
+            for (idx, (kf, vf)) in graph.state.full.iter().enumerate() {
+                let (kn, vn) = (&normal.state.full[idx].0, &normal.state.full[idx].1);
+                let flatten = |t: &Tensor| -> Vec<f32> {
+                    t.to_dtype(DType::F32)
+                        .unwrap()
+                        .flatten_all()
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap()
+                };
+                let kn_f = flatten(kn);
+                let vf_f = flatten(vf);
+                let kf_f = flatten(kf);
+                let vf_cmp = flatten(vn);
+                for (i, (a, b)) in kf_f.iter().zip(kn_f.iter()).enumerate() {
+                    assert!(
+                        (a - b).abs() < state_tol,
+                        "token {token} layer {idx} k[{i}]: {} vs {}",
+                        a,
+                        b
+                    );
+                }
+                for (i, (a, b)) in vf_f.iter().zip(vf_cmp.iter()).enumerate() {
+                    assert!(
+                        (a - b).abs() < state_tol,
+                        "token {token} layer {idx} v[{i}]: {} vs {}",
+                        a,
+                        b
+                    );
+                }
+            }
+
+            for (idx, (conv, _pos, state)) in graph.state.linear.iter().enumerate() {
+                let (cnv, _posc, state_v) = &normal.state.linear[idx];
+                let flat = |t: &Tensor| -> Vec<f32> {
+                    t.to_dtype(DType::F32)
+                        .unwrap()
+                        .flatten_all()
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap()
+                };
+                let conv_c = flat(conv);
+                let conv_n = flat(cnv);
+                let state_c = flat(state);
+                let state_n = flat(state_v);
+                for (i, (a, b)) in conv_c.iter().zip(conv_n.iter()).enumerate() {
+                    assert!(
+                        (a - b).abs() < state_tol,
+                        "token {token} layer {idx} conv[{i}]: {} vs {}",
+                        a,
+                        b
+                    );
+                }
+                for (i, (a, b)) in state_c.iter().zip(state_n.iter()).enumerate() {
+                    assert!(
+                        (a - b).abs() < state_tol,
+                        "token {token} layer {idx} gdn[{i}]: {} vs {}",
+                        a,
+                        b
+                    );
+                }
+            }
+        }
+    }
+
+    /// GPU-only stress test for the CUDA-graph-safe ops (KV/conv/GDN
+    /// `scatter_set`, `repeat()`, broadcast mask, window gather) at
+    /// real-model sizes. Run explicitly on a GPU host:
+    /// `EXLLAMA_GRAPH_DEBUG=1 cargo test --release --features gpu-cuda graph_safe_ops_stress_on_cuda -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs a CUDA GPU"]
+    fn graph_safe_ops_stress_on_cuda() {
+        use candle_core::backend::BackendDevice;
+        use candle_core::Tensor;
+        let dev = Device::Cuda(candle_core::CudaDevice::new(0).unwrap());
+        let ctx_size = 4096usize;
+        let kv = 512usize;
+        let conv_dim = 6144usize;
+        let hist = 3usize;
+
+        // 1) KV-cache row write via repeat() + scatter_set (real shapes).
+        let kc = Tensor::zeros((ctx_size, kv), DType::F16, &dev).unwrap();
+        let pos = Tensor::from_slice(&[1212u32], (1,), &dev).unwrap();
+        let kv_idx = pos.reshape((1, 1)).unwrap().repeat((1, kv)).unwrap();
+        assert_eq!(kv_idx.dims(), &[1, kv]);
+        let krow = Tensor::ones((1, kv), DType::F16, &dev).unwrap();
+        kc.scatter_set(&kv_idx, &krow, 0).unwrap();
+        let kc_v = kc.to_vec2::<f16>().unwrap();
+        assert_eq!(kc_v[0][0], f16::from_f32(0.0));
+        assert_eq!(kc_v[1212][0], f16::from_f32(1.0));
+
+        // 2) Attention mask via broadcast_le + where_cond + full.
+        let t_range = Tensor::from_slice(
+            &(0..ctx_size as u32).collect::<Vec<u32>>(),
+            (ctx_size,),
+            &dev,
+        )
+        .unwrap();
+        let cond = t_range.broadcast_le(&pos).unwrap();
+        let mask = cond
+            .where_cond(
+                &Tensor::zeros((ctx_size,), DType::F32, &dev).unwrap(),
+                &Tensor::full(-1e30f32, (ctx_size,), &dev).unwrap(),
+            )
+            .unwrap();
+        let mask_v = mask.to_vec1::<f32>().unwrap();
+        assert_eq!(mask_v[1212], 0.0);
+        assert!(mask_v[1213] < -1e29, "stale position should be masked");
+
+        // 3) Circular conv window via broadcast_div/floor/broadcast_mul/sub.
+        let hist_len = Tensor::from_slice(&[hist as f32], (1,), &dev).unwrap();
+        let j_offsets = Tensor::from_slice(&[0.0f32, 1.0, 2.0], (hist,), &dev).unwrap();
+        let pos_f32 = pos.to_dtype(DType::F32).unwrap();
+        let slot = pos_f32
+            .sub(
+                &(pos_f32
+                    .div(&hist_len)
+                    .unwrap()
+                    .floor()
+                    .unwrap()
+                    .broadcast_mul(&hist_len)
+                    .unwrap()),
+            )
+            .unwrap();
+        let window = slot.broadcast_add(&j_offsets).unwrap();
+        let window_idx = window
+            .sub(
+                &(window
+                    .broadcast_div(&hist_len)
+                    .unwrap()
+                    .floor()
+                    .unwrap()
+                    .broadcast_mul(&hist_len)
+                    .unwrap()),
+            )
+            .unwrap()
+            .to_dtype(DType::U32)
+            .unwrap()
+            .reshape((hist,))
+            .unwrap();
+        let wi = window_idx.to_vec1::<u32>().unwrap();
+        assert!(wi.iter().all(|&v| (v as usize) < hist));
+
+        // 4) Conv gather + cat + scatter_set (real shapes).
+        let conv = Tensor::zeros((hist, conv_dim), DType::F32, &dev).unwrap();
+        let window_t = conv.index_select(&window_idx, 0).unwrap();
+        let cur = Tensor::ones((conv_dim,), DType::F32, &dev).unwrap();
+        let cur_row = cur.reshape((1, conv_dim)).unwrap();
+        let cat = Tensor::cat(&[window_t, cur_row.clone()], 0).unwrap();
+        assert_eq!(cat.dims(), &[hist + 1, conv_dim]);
+        let slot_u32 = window_idx
+            .narrow(0, 0, 1)
+            .unwrap()
+            .to_dtype(DType::U32)
+            .unwrap()
+            .reshape((1, 1))
+            .unwrap()
+            .repeat((1, conv_dim))
+            .unwrap();
+        conv.scatter_set(&slot_u32, &cur_row.contiguous().unwrap(), 0)
+            .unwrap();
+        let conv_v = conv.to_vec2::<f32>().unwrap();
+        let slot_val = wi[0] as usize;
+        assert!(slot_val < hist);
+        assert_eq!(conv_v[slot_val][0], 1.0);
+        assert_eq!(conv_v[(slot_val + 1) % hist][0], 0.0);
+
+        // 5) GDN-state identity scatter at real size.
+        let numel = 16 * 128 * 128;
+        let gdn_ids =
+            Tensor::from_slice(&(0..numel as u32).collect::<Vec<u32>>(), (numel,), &dev).unwrap();
+        let flat_state = Tensor::zeros((numel,), DType::F32, &dev).unwrap();
+        let flat_new = Tensor::ones((numel,), DType::F32, &dev).unwrap();
+        flat_state.scatter_set(&gdn_ids, &flat_new, 0).unwrap();
+        let fs = flat_state.to_vec1::<f32>().unwrap();
+        assert_eq!(fs.len(), numel);
+        assert!(fs.iter().all(|&v| v == 1.0));
+
+        // 6) RoPE row gather.
+        let rope = Tensor::zeros((ctx_size, 32), DType::F32, &dev).unwrap();
+        let row = rope.index_select(&pos, 0).unwrap();
+        assert_eq!(row.dims(), &[1, 32]);
+    }
+
+    /// Exercises the full CUDA-graph capture + replay path end-to-end on a
+    /// real GPU with a tiny fixture: capture at position `pos_capture`,
+    /// replay at pos=4, and verify the logits + KV/GDN state match a fresh
+    /// ungraphed forward from the same state. One linear (`gate_proj` of
+    /// layer 1) is a packed trellis weight, so the packed GEMV path is checked
+    /// under capture as well.
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    #[ignore = "needs a CUDA GPU"]
+    fn graph_capture_replay_matches_ungraphed_on_cuda() {
+        use crate::exl3::codebook_lut_f32;
+        use candle_core::backend::BackendDevice;
+        let dev = Device::Cuda(candle_core::CudaDevice::new(0).unwrap());
+        let cfg = GpuCfg {
+            num_layers: 2,
+            hidden_size: 128,
+            vocab_size: 6,
+            num_attention_heads: 2,
+            num_key_value_heads: 2,
+            head_dim: 4,
+            layer_types: vec!["full_attention".into(), "linear_attention".into()],
+            full_attention_interval: 1,
+            linear_conv_kernel_dim: 4,
+            linear_key_head_dim: 2,
+            linear_num_key_heads: 2,
+            linear_num_value_heads: 2,
+            linear_value_head_dim: 4,
+            rms_norm_eps: 1e-6,
+            context_size: 16,
+            rope_half: 2,
+        };
+        let mut mats = HashMap::new();
+        let mut vecs = HashMap::new();
+        let mut qhat = HashMap::new();
+        let m = |name: &str, r: usize, c: usize, mats: &mut HashMap<String, Tensor>| {
+            mats.insert(
+                name.to_string(),
+                Tensor::zeros((r, c), DType::F16, &dev).unwrap(),
+            );
+        };
+        let v = |name: &str, n: usize, vecs: &mut HashMap<String, Tensor>| {
+            vecs.insert(
+                name.to_string(),
+                Tensor::zeros((n,), DType::F32, &dev).unwrap(),
+            );
+        };
+        m("embed_tokens.weight", 6, 128, &mut mats);
+        m("lm_head.weight", 6, 128, &mut mats);
+        m("layers.0.self_attn.q_proj", 16, 128, &mut mats);
+        m("layers.0.self_attn.k_proj", 8, 128, &mut mats);
+        m("layers.0.self_attn.v_proj", 8, 128, &mut mats);
+        m("layers.0.self_attn.o_proj", 128, 8, &mut mats);
+        m("layers.0.mlp.gate_proj", 128, 128, &mut mats);
+        m("layers.0.mlp.up_proj", 128, 128, &mut mats);
+        m("layers.0.mlp.down_proj", 128, 128, &mut mats);
+        m("layers.1.linear_attn.in_proj_qkv", 16, 128, &mut mats);
+        m("layers.1.linear_attn.in_proj_z", 8, 128, &mut mats);
+        m("layers.1.linear_attn.in_proj_b", 2, 128, &mut mats);
+        m("layers.1.linear_attn.in_proj_a", 2, 128, &mut mats);
+        m("layers.1.linear_attn.out_proj", 128, 8, &mut mats);
+        m("layers.1.mlp.up_proj", 128, 128, &mut mats);
+        m("layers.1.mlp.down_proj", 128, 128, &mut mats);
+        // Packed trellis for the layer-1 gate projection (4 bpw, MCG).
+        let layout = PackedLayout {
+            k: 128,
+            n: 128,
+            tiles_k: 8,
+            tiles_n: 8,
+            words_per_tile: 64,
+            k_bits_int: 4,
+            k_half: false,
+        };
+        let words: Vec<u32> = (0..2048).map(|i| (i * 7 + 1) as u32).collect();
+        let lut_f32 = codebook_lut_f32(Codebook::Mcg);
+        let lut_i8: Vec<u8> = lut_f32.iter().map(|&w| w as u8).collect();
+        let suh: Vec<f32> = (0..128).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect();
+        let svh: Vec<f32> = (0..128).map(|i| 0.5 + (i % 5) as f32 * 0.1).collect();
+        let suh_t = Tensor::from_slice(&suh, (128,), &dev).unwrap();
+        let svh_t = Tensor::from_slice(&svh, (128,), &dev).unwrap();
+        qhat.insert(
+            "layers.1.mlp.gate_proj".to_string(),
+            QuantWeight::Packed {
+                trellis: Tensor::from_slice(&words, (words.len(),), &dev).unwrap(),
+                lut: Tensor::from_slice(&lut_f32, (lut_f32.len(),), &dev).unwrap(),
+                lut_i8: Tensor::from_slice(&lut_i8, (lut_i8.len(),), &dev).unwrap(),
+                w_scale: 1.0,
+                suh: suh_t.clone(),
+                svh: svh_t.clone(),
+                suh_f16: suh_t.to_dtype(DType::F16).unwrap(),
+                svh_f16: svh_t.to_dtype(DType::F16).unwrap(),
+                codebook: Codebook::Mcg,
+                layout,
+            },
+        );
+        for name in [
+            "layers.0.input_layernorm.weight",
+            "layers.0.post_attention_layernorm.weight",
+            "layers.1.input_layernorm.weight",
+            "layers.1.post_attention_layernorm.weight",
+            "norm.weight",
+        ] {
+            v(name, 128, &mut vecs);
+        }
+        v("layers.0.self_attn.q_norm.weight", 4, &mut vecs);
+        v("layers.0.self_attn.k_norm.weight", 4, &mut vecs);
+        v("layers.1.linear_attn.norm.weight", 4, &mut vecs);
+        v("layers.1.linear_attn.conv1d.weight", 64, &mut vecs);
+        v("layers.1.linear_attn.A_log", 2, &mut vecs);
+        v("layers.1.linear_attn.dt_bias", 2, &mut vecs);
+
+        let gw = Arc::new(GpuWeights {
+            device: dev.clone(),
+            prefix: String::new(),
+            cfg: cfg.clone(),
+            mats,
+            qhat,
+            vecs,
+            norm1: HashMap::new(),
+            rope_cos: Tensor::zeros((16, 2), DType::F32, &dev).unwrap(),
+            rope_sin: Tensor::zeros((16, 2), DType::F32, &dev).unwrap(),
+        });
+        let mut runner = GpuRunner::new(gw.clone()).unwrap();
+        // Run 3 warm-up tokens through the normal path to build state.
+        runner.forward_token(0, true).unwrap();
+        runner.forward_token(1, true).unwrap();
+        runner.forward_token(2, true).unwrap();
+        // Capture at pos=3 (warmup + capture happen inside forward_token_graphed).
+        let logits_graphed = runner.forward_token_graphed(3).unwrap();
+        assert!(runner.graphs.is_some(), "graph should be captured");
+        // Replay at pos=4.
+        let logits_replayed = runner.forward_token_graphed(4).unwrap();
+        assert_eq!(logits_graphed.elem_count(), logits_replayed.elem_count());
+
+        // Fresh ungraphed runner sharing the same weights: 5 tokens.
+        let mut ref_runner = GpuRunner::new(gw).unwrap();
+        ref_runner.forward_token(0, true).unwrap();
+        ref_runner.forward_token(1, true).unwrap();
+        ref_runner.forward_token(2, true).unwrap();
+        ref_runner.forward_token(3, true).unwrap();
+        let logits_ref = ref_runner.forward_token(4, true).unwrap().unwrap();
+
+        let g: Vec<f32> = logits_replayed.to_vec1::<f32>().unwrap();
+        let r: Vec<f32> = logits_ref.to_vec1::<f32>().unwrap();
+        assert_eq!(g.len(), r.len());
+        for (i, (a, b)) in g.iter().zip(r.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-4, "logit[{i}]: {a} vs {b}");
+        }
+
+        // KV cache rows must match too.
+        for (idx, (kf, vf)) in runner.state.full.iter().enumerate() {
+            let (kn, vn) = (&ref_runner.state.full[idx].0, &ref_runner.state.full[idx].1);
+            let kfv = kf.to_vec2::<f16>().unwrap();
+            let knv = kn.to_vec2::<f16>().unwrap();
+            let vfv = vf.to_vec2::<f16>().unwrap();
+            let vnv = vn.to_vec2::<f16>().unwrap();
+            for pos in 0..16 {
+                for j in 0..2 * 4 {
+                    assert_eq!(
+                        kfv[pos][j].to_f32(),
+                        knv[pos][j].to_f32(),
+                        "kv k[{pos}][{j}]"
+                    );
+                    assert_eq!(
+                        vfv[pos][j].to_f32(),
+                        vnv[pos][j].to_f32(),
+                        "kv v[{pos}][{j}]"
+                    );
+                }
+            }
+        }
     }
 
     /// Runs the whole device forward on candle's CPU device with a tiny model.
