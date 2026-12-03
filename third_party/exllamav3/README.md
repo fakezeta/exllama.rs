@@ -43,7 +43,8 @@ To regenerate `src/exllamav3_gemv_f16.ptx`, repeat the commands above with
 check. That module instantiates `c_fp32=false` for cooperative 2/3/4 bpw GEMV
 (CFG0/CFG1). The non-cooperative 8 bpw instances still emit FP32 dot products;
 exllama.rs folds the FP16 store into the separate output Hadamard kernel.
-These paths are used by `EXLLAMA_PACKED_FP16_ACTIVATIONS=1`.
+These paths are used by the default eager FP16 activation mode for standard
+packed CUDA kernels (`EXLLAMA_PACKED_FP16_ACTIVATIONS=0` selects FP32).
 
 Adding or removing a template parameter changes the mangled entry names —
 update the name table in `src/fused.rs` whenever the wrapper changes.
@@ -86,6 +87,14 @@ compatible shapes × grid sizes are timed once per shape key with cudarc events
 and the fastest config is cached. No torch/disk cache is used. The fp16-output
 instances are opt-in via `EXLLAMA_PACKED_F16=1` and measured slower than fp32
 output for our f32 forward (16.24 vs 16.33 tok/s on 27B).
+
+Packed prefill uses the same unmodified GEMM device code with upstream shape 5
+(`32 × 32 × 128`), sharing decoded weight fragments across 32 token rows.
+`exl3_gemm_prefill_ptx.cu` instantiates FP32 output for integer rates 1–8 on
+all three codebooks, and for half rates 1.5/2.5/3.5 on mul1. This is separate
+from the decode module. To regenerate it, use the commands above with
+`exl3_gemm_prefill_ptx.cu` as input and `src/exllamav3_gemm_prefill.ptx` as
+output, then assemble that PTX with `ptxas -arch=sm_80`.
 
 Do not otherwise edit the vendored headers; upstream fixes should be pulled in
 as a versioned update with a new commit SHA recorded here.

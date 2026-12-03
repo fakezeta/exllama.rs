@@ -71,16 +71,21 @@ retain raw shard payloads or a CPU copy of the model.
 `--gpu-weight-mode f16` folds the Hadamards and scale vectors on the host,
 then uploads a single FP16 matrix per linear. Do not move those folds back to
 GPU: transient buffers for a vocabulary-sized head can exhaust VRAM.
-`--gpu-weight-mode packed` instead reads each trellis directly into its
+`--gpu-weight-mode packed` (the CUDA default) instead reads each trellis directly into its
 32-bit upload layout without expanding the weights or staging a second
 trellis copy, then uploads it and its scales;
 see the [vendored-kernel guide](../third_party/exllamav3/README.md).
 
 - **Prefill dispatch:** `forward_chunk` batches dense/folded-FP16 prompt
   chunks of at least two tokens. It batches projections and attention, but
-  DeltaNet recurrence and KV row writes still advance in order. Packed
-  models use `forward_loop`; their vendored kernels currently serve `M=1`.
-  `EXLLAMA_BATCHED_PREFILL=0` forces the per-token path for A/B tests.
+  DeltaNet recurrence and KV row writes still advance in order. Eligible packed
+  CUDA models also use this path by default, with a 32-row trellis GEMM and
+  fused Hadamards (no dense weight expansion). Unsupported layouts and alternate
+  packed kernels keep per-token prefill. Batched prefill uses the FP32 forward
+  independently of eager decode precision; prompt logits use the single-row
+  head, only on the last token.
+  `EXLLAMA_PACKED_BATCHED_PREFILL=0` disables batching for packed models only;
+  `EXLLAMA_BATCHED_PREFILL=0` forces the per-token path for all GPU models.
 - **Tensor layouts:** Candle `mul` requires equal shapes; use `broadcast_mul`
   when intended. Norms reduce over the last dimension, Q/gate are interleaved
   by head, and partial RoPE must preserve the unrotated tail. Use `matmul_c`
@@ -93,12 +98,13 @@ see the [vendored-kernel guide](../third_party/exllamav3/README.md).
   use Candle 0.11 `Tensor::cumsum` on a vocabulary vector: it creates an
   `n × n` triangular matrix (~246 GB for 248,320 FP32 values). Top-k is capped
   at 1024 because the fallback uses repeated argmax.
-- **CUDA options:** eager packed FP16 activations (`EXLLAMA_PACKED_FP16_ACTIVATIONS=1`)
-  keep projections and residuals narrower without changing weights. The
-  recurrent state, reductions and sampling stay FP32. That path bypasses
-  `EXLLAMA_CUDA_GRAPH=1`. Graph replay requires persistent inputs, captured
-  tensor lifetimes and serialized capture. Packed graph launch works in
-  some cases but is not recommended; see the
+- **CUDA decode defaults:** folded-FP16 models use eager decode. Standard
+  packed models use eager FP16 activations
+  (`EXLLAMA_PACKED_FP16_ACTIVATIONS=0` selects FP32). Recurrent state, reductions
+  and sampling stay FP32. Graph replay requires persistent inputs, captured
+  tensor lifetimes and serialized capture. `EXLLAMA_CUDA_GRAPH=1` opts into
+  experimental replay and selects FP32 on packed models unless packed FP16
+  activations are explicitly enabled. See the
   [measured graph notes](../IMPROVEMENT_PLAN.md#cuda-graph-decode-path--implemented-2026-12-03).
 - **Kernel changes:** keep distinct Candle module names for distinct PTX
   modules, validate new PTX with `ptxas -arch=sm_80`, and run CUDA tests

@@ -467,6 +467,9 @@ impl Engine {
             // post-prefill GpuSnapshot carries them into each `n` choice.
             if device {
                 model.forward_device(chunk, is_last)?;
+                if is_last {
+                    model.synchronize_device()?;
+                }
             } else {
                 logits = model.forward_prefill(chunk, is_last)?;
             }
@@ -571,6 +574,9 @@ impl Engine {
                     let is_last = ci + 1 == total_chunks;
                     if device_sampling {
                         model.forward_device(chunk, is_last)?;
+                        if is_last {
+                            model.synchronize_device()?;
+                        }
                     } else {
                         logits = model.forward_prefill(chunk, is_last)?;
                     }
@@ -2181,7 +2187,14 @@ mod tests {
             backend.name()
         );
 
-        let model = crate::model::Model::load(&dir, 4096, threads, &weight_mode, "f16").unwrap();
+        let model = crate::model::Model::load(
+            &dir,
+            4096,
+            threads,
+            &weight_mode,
+            crate::model::GpuWeightMode::FoldedF16,
+        )
+        .unwrap();
 
         let tok_path = std::path::Path::new(&dir).join("tokenizer.json");
 
@@ -2283,7 +2296,14 @@ mod tests {
             backend.name()
         );
 
-        let model = crate::model::Model::load(&dir, 4096, threads, &weight_mode, "f16").unwrap();
+        let model = crate::model::Model::load(
+            &dir,
+            4096,
+            threads,
+            &weight_mode,
+            crate::model::GpuWeightMode::FoldedF16,
+        )
+        .unwrap();
 
         let tok_path = std::path::Path::new(&dir).join("tokenizer.json");
 
@@ -2378,7 +2398,14 @@ mod tests {
             backend.name()
         );
 
-        let model = crate::model::Model::load(&dir, 4096, threads, &weight_mode, "f16").unwrap();
+        let model = crate::model::Model::load(
+            &dir,
+            4096,
+            threads,
+            &weight_mode,
+            crate::model::GpuWeightMode::FoldedF16,
+        )
+        .unwrap();
         let tok_path = std::path::Path::new(&dir).join("tokenizer.json");
         let tokenizer = Tokenizer::load(&tok_path.to_string_lossy()).unwrap();
 

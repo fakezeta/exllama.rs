@@ -267,13 +267,33 @@ fn cfg_f32(j: &Json, key: &str, default: f32) -> f32 {
         .unwrap_or(default)
 }
 
+/// Device weight selection. The implicit choice follows the actual device,
+/// not the requested compute backend or the features the binary was built with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GpuWeightMode {
+    Default,
+    FoldedF16,
+    Packed,
+}
+
+impl GpuWeightMode {
+    #[cfg(any(feature = "gpu", test))]
+    pub(crate) fn packed(self, cuda: bool) -> bool {
+        match self {
+            Self::Default => cuda,
+            Self::FoldedF16 => false,
+            Self::Packed => true,
+        }
+    }
+}
+
 impl Model {
     pub fn load(
         path: &str,
         context_size: usize,
         threads: usize,
         weight_mode: &str,
-        #[cfg_attr(not(feature = "gpu"), allow(unused_variables))] gpu_weight_mode: &str,
+        #[cfg_attr(not(feature = "gpu"), allow(unused_variables))] gpu_weight_mode: GpuWeightMode,
     ) -> Result<Model, String> {
         if context_size == 0 {
             return Err("context_size must be > 0".into());
@@ -349,6 +369,7 @@ impl Model {
         let (gpu, host) = if crate::compute::backend() == crate::compute::Backend::Gpu {
             let device = crate::compute::device()
                 .ok_or_else(|| "GPU backend selected but no device available".to_string())?;
+            let packed = gpu_weight_mode.packed(device.is_cuda());
             let weights = GpuWeights::build(
                 &checkpoint,
                 &config,
@@ -357,11 +378,12 @@ impl Model {
                 &rope_sin,
                 rope_half,
                 &device,
-                gpu_weight_mode == "packed",
+                packed,
             )?;
             eprintln!(
                 "[gpu] device-resident forward active (--weight-mode {} ignored; GPU weights: {})",
-                weight_mode, gpu_weight_mode
+                weight_mode,
+                if packed { "packed" } else { "f16" },
             );
             (
                 Some(GpuRunner::new(weights)?),
@@ -1197,6 +1219,16 @@ impl Model {
             }
         }
         Err("device forward requested but no GPU backend is active".into())
+    }
+
+    /// Finish queued device prefill before recording its time. No logits or
+    /// cache tensors are copied to the host.
+    pub(crate) fn synchronize_device(&self) -> Result<(), String> {
+        #[cfg(feature = "gpu")]
+        if let Some(g) = &self.gpu {
+            return g.synchronize();
+        }
+        Ok(())
     }
 
     /// Sample from the most recent device forward. `history` is the generated

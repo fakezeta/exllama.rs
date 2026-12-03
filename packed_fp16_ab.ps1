@@ -8,7 +8,7 @@ param(
     [switch] $Fp16First
 )
 $ErrorActionPreference = 'Stop'
-$flags = 'EXLLAMA_CUDA_GRAPH', 'EXLLAMA_PACKED_EXACT', 'EXLLAMA_PACKED_INT8', 'EXLLAMA_PACKED_F16', 'EXLLAMA_PACKED_GEMV_CFG', 'EXLLAMA_DISABLE_FUSED', 'EXLLAMA_PACKED_DP4A', 'EXLLAMA_PACKED_FP16_ACTIVATIONS'
+$flags = 'EXLLAMA_BATCHED_PREFILL', 'EXLLAMA_CUDA_GRAPH', 'EXLLAMA_PACKED_EXACT', 'EXLLAMA_PACKED_INT8', 'EXLLAMA_PACKED_F16', 'EXLLAMA_PACKED_GEMV_CFG', 'EXLLAMA_DISABLE_FUSED', 'EXLLAMA_PACKED_DP4A', 'EXLLAMA_PACKED_FP16_ACTIVATIONS'
 $saved = @{}
 $logDir = Join-Path $PSScriptRoot ('packed-fp16-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 $null = New-Item -ItemType Directory -Path $logDir
@@ -26,12 +26,15 @@ try {
         $saved[$flag] = [Environment]::GetEnvironmentVariable($flag)
         Remove-Item "Env:$flag" -ErrorAction SilentlyContinue
     }
+    # Reproduce the original eager A/B, independently of server defaults.
+    $env:EXLLAMA_BATCHED_PREFILL = '0'
+    $env:EXLLAMA_CUDA_GRAPH = '0'
     $modes = if ($Fp16First) { 'fp16', 'baseline' } else { 'baseline', 'fp16' }
     foreach ($model in $Models) {
         $path = Join-Path $ModelsRoot $model
         foreach ($mode in $modes) {
             if ($mode -eq 'fp16') { $env:EXLLAMA_PACKED_FP16_ACTIVATIONS = '1' }
-            else { Remove-Item Env:EXLLAMA_PACKED_FP16_ACTIVATIONS -ErrorAction SilentlyContinue }
+            else { $env:EXLLAMA_PACKED_FP16_ACTIVATIONS = '0' }
             $errLog = Join-Path $logDir "$model-$mode.stderr.log"
             $outLog = Join-Path $logDir "$model-$mode.stdout.log"
             $proc = Start-Process -FilePath $Exe -ArgumentList @('--model', ('"{0}"' -f $path), '--compute', 'gpu', '--gpu-weight-mode', 'packed', '--context-size', '1024', '--host', '127.0.0.1', '--port', $Port) -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru

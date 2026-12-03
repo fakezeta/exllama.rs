@@ -89,10 +89,10 @@ greedy/temperature/top-k/top-p sampling also run on device (one f32 RNG uniform
 per step is uploaded); the inverse-CDF draw runs on the host to avoid candle
 0.11's vocabulary-sized `cumsum` allocation. `--weight-mode` is ignored in this
 mode; use `--gpu-weight-mode` instead:
-- `f16` (default) — decode the EXL3 trellis on the host at load, fold both
-  Hadamards and the sign vectors, and upload the folded f16 matrix. One GEMV
-  per linear, fastest decode, ~2 bytes/weight of VRAM.
-- `packed` (CUDA only) — upload the trellis **verbatim** and decode it on device with the
+- `f16` (default on non-CUDA GPUs) — decode the EXL3 trellis on the host at
+  load, fold both Hadamards and the sign vectors, and upload the folded f16
+  matrix. One GEMV per linear, usually faster decode, ~2 bytes/weight of VRAM.
+- `packed` (CUDA default) — upload the trellis **verbatim** and decode it on device with the
   vendored, MIT-licensed ExLlamaV3 kernels in `third_party/exllamav3/`: GEMV for
   2/3/4/8 bpw, regular GEMM for 5/6 and 1.5/2.5/3.5 bpw (with an autotuner),
   and an optional INT8-activation GEMV. No requantization and no full-size
@@ -110,22 +110,18 @@ VRAM figures count quantized linears only, not embeddings, runtime state, or
 peak memory. See the [improvement plan](IMPROVEMENT_PLAN.md) for run settings
 and newer A/B results.
 
-Environment flags: `EXLLAMA_PACKED_EXACT=1` selects the original hand-written
-exact kernel; `EXLLAMA_PACKED_GEMV_CFG=0|1` forces the GEMV launch geometry;
-`EXLLAMA_PACKED_INT8_SQ=0` forces the cooperative INT8 kernel instead of the
-per-slice-scale `sq` kernel (which also covers the vocab-sized `lm_head`);
-`EXLLAMA_PACKED_F16=1` experiments with fp16 GEMM output alone (measured
-slightly slower — not recommended).
+Eligible CUDA packed models batch prompt prefill by default without expanding
+weights. See [prefill dispatch](docs/architecture.md#device-resident-forward),
+the [A/B harness](docs/testing.md#windows-cuda-harnesses), and the
+[opt-in flags and overrides](#opt-in-flags-and-overrides).
 
-`EXLLAMA_PACKED_FP16_ACTIVATIONS=1` is a separate experiment for CUDA packed
-models. The per-token forward (including packed prefill) keeps embeddings,
-residuals, projections and attention activations in FP16. Norm and softmax
-reductions, DeltaNet recurrent state, and sampling stay FP32. Weights remain
-packed. This mode is off by default and uses eager execution even if CUDA
-graphs are enabled. Compare it with the default on the two 2B checkpoints
-using [`packed_fp16_ab.ps1`](packed_fp16_ab.ps1). To benchmark only the
-27B checkpoint, pass `-Models qwen3.8_27B_3bpw`; add `-Fp16First` to reverse
-run order.
+CUDA packed models default to eager FP16 activations for single-token
+forwards with the standard packed kernels. Multi-token batched prefill still
+uses the FP32 forward. Norm and softmax reductions, DeltaNet state and sampling
+stay FP32, and weights stay packed. Set `EXLLAMA_PACKED_FP16_ACTIVATIONS=0` to
+use FP32 for eager forwards. Compare the precision lanes using
+[`packed_fp16_ab.ps1`](packed_fp16_ab.ps1); pass `-Models qwen3.8_27B_3bpw` for
+just the 27B or `-Fp16First` to reverse the run order.
 
 **v0.10.0 packed decode A/B (RTX 5060 Ti):** median decode tok/s across six
 64-token runs per mode, with both run orders:
@@ -137,8 +133,8 @@ run order.
 | 27B mixed 3 bpw | 17.51 | 18.20 | +3.9% |
 
 All timed 27B greedy outputs matched. The 2B FP32 baselines varied across
-runs; see [the A/B notes](IMPROVEMENT_PLAN.md#packed-fp16-activations--experimental)
-for output checks and benchmark settings.
+runs, so changing precision can change greedy output. See
+[the A/B notes](IMPROVEMENT_PLAN.md#packed-fp16-activations) for benchmark settings.
 
 Outputs can differ slightly from the CPU path because the device GEMMs use fp16
 activations; synthetic parity tests compare both forwards on identical tiny
@@ -146,20 +142,24 @@ weights.
 
 ### CUDA-graph decode
 
-With `EXLLAMA_CUDA_GRAPH=1` (default off), each single-token decode step is
-captured once as a CUDA graph and replayed per token — the same idea as
+CUDA graph decode remains experimental and off by default. With
+`EXLLAMA_CUDA_GRAPH=1`, the single-token step is captured once per sequence
+and replayed per token — the same idea as
 upstream ExLlamaV3's `EXL3_GRAPHS`, adapted to candle 0.11. Every intermediate is
 kept alive in a persistent `GraphCtx`, the default stream pool's
 `RELEASE_THRESHOLD` is raised to `u64::MAX` so blocks are not freed between
 replays, and the token/position are patched into persistent tensors before each
-launch. Packed graph replay is experimental: it retains the normal packed
-kernel dispatch and uses CUDA's `AUTO_FREE_ON_LAUNCH` flag. In the 27B packed
+launch. Packed graph replay is off by default: `EXLLAMA_CUDA_GRAPH=1`
+explicitly requests experimental packed FP32 graph replay (unless packed FP16
+activations are also explicitly enabled). It retains normal packed kernel
+dispatch and uses CUDA's `AUTO_FREE_ON_LAUNCH` flag. In the 27B packed
 A/B, replay succeeded but slowed from 15.78 to 0.10 tok/s and hit the
 300-second request deadline after 23 of 64 tokens. Packed output parity and
 peak VRAM were not established. Leave graphs disabled for packed serving.
-Non-CUDA builds use eager decode. Dense greedy outputs matched the ungraphed path
-(verified on both 2B checkpoints); measured on the RTX 5060 Ti: 57.6 vs 57.3
-tok/s (8 bpw) and 58.7 vs 57.25 tok/s (4 bpw), +0.5%–2.5%.
+Non-CUDA builds use eager decode. Earlier folded-FP16 2B runs measured
++0.5%–2.5% with matching greedy output, but a follow-up 1,401-token Qwen3.8 2B
+request failed during replay (`CUDA_ERROR_INVALID_VALUE`). Eager decode
+remains the default for folded-FP16 models too.
 
 ## CLI options and memory
 
@@ -177,7 +177,7 @@ CLI looks for `tokenizer.json` in the parent of the `--model` path.
     --threads <N>         Worker threads for matmul (default: all CPUs)
     --name <NAME>         Model name exposed by the API
     --weight-mode <MODE>  f32 (fast, default) | f16 | packed (lowest RAM, slow; CPU only)
-    --gpu-weight-mode <M> f16 (default, fastest) | packed (on-disk trellis, GPU GEMV)
+    --gpu-weight-mode <M> packed (CUDA default) | f16 (other GPU default)
     --compute <BACKEND>   auto (best, default) | blas | gpu | scalar
     --instances <N>       Concurrent decoding instances sharing weights (default 1)
 -h, --help                Show help
@@ -186,14 +186,46 @@ CLI looks for `tokenizer.json` in the parent of the `--model` path.
 Use `--weight-mode` on CPU and `--gpu-weight-mode` on GPU. On CPU, `f32`
 uses the most host RAM and was fastest on the reference x86 host; `f16` caches
 the same codebook values in half precision; `packed` saves RAM but decodes
-weights on every matmul. On GPU, folded `f16` weights are usually faster;
-use `packed` for checkpoints that do not fit folded. The v0.10.1 streaming
-loader reduced peak host working set from 30.26 to 2.67 GiB on a packed 27B
+weights on every matmul. CUDA defaults to `packed` with batched prefill and
+FP16 eager activations for standard kernels. Use `--gpu-weight-mode f16`
+if the folded weights fit and you prefer their typically faster decode. The
+v0.10.1 streaming loader reduced peak host working set from 30.26 to 2.67 GiB on a packed 27B
 checkpoint, with identical greedy output. See the
 [loading benchmarks](IMPROVEMENT_PLAN.md#streaming-gpu-weight-loading).
 Weights, embeddings, KV cache, and per-instance recurrent state all contribute
 to memory use. Raising context size or `--instances` increases state memory
 even when instances share weights.
+
+## Opt-in flags and overrides
+
+Set these environment variables before starting the server. No variables are
+needed for the default CUDA profile: packed weights, batched prefill, and
+standard packed eager FP16 activations. Use `--gpu-weight-mode f16` to opt
+into folded weights on CUDA, or [see the other CLI options](#cli-options-and-memory).
+
+| Runtime setting | Effect |
+|---|---|
+| `EXLLAMA_BATCHED_PREFILL=0` | Disable all GPU prefill batching. |
+| `EXLLAMA_PACKED_BATCHED_PREFILL=0` | Disable only packed CUDA prefill batching; folded FP16 still batches unless the global override is set. |
+| `EXLLAMA_PACKED_FP16_ACTIVATIONS=0` or `=1` | Select FP32 or FP16 for packed CUDA eager single-token forwards. Standard packed kernels default to FP16; batched prefill is unaffected by this override. |
+| `EXLLAMA_CUDA_GRAPH=1` | Try experimental CUDA graph decode instead of eager. On packed models this selects FP32 unless FP16 activations are explicitly enabled, which prevents capture. See the [replay limitations](#cuda-graph-decode). |
+| `EXLLAMA_PACKED_EXACT=1`* | Use the original hand-written packed projection path instead of the vendored kernels. Intended for A/B or reference checks. |
+| `EXLLAMA_PACKED_DP4A=1`* | Use the approximate INT8 `dp4a` dot product on the hand-written packed projection path. Set `EXLLAMA_PACKED_EXACT=1` as well to route eligible vendored projections through this path. |
+| `EXLLAMA_PACKED_INT8=1`* | Opt into the vendored INT8 activation kernels for supported MUL1 projections. Slower than the default on the measured 27B. |
+| `EXLLAMA_PACKED_INT8_SQ=0` | With vendored INT8 enabled, skip its default per-slice-scale (`sq`) kernel and use the cooperative variant where supported. |
+| `EXLLAMA_PACKED_GEMV_CFG=0` or `=1` | Force narrow or wide vendored packed GEMV geometry. Unset to select geometry by shape. |
+| `EXLLAMA_PACKED_F16=1`* | Experiment with FP16 output from the vendored packed GEMM. Separate from FP16 activations; slightly slower in the measured FP32-forward A/B. |
+| `EXLLAMA_DISABLE_FUSED=1`* | Skip the custom ops controlled by the fused-kernel gate for diagnostics. Not all fallback paths are available on every device. |
+| `EXLLAMA_DEBUG=1`* | Log logit statistics and top token candidates for the first five host-sampled decode steps. |
+
+\* These switches are enabled by presence: **unset** them to disable; `=0`
+still enables them. Alternate packed kernels bypass packed batching and do not
+inherit the automatic eager FP16 activation setting.
+
+The ignored Rust benchmarks also read `EXLLAMA_BENCH_MODEL` (checkpoint path),
+`EXLLAMA_BENCH_COMPUTE` (default `auto`), `EXLLAMA_BENCH_THREADS` (default all
+CPUs), and `EXLLAMA_BENCH_WEIGHT_MODE` (CPU weight mode, default `f32`). See
+[real-model benchmarks](docs/testing.md#real-model-benchmarks) for how to run them.
 
 ## API
 

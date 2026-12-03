@@ -4,20 +4,23 @@ This is the source of truth for open priorities and acceptance criteria.
 For implementation details, see the [architecture guide](docs/architecture.md);
 for the historical checklist, see the [archive](docs/archive/todo.md).
 
-> **Status (v0.10.1):** GPU weights now stream to the device without a full
-> host copy. Packed FP16 activations and CUDA-graph decode remain opt-in.
+> **Status (v0.10.2):** CUDA defaults to packed weights with batched prefill
+> and eager FP16 activations for standard packed kernels. Packed 27B
+> prefill was 4.9× faster with matching greedy output in the prefill-only
+> A/B on the RTX 5060 Ti (0c). Graphs remain experimental.
 > Dense batched prefill and concurrent threadpool dispatch shipped in v0.9.1;
 > true cross-request batching remains open.
 
 ## Current state
 
-- Branch `main`, latest tag `v0.10.1`, `Cargo.toml` version `0.10.1`.
+- Branch `main`, latest tag `v0.10.2`, `Cargo.toml` version `0.10.2`.
 - Tests: `cargo test` **132 passed / 12 ignored**;
-  `cargo test --features gpu` **167 passed / 12 ignored**. The release CUDA build
-  passed real-model A/B on both 2B checkpoints and the packed 27B. The **12**
-  serial CUDA kernel/graph tests were last verified in v0.10.0.
-- **CUDA-graph decode is opt-in** (`EXLLAMA_CUDA_GRAPH=1`, default off): the
-  single-token forward is captured with a persistent `GraphCtx` + kept
+  `cargo test --features gpu` **169 passed / 12 ignored**. The 0c CUDA A/B
+  passed on both 2B checkpoints and the packed 27B. The serial `cuda_` suite
+  passed **15/15** on the RTX 5060 Ti (14 device tests and the decode-policy
+  test), including both 0c parity tests.
+- **CUDA-graph decode is opt-in** (`EXLLAMA_CUDA_GRAPH=1`). The single-token
+  forward is captured with a persistent `GraphCtx` + kept
   intermediates + default-pool `RELEASE_THRESHOLD=u64::MAX`
   + `disable_event_tracking()`, and replayed per token (see the completed-work
   entry below). Packed graph replay is experimental; see the acceptance
@@ -35,54 +38,8 @@ for the historical checklist, see the [archive](docs/archive/todo.md).
 
 ## Open priorities
 
-The practical execution order is **1 → 2 → 3**. Packed batched prefill (0c)
-is a separate future project. See the [contributor guide](AGENTS.md) for
+Execution order: **1 → 2 → 3**. See the [contributor guide](AGENTS.md) for
 project constraints.
-
-### Priority 0c — Batched packed trellis prefill for the 27B — NOT STARTED (future)
-
-**Context.** Priority 0b's batched prefill (`forward_chunk` in `src/gpu.rs`) is
-**dense-only**: it is gated by `all_dense()` + `ids.len() >= 2`, and the packed
-trellis kernels in `fused.rs` (`exllama_gemv*` at 2/3/4/8 bpw, `exllama_gemm` at
-5/6 and 1.5/2.5/3.5 bpw, INT8 variants) are all M=1 kernels — the M (batch) dim
-is always 1, and a batched launch would error on the trellis path. The 27B
-(`qwen3.8_27B_3bpw`, MUL1) must run `--gpu-weight-mode packed` (its f16 weights
-would be ~54 GB vs 16 GB — the f16 mode fails at load with `CUDA_ERROR_OUT_OF_MEMORY`
-at `upload folded W_hat`), so 27B prefill stays flat at ~14.6 tok/s.
-
-**Config (measured, 2026-11-30):** hidden 5120, 64 layers (16 full-attn at
-interval 4, 48 linear-attn), intermediate 17408, nh 24 / nkv 4, head_dim 256,
-linear_num_key_heads 16 / linear_num_value_heads 48, linear_key/value_head_dim
-128, conv kernel 4, partial_rotary_factor 0.25, mrope_interleaved, rope_theta
-1e7, vocab 248320, tie_word_embeddings=false, quantization mul1 (`bits` 4.0 /
-head_bits 5), `Qwen3_5ForConditionalGeneration` (vision tower skipped).
-
-**Measured baseline (RTX 5060 Ti, packed mode, 1210-token prompt, single run):**
-prefill 87.9s (14.6 tok/s), decode 2.11s (15.2 tok/s) — i.e. prefill ~= decode,
-the same gap 0b closed for dense models.
-
-**Smoke test:** use [`packed_fp16_ab.ps1`](packed_fp16_ab.ps1) with
-`-Models qwen3.8_27B_3bpw` to check health and generation in packed mode.
-It times short-prompt decode, not long-prompt prefill. For prefill acceptance,
-record the `[prompt]` timing for a fixed long prompt and compare the reported
-prompt token count across modes. See the [benchmark guide](docs/testing.md#real-model-benchmarks).
-
-**What a future implementation must cover:** (a) a batched M>1 packed kernel in
-`fused.rs` (all three codebooks + integer/half rates — the 27B is MUL1 3 bpw,
-the lm_head shape is `(248320, 5120)` — M counts tokens, not output rows);
-(b) a `forward_chunk_packed` path (embedding gather, batched trellis decode of
-the packed weights — which stay packed, no dense fold — then Hadamard + the
-batched norm/attention/DeltaNet structure from 0b); (c) a CPU batched fallback
-for `gpu-cuda` dev (the `CPU fallback` of `fused.rs` is unbatched today); (d)
-numeric parity vs `forward_loop` (CPU-device test) and a `cuda_*` parity test;
-(e) the 0b gates (`all_dense()`, `ids.len() >= 2`) relaxed for the packed path. Use the
-2B folded-FP16 batch-on/batch-off run as a regression control. The historical
-`prefill_ab.ps1` harness was a scratch script, not part of this repository.
-
-*Acceptance (future):* 27B prefill tok/s clearly above decode (~15 tok/s) —
-target ~3-4x — with identical greedy output vs `EXLLAMA_BATCHED_PREFILL=0`
-(SHA of `reasoning_content` + `content`, not just the empty `content`), and
-the 2B f16 A/B unchanged.
 
 ### Priority 1 — Batched / continuous inference across requests (PARTIAL)
 
@@ -244,13 +201,14 @@ paths against exact/upstream oracles.
 `EXLLAMA_PACKED_F16=1` instantiates upstream's `c_fp32=false` GEMM variants and
 converts the fp16 output back to f32 for our f32 forward; it measured 16.24
 tok/s (vs 16.33 with fp32 output) — the narrower write is cancelled by the
-extra conversion, so it stays opt-in and is not recommended. An end-to-end FP16 activation lane is now separately opt-in. The 27B A/B
-below measures 18.20 tok/s with FP16 activations versus 17.51 tok/s with FP32.
+extra conversion, so it stays opt-in and is not recommended. The separate end-to-end eager
+FP16 activation lane measured 18.20 tok/s versus 17.51 tok/s with FP32 on the
+27B, and now defaults on for standard packed kernels.
 
 *Acceptance:* >= 15 tok/s with the same greedy output ✅ (16.33 tok/s, ~84% of
 upstream fp16).
 
-### Packed FP16 activations — EXPERIMENTAL
+### Packed FP16 activations
 
 `EXLLAMA_PACKED_FP16_ACTIVATIONS=1` keeps the per-token activation stream in FP16
 for CUDA packed models, including packed prefill. The 2/3/4 bpw GEMV variants
@@ -258,7 +216,9 @@ and the regular GEMM write FP16 directly; 8 bpw keeps the raw dot products in
 FP32 and writes FP16 from the separate Hadamard epilogue. CUDA pointwise
 kernels convert at load/store boundaries and keep their reductions in FP32.
 DeltaNet recurrence/conv state and sampling stay FP32. Weights remain packed.
-This mode is off by default and uses the eager path instead of CUDA graphs.
+This mode defaults on for standard packed CUDA per-token forwards and uses
+the eager path instead of graphs. Set `EXLLAMA_PACKED_FP16_ACTIVATIONS=0` to
+keep eager FP32. Multi-token batched prefill keeps its FP32 forward.
 
 RTX 5060 Ti, `packed_fp16_ab.ps1`, medians across six timed 64-token greedy
 runs per configuration (three baseline-first and three FP16-first, one warmup
@@ -274,8 +234,9 @@ The baseline SHA varied on both 2B checkpoints, so general parity is not
 established. The same change removes shared-memory read/write hazards in the
 normalization and softmax CUDA reductions; this did not eliminate all of the
 observed baseline variability. The 12 serial CUDA kernel/graph tests passed,
-including half-output GEMV/GEMM and pointwise checks. Keep the FP16 lane opt-in.
-The measured 27B result is about 7% below the historical upstream 19.55 tok/s
+including half-output GEMV/GEMM and pointwise checks. The FP16 lane is the
+throughput default; it does not promise identical greedy output on the 2B
+checkpoints. The measured 27B result is about 7% below the historical upstream 19.55 tok/s
 reference; upstream was not rerun with this harness.
 
 ### Priority A — Structural refactor of `src/server.rs` — COMPLETE (v0.9.0)
@@ -353,15 +314,71 @@ path (verified: 57.8 / 59.6 tok/s with the fix).
 ✅ greedy SHA unchanged vs. the fallback path (both checkpoints); packed models
 (gated off) unaffected — validated on the 27B: health OK, generation OK with
 `--gpu-weight-mode packed` (prefill 14.6 tok/s, decode 15.2 tok/s — unchanged,
-as expected: no batched packed kernel yet). Note for 27B testing: f16 device
-weights do not fit the 27B in 16 GB (≈54 GB), so the f16 mode fails at load
-time — always pass `--gpu-weight-mode packed` for the 27B.
+as expected: no batched packed kernel at that time). Folded FP16 device
+weights do not fit the 27B in 16 GB (≈54 GB); the CUDA default now selects
+packed weights without a flag.
+
+### Priority 0c — Batched packed trellis prefill for the 27B — COMPLETE (measured)
+
+The 27B (`qwen3.8_27B_3bpw`, MUL1) needs packed weights on the 16 GB test GPU:
+its folded-FP16 weights would need ~54 GB. Packed is now the CUDA default. Priority 0b only
+batched dense prefill, so packed prompt processing ran one token at a time.
+
+**Config (measured, 2026-11-30):** hidden 5120, 64 layers (16 full-attn at
+interval 4, 48 linear-attn), intermediate 17408, nh 24 / nkv 4, head_dim 256,
+linear_num_key_heads 16 / linear_num_value_heads 48, linear_key/value_head_dim
+128, conv kernel 4, partial_rotary_factor 0.25, mrope_interleaved, rope_theta
+1e7, vocab 248320, tie_word_embeddings=false, quantization mul1 (`bits` 4.0 /
+head_bits 5), `Qwen3_5ForConditionalGeneration` (vision tower skipped).
+
+**Measured baseline (RTX 5060 Ti, packed mode, 1210-token prompt, single run):**
+prefill 87.9s (14.6 tok/s), decode 2.11s (15.2 tok/s) — i.e. prefill ~= decode,
+the same gap 0b closed for dense models.
+
+**Implemented:** Packed CUDA models reuse `forward_chunk` for eligible
+multi-token chunks by default. A 32-row vendored GEMM decodes
+fragments without expanding the trellis for all three codebooks (integer
+1–8 bpw and MUL1 half rates 1.5/2.5/3.5). Decode and the last-token-only
+`lm_head` stay single-row. Candle CPU-device parity against `forward_loop`
+passes, including decode following two prompt chunks. The `gpu-cuda` build
+and tests type-check; the new PTX assembles with `ptxas` for `sm_80` and
+`sm_120`.
+On the RTX 5060 Ti (driver 621.14), the serial release CUDA suite passed
+**14/14**, including all instantiated rates, partial/full row tiles, vocab
+width, and the whole-forward comparison.
+
+**Measured A/B (2026-12-03, RTX 5060 Ti, release CUDA):**
+[`prefill_ab.ps1`](prefill_ab.ps1), 1,401 prompt tokens, 32 greedy completion
+tokens, seed 42, context 2,048, CUDA graphs off. Eager first, one warmup and
+three measured requests per mode. Rates are medians, in tok/s.
+
+| Checkpoint / weights | Eager prefill | Batched prefill | Prefill speedup | Eager / batched decode | Greedy SHA-256 (both modes) |
+|---|---:|---:|---:|---:|---|
+| `qwen3.8_27B_3bpw` / packed | 17.5 | **86.3** | **4.93×** | 14.84 / 16.85 | `DA040773…B48D6B` |
+| `qwen3.8_2` / folded FP16 | 74.9 | 199.2 | 2.66× | 60.72 / 60.94 | `785B63CF…0830FF` |
+| `qwen3.5_2_4bpw` / folded FP16 | 74.6 | 196.9 | 2.64× | 59.88 / 57.67 | `D8189F22…E8C1ED` |
+
+*Acceptance:* Met. Batched 27B prefill was **5.1×** its decode rate, exceeding
+the 3–4× target. All 18 measured requests matched their checkpoint's greedy
+reasoning + content hash. Both folded-FP16 controls retained their batched
+prefill gain, with overlapping decode ranges across modes. The 27B eager
+prefill varied from 14.8 to 17.9 tok/s; batched prefill stayed at 86.0–86.4
+tok/s. These results made packed batching the default for eligible CUDA
+models, independent of the eager decode precision. By operator preference,
+packed weights are now the CUDA default. Folded FP16 remains an explicit CUDA
+option and the default on non-CUDA GPUs.
+
+**Combined-defaults smoke check:** On the same 1,401-token prompt, with no
+feature overrides and one warmup, the 27B selected packed batching plus eager
+FP16 and reached 86.3 prefill / 17.84 decode tok/s. The two folded-FP16 2B
+checkpoints reached 199.9 / 61.28 and 198.7 / 64.23 tok/s, respectively. All
+six smoke requests (including warmups) matched their prefill A/B hashes.
+These single samples verify dispatch and output, not a new speedup estimate.
 
 ### CUDA-graph decode path — IMPLEMENTED (2026-12-03)
 
 **Goal:** capture the per-token decode forward as a CUDA graph and replay it
-per token (like upstream's `EXL3_GRAPHS`), gated behind `EXLLAMA_CUDA_GRAPH=1`
-(default off), with the ungraphed path as fallback.
+per token (like upstream's `EXL3_GRAPHS`), with the ungraphed path as fallback.
 
 **Approach (works with candle 0.11.1, no static-workspace rewrite):** a
 persistent `GraphCtx` (token/position/`t_range`/`gdn_ids` allocated once),
@@ -399,5 +416,9 @@ checkpoints (matching SHA256). See above for the separate 27B packed run.
 
 **Action:** shipped on `main` (`graphs_enabled`, `graph_forward`/`forward_token_graphed`/
 `try_capture_graph`, `GraphCtx`/`DecodeGraph`/`SendGraph`, `GRAPH_CAPTURE_LOCK`,
-`retain_default_mempool`). Opt-in via `EXLLAMA_CUDA_GRAPH=1`; `graph_ab.ps1`
-(`-Mode graph|baseline`) is the A/B harness.
+`retain_default_mempool`). Keep graphs opt-in: a follow-up folded-FP16 Qwen3.8 2B
+request (1,401 prompt tokens, context 4,096) captured successfully but failed
+on replay at position 1,403 with `CUDA_ERROR_INVALID_VALUE`. This blocks
+promoting the earlier 2B speedup to a default. `EXLLAMA_CUDA_GRAPH=1` requests
+experimental graph replay; `graph_ab.ps1` (`-Mode graph|baseline`) is the A/B
+harness.

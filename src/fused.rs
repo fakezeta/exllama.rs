@@ -5482,26 +5482,33 @@ pub(crate) fn exllama_gemv_int8_sq(
 }
 
 // ---------------------------------------------------------------------------
-// Upstream ExLlamaV3 regular GEMM for decode (m == 1). Covers the bitrates the
-// vendored GEMV has no instances for: integer 5/6 and the half-integer
-// 1.5/2.5/3.5 rates (mul1 only). Device code is unmodified; only the four
-// decode shapes are instantiated in `exl3_gemm_ptx.cu`.
+// Upstream ExLlamaV3 GEMM. Decode uses shapes 1..4 for rates the vendored
+// GEMV does not cover. Packed prefill uses a separate module with shape 5:
+// a 32-row tile reuses decoded weight fragments across a prompt chunk.
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "gpu-cuda")]
 const EXLLAMAV3_GEMM_PTX: &str = include_str!("exllamav3_gemm.ptx");
 
-// (tile_m, tile_k, tile_n, sh_stages, frag_stages, block_dim) for shapes 1..4.
-const GEMM_SHAPES: [(usize, usize, usize, usize, usize, usize); 4] = [
+#[cfg(feature = "gpu-cuda")]
+const EXLLAMAV3_GEMM_PREFILL_PTX: &str = include_str!("exllamav3_gemm_prefill.ptx");
+
+// (tile_m, tile_k, tile_n, sh_stages, frag_stages, block_dim) for shapes 1..5.
+#[cfg(feature = "gpu-cuda")]
+const GEMM_SHAPES: [(usize, usize, usize, usize, usize, usize); 5] = [
     (16, 16, 128, 6, 5, 256),
     (16, 32, 128, 4, 3, 512),
     (16, 32, 256, 4, 3, 512),
     (16, 16, 512, 4, 3, 256),
+    (32, 32, 128, 3, 3, 512),
 ];
+#[cfg(feature = "gpu-cuda")]
+const GEMM_PREFILL_SHAPE: usize = 5;
 
 // MAX_TILES_C + 2 * MAX_BARRIERS + MOE_SCHED_INTS, from exl3_devctx.cuh.
 #[cfg(feature = "gpu-cuda")]
 const GEMM_LOCK_INTS: usize = 1024 * 1024 + 2 * 1024 + 66;
+#[cfg(feature = "gpu-cuda")]
 const GEMM_SMEM_MAX: usize = 90 * 1024;
 
 #[cfg(feature = "gpu-cuda")]
@@ -5524,10 +5531,10 @@ unsafe impl<'a, 'b: 'a> candle_core::cuda_backend::cudarc::driver::PushKernelArg
 }
 
 #[cfg(feature = "gpu-cuda")]
-fn exllama_gemm_entry(bits: usize, half: bool, shape: usize, c_fp32: bool) -> String {
+fn exllama_gemm_entry(bits: usize, half: bool, shape: usize, c_fp32: bool, cb: usize) -> String {
     let (m, k, n, sh, fr, _) = GEMM_SHAPES[shape - 1];
     format!(
-        "_Z16exl3_gemm_kernelILi{}ELb{}ELb{}ELi2ELi{}ELi{}ELi{}ELi{}ELi{}EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
+        "_Z16exl3_gemm_kernelILi{}ELb{}ELb{}ELi{cb}ELi{}ELi{}ELi{}ELi{}ELi{}EEvPK6__halfPKtPviiiPiS2_PS0_S2_",
         bits,
         if half { 1 } else { 0 },
         if c_fp32 { 1 } else { 0 },
@@ -5540,6 +5547,7 @@ fn exllama_gemm_entry(bits: usize, half: bool, shape: usize, c_fp32: bool) -> St
 }
 
 /// Host mirror of upstream's `exl3_gemm_smem_bytes()` (bytes).
+#[cfg(feature = "gpu-cuda")]
 fn gemm_smem_bytes(shape: usize, bits: usize, half: bool) -> usize {
     let (m, tk, tn, sh, _, _) = GEMM_SHAPES[shape - 1];
     let tileblocks_m = m / 16;
@@ -5556,6 +5564,7 @@ fn gemm_smem_bytes(shape: usize, bits: usize, half: bool) -> usize {
 /// Mirror of upstream's Blackwell shape preference for m == 1, then list the
 /// compatible shapes (tile divisibility and shared-memory budget), preferred
 /// first. Also used as the candidate list for the autotuner.
+#[cfg(feature = "gpu-cuda")]
 fn gemm_candidate_shapes(
     k: usize,
     n: usize,
@@ -5587,6 +5596,7 @@ fn gemm_candidate_shapes(
     order
 }
 
+#[cfg(feature = "gpu-cuda")]
 fn exllama_gemm_shape(k: usize, n: usize, sel_bits: usize, bits: usize, half: bool) -> usize {
     gemm_candidate_shapes(k, n, sel_bits, bits, half)
         .first()
@@ -5645,9 +5655,9 @@ struct FusedExllamaGemm {
     // Read only by the CUDA launch (plain-GPU builds still carry it).
     #[allow(dead_code)]
     layout: PackedLayout,
-    // Read only by the CUDA launch (plain-GPU builds still carry it).
-    #[allow(dead_code)]
-    shape: usize,
+    /// CUDA prefill uses FP32 output and a separate set of kernel instances.
+    #[cfg(feature = "gpu-cuda")]
+    batch_cb: Option<usize>,
     /// Experimental fp16-output instance (EXLLAMA_PACKED_F16=1).
     // Read only by the CUDA launch (plain-GPU builds still carry it).
     #[allow(dead_code)]
@@ -5686,10 +5696,11 @@ impl CustomOp2 for FusedExllamaGemm {
         let half = self.layout.k_half;
         let n = self.layout.n;
         let k = self.layout.k;
+        let rows = self.batch_cb.map_or(1, |_| l2.dims()[0]);
         let words = s1.as_cuda_slice::<u32>()?;
         let x = s2
             .as_cuda_slice::<f16>()?
-            .slice(l2.start_offset()..l2.start_offset() + k);
+            .slice(l2.start_offset()..l2.start_offset() + rows * k);
         let (ss, _) = self.suh_f16.storage_and_layout();
         let candle_core::Storage::Cuda(sc) = &*ss else {
             return Err(candle_core::Error::Msg("gemm: suh_f16 not on CUDA".into()));
@@ -5721,14 +5732,14 @@ impl CustomOp2 for FusedExllamaGemm {
                 e.insert(s1.device.alloc_zeros::<u32>(GEMM_LOCK_INTS)?)
             }
         };
-        let a_had = unsafe { s1.device.alloc::<u16>(k)? };
+        let a_had = unsafe { s1.device.alloc::<u16>(rows * k)? };
         let out_f32 = if self.f16_out {
             None
         } else {
-            Some(unsafe { s1.device.alloc::<f32>(n)? })
+            Some(unsafe { s1.device.alloc::<f32>(rows * n)? })
         };
         let out_f16 = if self.f16_out {
-            Some(unsafe { s1.device.alloc::<f16>(n)? })
+            Some(unsafe { s1.device.alloc::<f16>(rows * n)? })
         } else {
             None
         };
@@ -5737,7 +5748,7 @@ impl CustomOp2 for FusedExllamaGemm {
         } else {
             GemmOut::F32(out_f32.as_ref().unwrap())
         };
-        let m = 1i32;
+        let m = rows as i32;
         let (ki, ni) = (k as i32, n as i32);
         let sms = cuda_num_sms();
 
@@ -5757,21 +5768,29 @@ impl CustomOp2 for FusedExllamaGemm {
                 candle_core::cuda_backend::cudarc::driver::CudaEvent,
             )>,
         > {
-            let entry = exllama_gemm_entry(bits, half, shape, !self.f16_out);
-            let func = s1.device.get_or_load_custom_func(
-                &entry,
-                "exllama_exllamav3_gemm",
-                EXLLAMAV3_GEMM_PTX,
-            )?;
+            let entry =
+                exllama_gemm_entry(bits, half, shape, !self.f16_out, self.batch_cb.unwrap_or(2));
+            let (module, ptx) = if self.batch_cb.is_some() {
+                ("exllama_exllamav3_gemm_prefill", EXLLAMAV3_GEMM_PREFILL_PTX)
+            } else {
+                ("exllama_exllamav3_gemm", EXLLAMAV3_GEMM_PTX)
+            };
+            let func = s1.device.get_or_load_custom_func(&entry, module, ptx)?;
+            let smem = gemm_smem_bytes(shape, bits, half);
             {
                 let mut set = attrs.lock().map_err(|e| {
                     candle_core::Error::Msg(format!("gemm attr lock poisoned: {e}"))
                 })?;
-                if set.insert(entry) {
-                    let _ = func.set_attribute(
+                let key = format!("{:?}:{entry}", s1.device.id());
+                if !set.contains(&key) {
+                    let opt_in = func.set_attribute(
                         sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                        GEMM_SMEM_MAX as i32,
+                        if self.batch_cb.is_some() { smem } else { GEMM_SMEM_MAX } as i32,
                     );
+                    if self.batch_cb.is_some() {
+                        opt_in.map_err(|e| candle_core::Error::Cuda(Box::new(e)))?;
+                    }
+                    set.insert(key);
                     let _ = func.set_attribute(
                         sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
                         100,
@@ -5782,7 +5801,7 @@ impl CustomOp2 for FusedExllamaGemm {
             let cfg = LaunchConfig {
                 grid_dim: (grid as u32, 1, 1),
                 block_dim: (block_dim as u32, 1, 1),
-                shared_mem_bytes: gemm_smem_bytes(shape, bits, half) as u32,
+                shared_mem_bytes: smem as u32,
             };
             let mut args = func.builder();
             args.arg(&x)
@@ -5816,11 +5835,18 @@ impl CustomOp2 for FusedExllamaGemm {
             c_fp32: !self.f16_out,
             sms,
         };
-        let tuned = tune_map
-            .lock()
-            .map_err(|e| candle_core::Error::Msg(format!("gemm tune lock poisoned: {e}")))?
-            .get(&tune_key)
-            .copied();
+        let tuned = if self.batch_cb.is_some() {
+            // Keep the entire cooperative grid resident (at most one block
+            // per SM). Unlike decode, do not tune on the first user prompt.
+            let (_, tk, tn, _, _, _) = GEMM_SHAPES[GEMM_PREFILL_SHAPE - 1];
+            Some((GEMM_PREFILL_SHAPE, ((k / tk) * (n / tn)).min(sms)))
+        } else {
+            tune_map
+                .lock()
+                .map_err(|e| candle_core::Error::Msg(format!("gemm tune lock poisoned: {e}")))?
+                .get(&tune_key)
+                .copied()
+        };
         let (shape, grid) = if let Some(t) = tuned {
             t
         } else {
@@ -5883,13 +5909,18 @@ impl CustomOp2 for FusedExllamaGemm {
             chosen
         };
         launch(shape, grid, false)?;
+        let shape = if self.batch_cb.is_some() {
+            (rows, n).into()
+        } else {
+            (n,).into()
+        };
         if self.f16_out {
             Ok((
                 candle_core::CudaStorage::wrap_cuda_slice(
                     out_f16.ok_or_else(|| candle_core::Error::Msg("no f16 output".into()))?,
                     s1.device.clone(),
                 ),
-                (n,).into(),
+                shape,
             ))
         } else {
             Ok((
@@ -5897,10 +5928,98 @@ impl CustomOp2 for FusedExllamaGemm {
                     out_f32.ok_or_else(|| candle_core::Error::Msg("no f32 output".into()))?,
                     s1.device.clone(),
                 ),
-                (n,).into(),
+                shape,
             ))
         }
     }
+}
+
+/// Candle CPU-device implementation of the batched packed projection.
+/// No GPU tensors are copied back to the host on a failed launch.
+pub(crate) fn packed_linear_batch_cpu(
+    trellis: &Tensor,
+    x: &Tensor,
+    suh: &Tensor,
+    svh: &Tensor,
+    lut: &Tensor,
+    layout: PackedLayout,
+) -> Result<Tensor, String> {
+    let (rows, k) = x.dims2().map_err(|e| e.to_string())?;
+    if k != layout.k || !x.device().is_cpu() || rows == 0 {
+        return Err(format!(
+            "expected a CPU batch with {} columns, got {rows}x{k}",
+            layout.k
+        ));
+    }
+    let read = |t: &Tensor| -> Result<Vec<f32>, String> {
+        t.flatten_all()
+            .and_then(|t| t.to_vec1::<f32>())
+            .map_err(|e| e.to_string())
+    };
+    let suh = read(suh)?;
+    let svh = read(svh)?;
+    let mut xr = Vec::with_capacity(rows * k);
+    for row in read(x)?.chunks_exact(k) {
+        xr.extend(input_hadamard_f32(row, &suh)?);
+    }
+    let words = trellis
+        .flatten_all()
+        .and_then(|t| t.to_vec1::<u32>())
+        .map_err(|e| e.to_string())?;
+    let mut y = Vec::with_capacity(rows * layout.n);
+    let t = crate::exl3::packed_dot_batch_host(&words, layout, &read(lut)?, &xr, rows)?;
+    for row in t.chunks_exact(layout.n) {
+        y.extend(output_hadamard_scale_f32(row, &svh)?);
+    }
+    Tensor::from_vec(y, (rows, layout.n), x.device()).map_err(|e| e.to_string())
+}
+
+/// Layouts with an instantiated 32-row FP32-output GEMM. The upstream
+/// kernel supports integer rates across all codebooks and half-rates for mul1.
+#[cfg(feature = "gpu-cuda")]
+pub(crate) fn exllama_gemm_batch_supported(layout: PackedLayout, cb: usize) -> bool {
+    layout.k > 0
+        && layout.k.is_multiple_of(128)
+        && layout.n > 0
+        && layout.n.is_multiple_of(128)
+        && if layout.k_half {
+            cb == 2 && (1..=3).contains(&layout.k_bits_int)
+        } else {
+            cb <= 2 && (1..=8).contains(&layout.k_bits_int)
+        }
+}
+
+/// Project a chunk of original (pre-Hadamard) activations from packed weights.
+#[cfg(feature = "gpu-cuda")]
+pub(crate) fn exllama_gemm_batch(
+    trellis: &Tensor,
+    x: &Tensor,
+    suh_f16: &Tensor,
+    svh_f16: &Tensor,
+    layout: PackedLayout,
+    cb: usize,
+) -> Result<Tensor, String> {
+    let (rows, k) = x.dims2().map_err(|e| e.to_string())?;
+    if rows == 0 || k != layout.k || !exllama_gemm_batch_supported(layout, cb) {
+        return Err(format!(
+            "unsupported packed GEMM: x={rows}x{k}, n={}, k={}, bits={} (half={}), cb={cb}",
+            layout.n, layout.k, layout.k_bits_int, layout.k_half
+        ));
+    }
+    let xh = x
+        .to_dtype(DType::F16)
+        .and_then(|t| t.contiguous())
+        .map_err(|e| e.to_string())?;
+    let op = FusedExllamaGemm {
+        suh_f16: suh_f16.clone(),
+        svh_f16: svh_f16.clone(),
+        layout,
+        batch_cb: Some(cb),
+        f16_out: false,
+    };
+    trellis
+        .apply_op2_no_bwd(&xh, &op)
+        .map_err(|e| e.to_string())
 }
 
 /// Upstream GEMM for one mul1 linear (decode, m == 1). The kernel applies the
@@ -5914,27 +6033,102 @@ pub(crate) fn exllama_gemm(
     output_dtype: DType,
 ) -> Result<Tensor, String> {
     let xh = xr.to_dtype(DType::F16).map_err(|e| e.to_string())?;
-    let sel_bits = layout.k_bits_int + if layout.k_half { 1 } else { 0 };
-    let shape = exllama_gemm_shape(
-        layout.k,
-        layout.n,
-        sel_bits,
-        layout.k_bits_int,
-        layout.k_half,
-    );
     static F16: EnvBool = EnvBool::new("EXLLAMA_PACKED_F16");
     let f16_out = output_dtype == DType::F16 || F16.is_set();
     let op = FusedExllamaGemm {
         suh_f16: suh_f16.clone(),
         svh_f16: svh_f16.clone(),
         layout,
-        shape,
+        #[cfg(feature = "gpu-cuda")]
+        batch_cb: None,
         f16_out,
     };
     let out = trellis
         .apply_op2_no_bwd(&xh, &op)
         .map_err(|e| e.to_string())?;
     out.to_dtype(output_dtype).map_err(|e| e.to_string())
+}
+
+/// Exercise every prefill entry, including split-K, partial row tiles, a
+/// second slab, and the 27B vocabulary width.
+#[cfg(all(test, feature = "gpu-cuda"))]
+#[test]
+fn cuda_exllamav3_gemm_prefill_matches_host() {
+    use crate::exl3::{codebook_lut_f32, Codebook};
+    use candle_core::Device;
+    if !candle_core::utils::cuda_is_available() {
+        return;
+    }
+    let cuda = Device::new_cuda(0).unwrap();
+    let cpu = Device::Cpu;
+    let mut cases = Vec::new();
+    for cb in [Codebook::ThreeInst, Codebook::Mcg, Codebook::Mul1] {
+        cases.extend(
+            (1..=8).map(|bits| (cb, bits, false, [2, 7, 9, 17, 32, 33][bits % 6], 256, 384)),
+        );
+    }
+    cases.extend((1..=3).map(|bits| (Codebook::Mul1, bits, true, 32, 256, 384)));
+    cases.push((Codebook::Mul1, 5, false, 2, 128, 248320));
+    let mut rng = crate::rng::Rng::new(73);
+    for (cb, bits, half, rows, k, n) in cases {
+        let words_per_tile = 16 * bits + if half { 8 } else { 0 };
+        let layout = PackedLayout {
+            k,
+            n,
+            tiles_k: k / 16,
+            tiles_n: n / 16,
+            words_per_tile,
+            k_bits_int: bits,
+            k_half: half,
+        };
+        let len = layout.tiles_k * layout.tiles_n * words_per_tile / 2;
+        let words: Vec<u32> = (0..len)
+            .map(|_| (rng.next_f64() * 4294967296.0) as u32)
+            .collect();
+        let words = Tensor::from_vec(words, len, &cpu).unwrap();
+        let x: Vec<f32> = (0..rows * k)
+            .map(|_| (rng.next_f64() as f32 - 0.5) * 0.5)
+            .collect();
+        let x = Tensor::from_vec(x, (rows, k), &cpu).unwrap();
+        let signs = |len| {
+            let signs: Vec<f32> = (0..len)
+                .map(|i| if i % 3 == 0 { -1.0 } else { 1.0 })
+                .collect();
+            Tensor::from_vec(signs, len, &cpu).unwrap()
+        };
+        let suh = signs(k);
+        let svh = signs(n);
+        let lut = Tensor::from_vec(codebook_lut_f32(cb), 65536, &cpu).unwrap();
+        let expected = packed_linear_batch_cpu(&words, &x, &suh, &svh, &lut, layout)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let to_half = |t: &Tensor| t.to_dtype(DType::F16).unwrap().to_device(&cuda).unwrap();
+        let actual = exllama_gemm_batch(
+            &words.to_device(&cuda).unwrap(),
+            &x.to_device(&cuda).unwrap(),
+            &to_half(&suh),
+            &to_half(&svh),
+            layout,
+            cb.id(),
+        )
+        .unwrap();
+        assert_eq!(actual.dims(), &[rows, n]);
+        for (i, (g, e)) in actual
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+            .into_iter()
+            .zip(expected)
+            .enumerate()
+        {
+            assert!((g - e).abs() <= 0.025 + 0.02 * e.abs(),
+                "cb={cb:?} bits={bits} half={half} rows={rows} n={n} value {i}: got {g}, expected {e}");
+        }
+    }
 }
 
 /// Real-GPU check for the INT8 GEMV against the exact f32 host oracle.

@@ -34,6 +34,7 @@ use std::process::ExitCode;
 use api::{handle_chat, handle_completions};
 use engine::Engine;
 use http::{respond, Request};
+use model::GpuWeightMode;
 use params::json_error;
 
 struct Cli {
@@ -50,7 +51,7 @@ struct Cli {
     weight_mode: String,
     /// GPU device weight representation: "f16" (folded cache) or "packed"
     /// (use the on-disk EXL3 trellis verbatim).
-    gpu_weight_mode: String,
+    gpu_weight_mode: GpuWeightMode,
     /// Compute backend: "auto" (best available), "blas", "gpu", "scalar".
     compute: String,
     /// Number of independent decoding instances sharing the loaded weights.
@@ -74,7 +75,7 @@ fn print_usage() {
                --threads <N>         Worker threads for matmul (default: all CPUs)\n\
                --name <NAME>         Model name exposed by the API\n\
                --weight-mode <MODE>  f32 (fast, default) | f16 | packed (lowest RAM, slow)\n\
-               --gpu-weight-mode <M> f16 (default) | packed (on-disk trellis on device)\n\
+               --gpu-weight-mode <M> packed (CUDA default) | f16 (other GPU default)\n\
                --compute <BACKEND>   auto (best, default) | blas | gpu | scalar\n\
                --instances <N>       Concurrent decoding instances (default 1)\n\
            -h, --help                Show this help"
@@ -94,7 +95,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             .unwrap_or(4),
         name: None,
         weight_mode: "f32".into(),
-        gpu_weight_mode: "f16".into(),
+        gpu_weight_mode: GpuWeightMode::Default,
         compute: "auto".into(),
         instances: 1,
     };
@@ -135,10 +136,11 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                 }
             }
             "--gpu-weight-mode" => {
-                cli.gpu_weight_mode = value()?;
-                if !matches!(cli.gpu_weight_mode.as_str(), "f16" | "packed") {
-                    return Err("--gpu-weight-mode must be f16 or packed".into());
-                }
+                cli.gpu_weight_mode = match value()?.as_str() {
+                    "f16" => GpuWeightMode::FoldedF16,
+                    "packed" => GpuWeightMode::Packed,
+                    _ => return Err("--gpu-weight-mode must be f16 or packed".into()),
+                };
             }
             "--compute" => {
                 cli.compute = value()?;
@@ -196,7 +198,7 @@ fn main() -> ExitCode {
         cli.context_size,
         cli.threads,
         &cli.weight_mode,
-        &cli.gpu_weight_mode,
+        cli.gpu_weight_mode,
     ) {
         Ok(m) => m,
         Err(e) => {
@@ -356,8 +358,19 @@ mod tests {
 
     #[test]
     fn cli_parses_gpu_weight_mode() {
-        let cli = parse_cli(&args(&["--gpu-weight-mode", "packed"])).unwrap();
-        assert_eq!(cli.gpu_weight_mode, "packed");
+        let default = parse_cli(&args(&[])).unwrap().gpu_weight_mode;
+        assert!(default.packed(true));
+        assert!(!default.packed(false));
+        let packed = parse_cli(&args(&["--gpu-weight-mode", "packed"]))
+            .unwrap()
+            .gpu_weight_mode;
+        assert_eq!(packed, GpuWeightMode::Packed);
+        assert!(packed.packed(true));
+        let folded = parse_cli(&args(&["--gpu-weight-mode", "f16"]))
+            .unwrap()
+            .gpu_weight_mode;
+        assert_eq!(folded, GpuWeightMode::FoldedF16);
+        assert!(!folded.packed(true));
         assert!(parse_cli(&args(&["--gpu-weight-mode", "q8"])).is_err());
     }
 

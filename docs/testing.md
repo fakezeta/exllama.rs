@@ -62,6 +62,7 @@ executed over SSH.
 
 | Script | Measures | Important limits |
 |---|---|---|
+| [`prefill_ab.ps1`](../prefill_ab.ps1) | Long-prompt per-token vs batched prefill | Defaults to the packed 27B. Warms each mode, checks prompt and completion counts, compares greedy reasoning and content hashes, and records synchronized prefill tok/s plus decode tok/s. Use `-BatchFirst` to reverse order or `-PromptPath` to reproduce a specific prompt. |
 | [`packed_fp16_ab.ps1`](../packed_fp16_ab.ps1) | Eager packed FP32 vs FP16 activations | Warmup then three 64-token greedy requests per mode by default. Hashes both reasoning and content. Supports `-ModelsRoot`, `-Models`, `-Exe`, `-Port`, and `-Fp16First`. |
 | [`graph_ab.ps1`](../graph_ab.ps1) | Eager vs CUDA-graph decode | Run separately with `-Mode baseline` and `-Mode graph`. Verify capture in the log. Hashes visible content only. |
 | [`overlap_ab.ps1`](../overlap_ab.ps1) | Sequential vs concurrent request pairs | Compare pair wall-clock time, not per-request decode rate alone. Use a dedicated test host; the script can stop other `exllama-server` processes if startup fails. |
@@ -71,6 +72,15 @@ For example, to test the packed 27B checkpoint in both orders:
 ```powershell
 .\packed_fp16_ab.ps1 -ModelsRoot 'D:\Models' -Models qwen3.8_27B_3bpw
 .\packed_fp16_ab.ps1 -ModelsRoot 'D:\Models' -Models qwen3.8_27B_3bpw -Fp16First
+```
+
+For Priority 0c, run the packed 27B and the folded-FP16 2B controls on the
+same build and GPU. This harness pins eager FP32 decode in both arms to
+isolate prefill, rather than measuring the combined server defaults:
+
+```powershell
+.\prefill_ab.ps1
+.\prefill_ab.ps1 -GpuWeightMode f16 -Models qwen3.8_2,qwen3.5_2_4bpw
 ```
 
 The 27B does not fit the folded FP16 weight mode on a 16 GiB GPU. FP16
@@ -84,7 +94,8 @@ The 27B does not fit the folded FP16 weight mode on a 16 GiB GPU. FP16
   compare medians from repeated runs, and reverse mode order when practical.
 - Use `[done]` decode tok/s for generation, not total HTTP wall time. For
   long-prompt prefill, compare the final `[prompt]` timing at the same prompt
-  token count; the packed FP16 harness uses a short prompt by design.
+  token count. The final prompt timing waits for queued GPU work; earlier
+  progress lines do not. The packed FP16 harness uses a short prompt by design.
 - Compare output hashes and completion counts. A `length` finish reason can
   also mean the request hit its time budget; it does not prove that the
   intended number of tokens was generated. With thinking on, hash reasoning

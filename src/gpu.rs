@@ -391,6 +391,19 @@ impl GpuWeights {
         INT8.is_set()
     }
 
+    /// Performance defaults were measured with the standard packed kernels.
+    fn standard_packed_kernels() -> bool {
+        !Self::exact_packed()
+            && !Self::int8_packed()
+            && [
+                "EXLLAMA_PACKED_F16",
+                "EXLLAMA_PACKED_DP4A",
+                "EXLLAMA_DISABLE_FUSED",
+            ]
+            .into_iter()
+            .all(|flag| std::env::var_os(flag).is_none())
+    }
+
     /// The per-slice-scale ("sq") INT8 kernel is a regular launch and also
     /// covers vocab-sized linears. `EXLLAMA_PACKED_INT8_SQ=0` forces the old
     /// cooperative kernel for A/B testing.
@@ -479,10 +492,8 @@ impl GpuWeights {
             .or_else(|| self.mats.get("model.embed_tokens.weight"))
     }
 
-    /// Batched variant of `linear`: `x` is `(n_tokens, in_features)`. Only
-    /// the dense (folded f16) linears support batched input — the packed
-    /// trellis kernels are M=1 GEMVs, so the batched prefill path bails out of
-    /// packed models entirely (see `forward_logits`).
+    /// Batched variant of `linear`: `x` is `(n_tokens, in_features)`. Packed
+    /// projections decode trellis fragments in the GEMM, not into a dense matrix.
     fn linear_batch(&self, name: &str, x: &Tensor) -> Result<Tensor, String> {
         if let Some(w) = self.mat(name) {
             return Self::matmul_b(w, x);
@@ -490,10 +501,37 @@ impl GpuWeights {
         if let Some(q) = self.q(name) {
             return match q {
                 QuantWeight::Dense(w) => Self::matmul_b(w, x),
-                QuantWeight::Packed { .. } => Err(format!(
-                    "packed linear `{}` does not support batched prefill",
-                    name
-                )),
+                QuantWeight::Packed {
+                    trellis,
+                    lut,
+                    suh,
+                    svh,
+                    layout,
+                    ..
+                } if self.device.is_cpu() => {
+                    crate::fused::packed_linear_batch_cpu(trellis, x, suh, svh, lut, *layout)
+                }
+                #[cfg(feature = "gpu-cuda")]
+                QuantWeight::Packed {
+                    trellis,
+                    suh_f16,
+                    svh_f16,
+                    codebook,
+                    layout,
+                    ..
+                } => crate::fused::exllama_gemm_batch(
+                    trellis,
+                    x,
+                    suh_f16,
+                    svh_f16,
+                    *layout,
+                    codebook.id(),
+                )
+                .map_err(|e| format!("packed batched linear `{name}`: {e}")),
+                #[cfg(not(feature = "gpu-cuda"))]
+                QuantWeight::Packed { .. } => {
+                    Err("packed batched prefill requires CUDA or Candle CPU".into())
+                }
             };
         }
         // Tied checkpoints have no separate lm_head: the embedding table is
@@ -508,12 +546,24 @@ impl GpuWeights {
     }
 
     /// True when every quantized linear in the model is a dense f16 matrix.
-    /// The batched prefill path uses only dense tensor ops (2-D matmuls and
-    /// fused kernels), so it is only taken when the whole model is dense.
     fn all_dense(&self) -> bool {
         self.qhat
             .values()
             .all(|q| matches!(q, QuantWeight::Dense(_)))
+    }
+
+    fn supports_packed_prefill(&self) -> bool {
+        match &self.device {
+            Device::Cpu => true,
+            #[cfg(feature = "gpu-cuda")]
+            Device::Cuda(_) => self.qhat.values().all(|q| match q {
+                QuantWeight::Dense(_) => true,
+                QuantWeight::Packed {
+                    layout, codebook, ..
+                } => crate::fused::exllama_gemm_batch_supported(*layout, codebook.id()),
+            }),
+            _ => false,
+        }
     }
 
     fn linear(&self, name: &str, x: &Tensor) -> Result<Tensor, String> {
@@ -775,7 +825,9 @@ pub(crate) struct GpuRunner {
     state: GpuState,
     /// Dtype of the eager per-token residual stream and projections.
     activation_dtype: DType,
-    /// Captured CUDA graph for the single-token decode step (`EXLLAMA_CUDA_GRAPH=1`).
+    #[cfg(feature = "gpu-cuda")]
+    graph_decode: bool,
+    /// Captured CUDA graph for the single-token decode step.
     /// Dropped whenever the state tensors are re-created (reset/restore) or a
     /// capture fails, so the ungraphed path is always available as fallback.
     #[cfg(feature = "gpu-cuda")]
@@ -791,27 +843,53 @@ fn softmax_last_dim(x: &Tensor, dim: usize) -> Result<Tensor, String> {
     e.broadcast_div(&e.sum_keepdim(dim).ce()?).ce()
 }
 
+/// CUDA decode defaults to eager, with FP16 for standard packed kernels.
+/// An explicit graph request on a packed model selects FP32 unless FP16 was
+/// also explicitly requested (the FP16 path cannot be captured).
+fn cuda_decode_policy(
+    packed: bool,
+    standard_packed: bool,
+    fp16_override: Option<bool>,
+    graph_override: Option<bool>,
+) -> (DType, bool) {
+    let fp16 = packed && fp16_override.unwrap_or(standard_packed && graph_override != Some(true));
+    let graph = !fp16 && graph_override == Some(true);
+    (if fp16 { DType::F16 } else { DType::F32 }, graph)
+}
+
 impl GpuRunner {
     pub(crate) fn new(weights: Arc<GpuWeights>) -> Result<Self, String> {
         let state = GpuState::new(&weights)?;
-        let activation_dtype = if matches!(weights.device, Device::Cuda(_))
-            && !weights.all_dense()
-            && std::env::var_os("EXLLAMA_PACKED_FP16_ACTIVATIONS").is_some_and(|v| v == "1")
-        {
-            eprintln!("[gpu] packed fp16 activations enabled (eager per-token forward)");
-            DType::F16
+        let packed = !weights.all_dense();
+        let (activation_dtype, _graph_decode) = if weights.device.is_cuda() {
+            let flag = |name: &str| std::env::var_os(name).map(|value| value == "1");
+            cuda_decode_policy(
+                packed,
+                !packed || GpuWeights::standard_packed_kernels(),
+                flag("EXLLAMA_PACKED_FP16_ACTIVATIONS"),
+                flag("EXLLAMA_CUDA_GRAPH"),
+            )
         } else {
-            DType::F32
+            (DType::F32, false)
         };
-        Ok(Self {
+        if activation_dtype == DType::F16 {
+            eprintln!("[gpu] packed fp16 activations enabled (eager per-token forward)");
+        }
+        let runner = Self {
             weights,
             state,
             activation_dtype,
             #[cfg(feature = "gpu-cuda")]
+            graph_decode: _graph_decode,
+            #[cfg(feature = "gpu-cuda")]
             graphs: None,
             #[cfg(feature = "gpu-cuda")]
             graph_capture_failed: false,
-        })
+        };
+        if packed && runner.batched_prefill_enabled() {
+            eprintln!("[gpu] packed batched prefill enabled");
+        }
+        Ok(runner)
     }
 
     pub(crate) fn spawn(&self) -> Result<Self, String> {
@@ -846,21 +924,20 @@ impl GpuRunner {
         self.state.position
     }
 
-    /// Whether the batched prefill path is allowed for this model/host.
-    /// Disabled with `EXLLAMA_BATCHED_PREFILL=0` (A/B); it is only used for
-    /// dense (folded-f16) models since the packed trellis kernels are all
-    /// M=1 GEMVs.
-    /// Batched prefill policy. Dynamic (not a `OnceLock`) so tests can toggle
-    /// the A/B switch. `EXLLAMA_BATCHED_PREFILL=0` forces the per-token path;
-    /// the batched path also requires every quantized weight to be dense
-    /// (packed trellis kernels are all M=1 GEMVs — a batched call would error).
-    /// Note the `ids.len() >= 2` gate in `forward_logits`: at k=1 (decode) the
-    /// per-token fused kernels are dramatically faster.
+    pub(crate) fn synchronize(&self) -> Result<(), String> {
+        self.weights.device.synchronize().ce()
+    }
+
+    /// Batch eligible prompt chunks in FP32 independently of the dtype of
+    /// eager per-token forwards. Alternate packed kernels keep their own path.
     fn batched_prefill_enabled(&self) -> bool {
         if std::env::var_os("EXLLAMA_BATCHED_PREFILL").is_some_and(|v| v == "0") {
             return false;
         }
         self.weights.all_dense()
+            || (std::env::var_os("EXLLAMA_PACKED_BATCHED_PREFILL").is_none_or(|v| v != "0")
+                && GpuWeights::standard_packed_kernels()
+                && self.weights.supports_packed_prefill())
     }
 
     /// Run the tokens on device, keeping the resulting logits on device.
@@ -922,7 +999,7 @@ impl GpuRunner {
     }
 
     /// Legacy per-token path: one full forward per token. Kept as the fallback
-    /// (packed models, `EXLLAMA_BATCHED_PREFILL=0`) and as the reference
+    /// (`EXLLAMA_BATCHED_PREFILL=0`) and as the reference
     /// implementation the batched path is tested against.
     fn forward_loop(&mut self, ids: &[u32], need_logits: bool) -> Result<(), String> {
         let mut logits = None;
@@ -940,8 +1017,8 @@ impl GpuRunner {
     /// instead of one token per forward call. The linear-attention recurrence
     /// and the depthwise conv are inherently sequential (the conv is vectorized
     /// over the chunk; the recurrence still walks the chunk position by
-    /// position), but the embeddings, norms, projections, MLP, attention and
-    /// the final norm/lm_head all run as single batched ops.
+    /// position), but embeddings, norms, projections, MLP and attention
+    /// run as batched ops. The final norm and lm_head see only the last row.
     fn forward_chunk(&mut self, ids: &[u32], need_logits: bool) -> Result<(), String> {
         let n = ids.len();
         let start_pos = self.state.position;
@@ -2298,17 +2375,10 @@ impl Drop for DecodeGraph {
 }
 
 impl GpuRunner {
-    /// CUDA graph decode is opt-in. Packed models use the same linear
-    /// dispatch in warmup and capture as they do outside the graph.
+    /// Preserve eager fallback after a failed graph capture or launch.
     #[cfg(feature = "gpu-cuda")]
     pub(crate) fn graphs_enabled(&self) -> bool {
-        if self.activation_dtype != DType::F32
-            || self.graph_capture_failed
-            || !matches!(self.weights.device, Device::Cuda(_))
-        {
-            return false;
-        }
-        std::env::var_os("EXLLAMA_CUDA_GRAPH").is_some_and(|v| v == "1")
+        self.graph_decode && !self.graph_capture_failed
     }
 
     /// Full per-token forward with device-side position dependence (for
@@ -3086,6 +3156,25 @@ fn try_capture_graph(
 mod tests {
     use super::*;
 
+    #[test]
+    fn cuda_decode_policy_picks_fast_paths_and_honors_overrides() {
+        let dense = |graph| cuda_decode_policy(false, true, None, graph);
+        assert_eq!(dense(None), (DType::F32, false));
+        assert_eq!(dense(Some(false)), (DType::F32, false));
+        assert_eq!(dense(Some(true)), (DType::F32, true));
+
+        let packed = |fp16, graph| cuda_decode_policy(true, true, fp16, graph);
+        assert_eq!(packed(None, None), (DType::F16, false));
+        assert_eq!(packed(Some(false), None), (DType::F32, false));
+        assert_eq!(packed(None, Some(false)), (DType::F16, false));
+        assert_eq!(packed(None, Some(true)), (DType::F32, true));
+        assert_eq!(packed(Some(true), Some(true)), (DType::F16, false));
+        assert_eq!(
+            cuda_decode_policy(true, false, None, None),
+            (DType::F32, false)
+        );
+    }
+
     /// Normalized Sylvester H128 as an F32 device tensor, for the test-only
     /// fold/hadamard reference paths.
     fn h128_sylvester(dev: &Device) -> Tensor {
@@ -3514,10 +3603,19 @@ mod tests {
     /// Device weights for the tiny two-layer (linear + full attention) model.
     /// Shared by the end-to-end smoke test and the CPU↔GPU parity test.
     fn tiny_forward_fixture() -> (GpuCfg, Arc<GpuWeights>) {
-        let dev = Device::Cpu;
+        let gw = tiny_forward_weights(&Device::Cpu, 4, 8, 4);
+        (gw.cfg.clone(), gw)
+    }
+
+    fn tiny_forward_weights(
+        dev: &Device,
+        hidden: usize,
+        intermediate: usize,
+        ctx: usize,
+    ) -> Arc<GpuWeights> {
         let cfg = GpuCfg {
             num_layers: 2,
-            hidden_size: 4,
+            hidden_size: hidden,
             vocab_size: 4,
             num_attention_heads: 2,
             num_key_value_heads: 1,
@@ -3530,7 +3628,7 @@ mod tests {
             linear_num_value_heads: 4,
             linear_value_head_dim: 2,
             rms_norm_eps: 1e-6,
-            context_size: 4,
+            context_size: ctx,
             // Partial rotary (rotary=2 < head_dim=4) — the real-model case.
             // A full-rotation fixture would not exercise the unrotated tail.
             rope_half: 1,
@@ -3538,31 +3636,31 @@ mod tests {
         let mut mats = HashMap::new();
         let mut vecs = HashMap::new();
         let m = |name: &str, r: usize, c: usize, mats: &mut HashMap<String, Tensor>| {
-            mats.insert(name.to_string(), tiny_mat(&dev, r, c));
+            mats.insert(name.to_string(), tiny_mat(dev, r, c));
         };
         let v = |name: &str, n: usize, vecs: &mut HashMap<String, Tensor>| {
-            vecs.insert(name.to_string(), tiny_vec(&dev, n));
+            vecs.insert(name.to_string(), tiny_vec(dev, n));
         };
 
-        m("embed_tokens.weight", 4, 4, &mut mats);
-        m("lm_head.weight", 4, 4, &mut mats);
+        m("embed_tokens.weight", 4, hidden, &mut mats);
+        m("lm_head.weight", 4, hidden, &mut mats);
         // Layer 0: linear attention (key_dim=4, val_dim=8, conv_dim=16, hist=3).
-        m("layers.0.linear_attn.in_proj_qkv", 16, 4, &mut mats);
-        m("layers.0.linear_attn.in_proj_z", 8, 4, &mut mats);
-        m("layers.0.linear_attn.in_proj_b", 4, 4, &mut mats);
-        m("layers.0.linear_attn.in_proj_a", 4, 4, &mut mats);
-        m("layers.0.linear_attn.out_proj", 4, 8, &mut mats);
-        m("layers.0.mlp.gate_proj", 8, 4, &mut mats);
-        m("layers.0.mlp.up_proj", 8, 4, &mut mats);
-        m("layers.0.mlp.down_proj", 4, 8, &mut mats);
+        m("layers.0.linear_attn.in_proj_qkv", 16, hidden, &mut mats);
+        m("layers.0.linear_attn.in_proj_z", 8, hidden, &mut mats);
+        m("layers.0.linear_attn.in_proj_b", 4, hidden, &mut mats);
+        m("layers.0.linear_attn.in_proj_a", 4, hidden, &mut mats);
+        m("layers.0.linear_attn.out_proj", hidden, 8, &mut mats);
+        m("layers.0.mlp.gate_proj", intermediate, hidden, &mut mats);
+        m("layers.0.mlp.up_proj", intermediate, hidden, &mut mats);
+        m("layers.0.mlp.down_proj", hidden, intermediate, &mut mats);
         // Layer 1: full attention (nh=2, hd=4 -> q_proj out = 2*2*4).
-        m("layers.1.self_attn.q_proj", 16, 4, &mut mats);
-        m("layers.1.self_attn.k_proj", 4, 4, &mut mats);
-        m("layers.1.self_attn.v_proj", 4, 4, &mut mats);
-        m("layers.1.self_attn.o_proj", 4, 8, &mut mats);
-        m("layers.1.mlp.gate_proj", 8, 4, &mut mats);
-        m("layers.1.mlp.up_proj", 8, 4, &mut mats);
-        m("layers.1.mlp.down_proj", 4, 8, &mut mats);
+        m("layers.1.self_attn.q_proj", 16, hidden, &mut mats);
+        m("layers.1.self_attn.k_proj", 4, hidden, &mut mats);
+        m("layers.1.self_attn.v_proj", 4, hidden, &mut mats);
+        m("layers.1.self_attn.o_proj", hidden, 8, &mut mats);
+        m("layers.1.mlp.gate_proj", intermediate, hidden, &mut mats);
+        m("layers.1.mlp.up_proj", intermediate, hidden, &mut mats);
+        m("layers.1.mlp.down_proj", hidden, intermediate, &mut mats);
 
         for name in [
             "layers.0.input_layernorm.weight",
@@ -3571,7 +3669,7 @@ mod tests {
             "layers.1.post_attention_layernorm.weight",
             "norm.weight",
         ] {
-            v(name, 4, &mut vecs);
+            v(name, hidden, &mut vecs);
         }
         v("layers.0.linear_attn.conv1d.weight", 64, &mut vecs);
         v("layers.0.linear_attn.A_log", 4, &mut vecs);
@@ -3580,7 +3678,7 @@ mod tests {
         v("layers.1.self_attn.q_norm.weight", 4, &mut vecs);
         v("layers.1.self_attn.k_norm.weight", 4, &mut vecs);
 
-        let gw = Arc::new(GpuWeights {
+        Arc::new(GpuWeights {
             device: dev.clone(),
             prefix: String::new(),
             cfg,
@@ -3588,10 +3686,106 @@ mod tests {
             qhat: HashMap::new(),
             vecs,
             norm1: HashMap::new(),
-            rope_cos: tiny_f32_mat(&dev, 4, 1),
-            rope_sin: tiny_f32_mat(&dev, 4, 1),
-        });
-        (gw.cfg.clone(), gw)
+            rope_cos: tiny_f32_mat(dev, ctx, 1),
+            rope_sin: tiny_f32_mat(dev, ctx, 1),
+        })
+    }
+
+    fn check_packed_prefill(dev: &Device) {
+        let mut weights = tiny_forward_weights(dev, 128, 128, 6);
+        let w = Arc::get_mut(&mut weights).unwrap();
+        let layout = PackedLayout {
+            k: 128,
+            n: 128,
+            tiles_k: 8,
+            tiles_n: 8,
+            words_per_tile: 48,
+            k_bits_int: 3,
+            k_half: false,
+        };
+        let codebook = Codebook::Mul1;
+        let lut = crate::exl3::codebook_lut_f32(codebook);
+        let (lut_i8, w_scale) = crate::exl3::codebook_lut_i8(codebook);
+        let lut = Tensor::from_vec(lut, (65536,), dev).unwrap();
+        let i8_len = lut_i8.len();
+        let lut_i8 = Tensor::from_vec(lut_i8, (i8_len,), dev).unwrap();
+        let mut rng = crate::rng::Rng::new(42);
+        for name in ["layers.0.mlp.gate_proj", "layers.1.mlp.down_proj"] {
+            assert!(w.mats.remove(name).is_some());
+            let count = layout.tiles_k * layout.tiles_n * layout.words_per_tile / 2;
+            let words: Vec<u32> = (0..count)
+                .map(|_| (rng.next_f64() * 4294967296.0) as u32)
+                .collect();
+            let signs: Vec<f32> = (0..128)
+                .map(|_| if rng.next_f64() < 0.5 { 1.0 } else { -1.0 })
+                .collect();
+            let suh = Tensor::from_vec(signs, (128,), dev).unwrap();
+            let svh = suh.flip(&[0]).unwrap();
+            w.qhat.insert(
+                name.into(),
+                QuantWeight::Packed {
+                    trellis: Tensor::from_vec(words, (count,), dev).unwrap(),
+                    lut: lut.clone(),
+                    lut_i8: lut_i8.clone(),
+                    w_scale,
+                    suh_f16: suh.to_dtype(DType::F16).unwrap(),
+                    svh_f16: svh.contiguous().unwrap().to_dtype(DType::F16).unwrap(),
+                    suh,
+                    svh,
+                    codebook,
+                    layout,
+                },
+            );
+        }
+        assert!(!w.all_dense());
+        assert!(w.supports_packed_prefill());
+        let mut batch = GpuRunner::new(weights.clone()).unwrap();
+        let mut eager = GpuRunner::new(weights).unwrap();
+        // Batched prefill is FP32 even with FP16 eager decode configured.
+        batch.activation_dtype = DType::F16;
+        eager.activation_dtype = DType::F32;
+        let check_logits = |got: &GpuRunner, expected: &GpuRunner| {
+            let got = got.state.logits.as_ref().unwrap().to_vec1::<f32>().unwrap();
+            let expected = expected
+                .state
+                .logits
+                .as_ref()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            for (g, e) in got.iter().zip(expected) {
+                assert!(
+                    (g - e).abs() <= 0.02 + e.abs() * 0.01,
+                    "batched={g}, eager={e}"
+                );
+            }
+        };
+        batch.forward_chunk(&[0, 1], false).unwrap();
+        eager.forward_loop(&[0, 1], false).unwrap();
+        assert!(batch.state.logits.is_none());
+        batch.forward_chunk(&[2, 1, 3], true).unwrap();
+        eager.forward_loop(&[2, 1, 3], true).unwrap();
+        assert_eq!(batch.position(), 5);
+        check_logits(&batch, &eager);
+        // Match the default mixed-precision pipeline: FP16 decode consumes
+        // the states written by the preceding FP32 batched or eager chunks.
+        eager.activation_dtype = DType::F16;
+        batch.forward_loop(&[0], true).unwrap();
+        eager.forward_loop(&[0], true).unwrap();
+        check_logits(&batch, &eager);
+    }
+
+    #[test]
+    fn packed_batched_prefill_matches_per_token_on_cpu() {
+        check_packed_prefill(&Device::Cpu);
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_packed_batched_prefill_matches_per_token() {
+        if candle_core::utils::cuda_is_available() {
+            check_packed_prefill(&Device::new_cuda(0).unwrap());
+        }
     }
 
     /// Runs the whole device forward on candle's CPU device with a tiny model.

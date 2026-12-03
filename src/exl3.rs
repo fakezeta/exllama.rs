@@ -642,6 +642,26 @@ pub(crate) fn packed_dot_host_impl(
     lut: &[f32],
     xr: &[f32],
 ) -> Result<Vec<f32>, String> {
+    if xr.len() != layout.k {
+        return Err(format!(
+            "packed dot input has {} values, expected k={}",
+            xr.len(),
+            layout.k
+        ));
+    }
+    packed_dot_batch_host(words, layout, lut, xr, 1)
+}
+
+/// Row-major activations and results. Decode each codeword only once for all
+/// rows, with no dense weight allocation, just like packed GEMM on device.
+#[cfg(feature = "gpu")]
+pub(crate) fn packed_dot_batch_host(
+    words: &[u32],
+    layout: PackedLayout,
+    lut: &[f32],
+    xr: &[f32],
+    rows: usize,
+) -> Result<Vec<f32>, String> {
     let nw = layout.words_per_tile / 2;
     if lut.len() != 65536 {
         return Err(format!(
@@ -649,10 +669,11 @@ pub(crate) fn packed_dot_host_impl(
             lut.len()
         ));
     }
-    if xr.len() != layout.k {
+    if xr.len() != rows * layout.k {
         return Err(format!(
-            "packed dot input has {} values, expected k={}",
+            "packed dot input has {} values, expected {}x{}",
             xr.len(),
+            rows,
             layout.k
         ));
     }
@@ -663,7 +684,7 @@ pub(crate) fn packed_dot_host_impl(
             layout.tiles_k * layout.tiles_n * nw
         ));
     }
-    let mut t = vec![0.0f32; layout.n];
+    let mut t = vec![0.0f32; rows * layout.n];
     let perm = tile_perm_table();
     for tk in 0..layout.tiles_k {
         for tn in 0..layout.tiles_n {
@@ -682,7 +703,9 @@ pub(crate) fn packed_dot_host_impl(
                 let v = lut[idx as usize];
                 let r = dst >> 4;
                 let c = dst & 15;
-                t[tn * 16 + c] += v * xr[tk * 16 + r];
+                for (out, x) in t.chunks_exact_mut(layout.n).zip(xr.chunks_exact(layout.k)) {
+                    out[tn * 16 + c] += v * x[tk * 16 + r];
+                }
             }
         }
     }

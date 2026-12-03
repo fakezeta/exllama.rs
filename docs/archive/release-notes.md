@@ -1,6 +1,23 @@
-# Release notes through v0.10.1
+# Release notes through v0.10.2
 
 Historical behavior and benchmark results. For current usage and limits, see the [README](../../README.md) and [improvement plan](../../IMPROVEMENT_PLAN.md).
+
+## v0.10.2
+
+- **New CUDA default:** packed weights, batched prefill on supported layouts,
+  and eager FP16 activations for standard packed kernels. The trellis is not
+  expanded or requantized. Non-CUDA GPU and CPU weight defaults are unchanged.
+  Use `--gpu-weight-mode f16` for folded CUDA weights or
+  `EXLLAMA_PACKED_FP16_ACTIVATIONS=0` for packed eager FP32. CUDA graphs remain
+  opt-in after a replay error on folded-FP16 2B and a severe packed 27B slowdown.
+- **Packed trellis prefill:** the 27B rose from 17.5 to 86.3 tok/s (4.9×) in a
+  matched prefill-only A/B on the RTX 5060 Ti. Greedy output matched on the
+  packed 27B and both folded-FP16 2B controls. The combined-defaults smoke
+  run reached 86.3 prefill / 17.84 decode tok/s on the 27B with the same hash.
+  See the [benchmark results](../../IMPROVEMENT_PLAN.md#priority-0c--batched-packed-trellis-prefill-for-the-27b--complete-measured).
+- **Configuration reference:** the README lists
+  [runtime and benchmark environment flags](../../README.md#opt-in-flags-and-overrides),
+  including how to disable packed prefill batching for A/B.
 
 ## v0.10.1
 

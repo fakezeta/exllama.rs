@@ -17,8 +17,17 @@ $errLog = "$Root\graph_ab_server.err.log"
 $resultsFile = "$Root\graph_ab_results.csv"
 if (Test-Path $log) { Remove-Item $log -Force }
 if (Test-Path $errLog) { Remove-Item $errLog -Force }
-if ($Mode -eq "graph") { $env:EXLLAMA_CUDA_GRAPH = "1" } else { Remove-Item Env:EXLLAMA_CUDA_GRAPH -ErrorAction SilentlyContinue }
-$proc = Start-Process -FilePath $exe -ArgumentList @("--model", $Model, "--tokenizer", "$Model\tokenizer.json", "--context-size", "4096", "--port", "$Port", "--max-tokens", "$MaxTokens", "--compute", "gpu", "--gpu-weight-mode", $WeightMode) -RedirectStandardOutput $log -RedirectStandardError $errLog -PassThru
+# Compare graph and eager with the same activation precision.
+$savedGraph = $env:EXLLAMA_CUDA_GRAPH
+$savedFp16 = $env:EXLLAMA_PACKED_FP16_ACTIVATIONS
+try {
+    $env:EXLLAMA_PACKED_FP16_ACTIVATIONS = "0"
+    $env:EXLLAMA_CUDA_GRAPH = if ($Mode -eq "graph") { "1" } else { "0" }
+    $proc = Start-Process -FilePath $exe -ArgumentList @("--model", $Model, "--tokenizer", "$Model\tokenizer.json", "--context-size", "4096", "--port", "$Port", "--max-tokens", "$MaxTokens", "--compute", "gpu", "--gpu-weight-mode", $WeightMode) -RedirectStandardOutput $log -RedirectStandardError $errLog -PassThru
+} finally {
+    [Environment]::SetEnvironmentVariable('EXLLAMA_CUDA_GRAPH', $savedGraph)
+    [Environment]::SetEnvironmentVariable('EXLLAMA_PACKED_FP16_ACTIVATIONS', $savedFp16)
+}
 $up = $false
 try {
     for ($i = 0; $i -lt 90; $i++) {
