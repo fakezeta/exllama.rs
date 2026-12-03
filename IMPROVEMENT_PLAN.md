@@ -13,14 +13,20 @@ priorities with acceptance criteria.
 > is gone, so `--instances N` requests genuinely overlap decode matmuls (see the
 > Priority 1 entry below). Priorities 0, 0a, A (refactor), 0b (batched prefill)
 > and the threadpool half of Priority 1 are done. True cross-request batched
-> decode (batch-aware attention/DeltaNet) is still NOT done.
+> decode (batch-aware attention/DeltaNet) is still NOT done. A CUDA-graph decode
+> step was **investigated and reverted** (see below): candle 0.11's per-op
+> `cuMemAllocAsync` makes graph capture unusable here.
 
 ## Current state
 
 - Branch `main`, latest tag `v0.9.1`, `Cargo.toml` version `0.9.1`.
 - Tests: `cargo test` **132 passed / 12 ignored** (added `bench_two_request_overlap`);
   `cargo test --features gpu` **165 / 12**. On the RTX 5060 Ti host with
-  `gpu-cuda` the real-GPU `cuda_*` suite is unchanged (**185 / 12**). `cargo fmt --all -- --check` and
+  `gpu-cuda` the real-GPU `cuda_*` suite is unchanged (**185 / 12**).
+- **CUDA graphs are not used** (and the experimental graph path was removed,
+  commit `0e2420f`): candle 0.11 allocates every intermediate via
+  `cuMemAllocAsync`, so a captured decode step records ~300+ alloc nodes and
+  cannot be replayed cheaply (see the completed-work entry below). `cargo fmt --all -- --check` and
   `cargo clippy --all-targets --features gpu-cuda -- -D warnings` are clean
   (default + `gpu` feature verified on the dev host; `gpu-cuda` requires the
   CUDA host).
@@ -197,6 +203,41 @@ path (verified: 57.8 / 59.6 tok/s with the fix).
 as expected: no batched packed kernel yet). Note for 27B testing: f16 device
 weights do not fit the 27B in 16 GB (≈54 GB), so the f16 mode fails at load
 time — always pass `--gpu-weight-mode packed` for the 27B.
+
+### CUDA-graph decode path — investigated and REVERTED (2026-12-02)
+
+**Goal (attempted):** capture the per-token decode forward as a CUDA graph and
+replay it per token (like upstream's `EXL3_GRAPHS`), gated behind
+`EXLLAMA_CUDA_GRAPH=1`, default off.
+
+**Finding:** with candle 0.11.1 this is not viable without a full static-
+workspace rewrite of the forward pass.
+
+- Every candle op allocates a fresh output tensor via `cuMemAllocAsync`
+  (`Candle-core` has no custom allocator, no `from_blob`, no in-place
+  `add_assign`). One decode step records ~300+ alloc nodes; there is also no
+  way to hold a fixed input/output protocol except re-patching the graph's
+  tensors per replay.
+- Plain `cuGraphInstantiate` (flag 0) fails at launch with
+  `CUDA_ERROR_INVALID_VALUE` ("invalid argument"): unfreed allocations cannot
+  be relaunched.
+- `CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH` (the only relevant flag;
+  upstream exllamav3 uses it) replays but frees and re-allocates the whole
+  workspace on every token. Measured on the RTX 5060 Ti (f16 2B model):
+  **1.44 tok/s vs 59.07 tok/s ungraphed — ~40x slower**. Packed models were
+  unaffected (they already stayed on the ungraphed path).
+- A/B of the dense-f16 graph path is impossible to "fix" without eliminating
+  the allocations (static workspace + kernel-launch capture, ferrum-style),
+  which is a significant rewrite of `src/gpu.rs` and is not justified by a
+  decode-step launch-count win when the ungraphed path is already fused.
+
+**Action:** the graph path (`GraphCtx`/`DecodeGraph`/`SendGraph`,
+`graph_forward`/`forward_token_graphed`/`try_capture_graph`,
+`graphs_enabled`, `EXLLAMA_CUDA_GRAPH`/`EXLLAMA_GRAPH_DEBUG`, and the three
+graph-specific tests) was removed on `main` (commit `0e2420f`). All models now
+run the proven ungraphed path. If retried, scope it as a dedicated
+static-workspace branch and gate it behind an env flag with an ungraphed
+fallback — do **not** reintroduce `AUTO_FREE_ON_LAUNCH` capture.
 
 ---
 
