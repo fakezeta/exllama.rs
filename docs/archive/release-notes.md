@@ -1,6 +1,15 @@
-# Release notes through v0.10.0
+# Release notes through v0.10.1
 
 Historical behavior and benchmark results. For current usage and limits, see the [README](../../README.md) and [improvement plan](../../IMPROVEMENT_PLAN.md).
+
+## v0.10.1
+
+- **Streaming GPU weight loading:** safetensors payloads are read on demand
+  and each weight is uploaded without keeping a full host copy of the model.
+  The packed trellises are unchanged. On the RTX 5060 Ti, peak host working
+  set fell by 74–79% on the two packed 2B models and 91% on the packed 27B.
+  All three preserved their 64-token greedy output. See the
+  [loading benchmarks](../../IMPROVEMENT_PLAN.md#streaming-gpu-weight-loading).
 
 ## v0.10.0
 

@@ -11,8 +11,10 @@
 //! Dequantization: unpack 256 codewords per 16x16 tile, decode each to fp16,
 //! then apply diag(suh) . H128 . W_hat . H128 . diag(svh).
 
-use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::json::Json;
@@ -588,49 +590,46 @@ pub(crate) fn codebook_lut_i8(cb: Codebook) -> (Vec<u32>, f32) {
 }
 
 #[cfg(feature = "gpu")]
-impl QuantLinear {
-    /// Hand the packed trellis to the device path without decoding it.
-    pub(crate) fn packed_upload(&self) -> Result<PackedUpload, String> {
-        let trellis = self
-            .trellis
-            .as_ref()
-            .ok_or_else(|| format!("{}: trellis already consumed", self.name))?;
-        if self.suh.len() != self.k || self.svh.len() != self.n {
-            return Err(format!(
-                "{}: sign vectors have lengths suh={} (want {}), svh={} (want {})",
-                self.name,
-                self.suh.len(),
-                self.k,
-                self.svh.len(),
-                self.n
-            ));
+impl PackedUpload {
+    fn from_shards(shards: &Shards, prefix: &str) -> Result<Self, String> {
+        let LinearLayout {
+            k,
+            n,
+            tiles_k,
+            tiles_n,
+            words_per_tile,
+            k_bits_int,
+            k_half,
+            cb,
+            expected_len,
+        } = parse_linear_layout(shards, prefix)?;
+        let name = format!("{prefix}.trellis");
+        let (file, tensor) = shards
+            .tensor(&name)
+            .ok_or_else(|| format!("missing {name}"))?;
+        if !matches!(tensor.dtype.as_str(), "I16" | "U16" | "F16") {
+            return Err(format!("{name}: cannot read trellis"));
         }
-        if !self.words_per_tile.is_multiple_of(2) {
-            return Err(format!(
-                "{}: odd trellis width {}",
-                self.name, self.words_per_tile
-            ));
+        if tensor.len / 2 < expected_len {
+            return Err(format!("{name}: trellis too short"));
         }
-        let words = trellis
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|p| ((p[1] as u32) << 16) | p[0] as u32)
-            .collect();
-        Ok(PackedUpload {
+        // Each adjacent pair of little-endian u16 words is one GPU u32.
+        // Read straight into the upload format, without a second trellis buffer.
+        let words = file.decode(&name, tensor.offset, expected_len / 2, u32::from_le_bytes)?;
+        Ok(Self {
             layout: PackedLayout {
-                k: self.k,
-                n: self.n,
-                tiles_k: self.tiles_k,
-                tiles_n: self.tiles_n,
-                words_per_tile: self.words_per_tile,
-                k_bits_int: self.k_bits_int,
-                k_half: self.k_half,
+                k,
+                n,
+                tiles_k,
+                tiles_n,
+                words_per_tile,
+                k_bits_int,
+                k_half,
             },
-            codebook: self.cb,
+            codebook: cb,
             words,
-            suh: self.suh.clone(),
-            svh: self.svh.clone(),
+            suh: read_signs(shards, prefix, "suh", "su", k)?,
+            svh: read_signs(shards, prefix, "svh", "sv", n)?,
         })
     }
 }
@@ -699,30 +698,79 @@ pub(crate) fn packed_dot_host_impl(
 struct RawTensor {
     dtype: String,
     shape: Vec<usize>,
-    offset: usize, // absolute byte offset in the loaded file bytes
+    offset: usize, // absolute byte offset in the shard
     len: usize,    // number of bytes
 }
 
+enum TensorSource {
+    File {
+        path: PathBuf,
+        file: RefCell<File>,
+    },
+    #[cfg(test)]
+    Memory(Vec<u8>),
+}
+
 struct SafeFile {
-    bytes: Vec<u8>,
+    source: TensorSource,
     tensors: HashMap<String, RawTensor>,
+}
+
+impl SafeFile {
+    /// Decode into the final host representation using a fixed-size read buffer.
+    fn decode<T, const N: usize>(
+        &self,
+        name: &str,
+        offset: usize,
+        count: usize,
+        decode: impl Fn([u8; N]) -> T,
+    ) -> Result<Vec<T>, String> {
+        let mut out = Vec::with_capacity(count);
+        match &self.source {
+            TensorSource::File { path, file } => {
+                let mut file = file.borrow_mut();
+                let error = |e| format!("read {} tensor {name}: {e}", path.display());
+                file.seek(SeekFrom::Start(offset as u64)).map_err(error)?;
+                let mut buf = [0u8; 64 * 1024];
+                while out.len() < count {
+                    let n = (count - out.len()).min(buf.len() / N) * N;
+                    file.read_exact(&mut buf[..n]).map_err(error)?;
+                    out.extend(buf[..n].as_chunks::<N>().0.iter().map(|b| decode(*b)));
+                }
+            }
+            #[cfg(test)]
+            TensorSource::Memory(bytes) => out.extend(
+                bytes[offset..offset + count * N]
+                    .as_chunks::<N>()
+                    .0
+                    .iter()
+                    .map(|b| decode(*b)),
+            ),
+        }
+        Ok(out)
+    }
 }
 
 fn read_safetensors(path: &Path) -> Result<SafeFile, String> {
     let display = path.display();
-    let bytes = fs::read(path).map_err(|e| format!("read {}: {}", display, e))?;
-    if bytes.len() < 8 {
-        return Err(format!("{}: too short", display));
+    let error = |e| format!("read {display}: {e}");
+    let mut file = File::open(path).map_err(error)?;
+    let file_len = file.metadata().map_err(error)?.len();
+    if file_len < 8 {
+        return Err(format!("{display}: too short"));
     }
-    let hlen_u64 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-    let hlen = usize::try_from(hlen_u64)
-        .map_err(|_| format!("{}: bad header length {}", display, hlen_u64))?;
-    // `bytes.len() >= 8` was checked above, so this subtraction cannot underflow.
-    if hlen == 0 || hlen > bytes.len() - 8 {
-        return Err(format!("{}: bad header length {}", display, hlen));
+    let mut length_bytes = [0; 8];
+    file.read_exact(&mut length_bytes).map_err(error)?;
+    let hlen_u64 = u64::from_le_bytes(length_bytes);
+    // Safetensors caps headers at 100 MB. Check before allocating from disk metadata.
+    if hlen_u64 == 0 || hlen_u64 > 100_000_000 || hlen_u64 > file_len - 8 {
+        return Err(format!("{display}: bad header length {hlen_u64}"));
     }
-    let header_str = std::str::from_utf8(&bytes[8..8 + hlen])
-        .map_err(|e| format!("{}: bad header utf8: {}", display, e))?;
+    let hlen = hlen_u64 as usize;
+    let mut header_bytes = vec![0; hlen];
+    file.read_exact(&mut header_bytes).map_err(error)?;
+    let header_str = std::str::from_utf8(&header_bytes)
+        .map_err(|e| format!("{display}: bad header utf8: {e}"))?;
     let header = crate::json::parse(header_str)
         .map_err(|e| format!("{}: bad header json: {}", display, e))?;
 
@@ -783,7 +831,7 @@ fn read_safetensors(path: &Path) -> Result<SafeFile, String> {
             let end = data_start
                 .checked_add(off1)
                 .ok_or_else(|| format!("{}: tensor {} offset overflow", display, name))?;
-            if end > bytes.len() {
+            if end as u64 > file_len {
                 return Err(format!("{}: tensor {} out of bounds", display, name));
             }
             tensors.insert(
@@ -797,96 +845,13 @@ fn read_safetensors(path: &Path) -> Result<SafeFile, String> {
             );
         }
     }
-    Ok(SafeFile { bytes, tensors })
-}
-
-/// Read a raw tensor as f32 (supports F16, F32, I16, I32).
-fn read_f32(sf: &SafeFile, name: &str) -> Option<Vec<f32>> {
-    let t = sf.tensors.get(name)?;
-    let n = t.len / dtype_size(&t.dtype)?;
-    let mut out = Vec::with_capacity(n);
-    let b = &sf.bytes[t.offset..t.offset + t.len];
-    match t.dtype.as_str() {
-        "F16" => {
-            for c in b.as_chunks::<2>().0 {
-                out.push(half_to_f32(u16::from_le_bytes([c[0], c[1]])));
-            }
-        }
-        "F32" => {
-            for c in b.as_chunks::<4>().0 {
-                out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
-            }
-        }
-        "I16" => {
-            for c in b.as_chunks::<2>().0 {
-                out.push(i16::from_le_bytes([c[0], c[1]]) as f32);
-            }
-        }
-        "I32" => {
-            for c in b.as_chunks::<4>().0 {
-                out.push(i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32);
-            }
-        }
-        "BF16" => {
-            // bfloat16 is the top 16 bits of an f32.
-            for c in b.as_chunks::<2>().0 {
-                let bits = (u16::from_le_bytes([c[0], c[1]]) as u32) << 16;
-                out.push(f32::from_bits(bits));
-            }
-        }
-        _ => return None,
-    }
-    Some(out)
-}
-
-/// Read a raw tensor as u16 (for trellis / packed sign tensors).
-fn read_u16(sf: &SafeFile, name: &str) -> Option<Vec<u16>> {
-    let t = sf.tensors.get(name)?;
-    if t.dtype != "I16" && t.dtype != "U16" && t.dtype != "F16" {
-        return None;
-    }
-    let b = &sf.bytes[t.offset..t.offset + t.len];
-    Some(
-        b.as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect(),
-    )
-}
-
-/// Read a raw tensor as fp16 bit patterns without staging an f32 copy.
-/// Handles F16 (native), BF16 (top 16 bits of f32) and F32 storage.
-fn read_f16_bits(sf: &SafeFile, name: &str) -> Option<Vec<u16>> {
-    let t = sf.tensors.get(name)?;
-    let b = &sf.bytes[t.offset..t.offset + t.len];
-    match t.dtype.as_str() {
-        "F16" => Some(
-            b.as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect(),
-        ),
-        "BF16" => Some(
-            b.as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| {
-                    let bits = (u16::from_le_bytes([c[0], c[1]]) as u32) << 16;
-                    f32_to_half(f32::from_bits(bits))
-                })
-                .collect(),
-        ),
-        "F32" => Some(
-            b.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32_to_half(f32::from_le_bytes([c[0], c[1], c[2], c[3]])))
-                .collect(),
-        ),
-        _ => None,
-    }
+    Ok(SafeFile {
+        source: TensorSource::File {
+            path: path.to_path_buf(),
+            file: RefCell::new(file),
+        },
+        tensors,
+    })
 }
 
 fn dtype_size(dtype: &str) -> Option<usize> {
@@ -903,15 +868,14 @@ fn dtype_size(dtype: &str) -> Option<usize> {
 // Sharded model loading
 // ---------------------------------------------------------------------------
 
-/// Result of loading all safetensors shards: a map from tensor name to the
-/// SafeFile holding it.
+/// Open shards and tensor locations; only the headers are indexed up front.
 struct Shards {
     files: Vec<SafeFile>,
     /// name -> index into `files`
     map: HashMap<String, usize>,
 }
 
-fn load_all_shards(dir: &Path) -> Result<Shards, String> {
+fn index_shards(dir: &Path) -> Result<Shards, String> {
     let mut files = Vec::new();
     let mut map = HashMap::new();
 
@@ -972,58 +936,43 @@ impl Shards {
     fn has(&self, name: &str) -> bool {
         self.map.contains_key(name)
     }
-    fn f32(&self, name: &str) -> Option<Vec<f32>> {
-        let i = *self.map.get(name)?;
-        read_f32(&self.files[i], name)
-    }
-    fn u16(&self, name: &str) -> Option<Vec<u16>> {
-        let i = *self.map.get(name)?;
-        read_u16(&self.files[i], name)
-    }
-    fn shape(&self, name: &str) -> Option<Vec<usize>> {
-        let i = *self.map.get(name)?;
-        Some(self.files[i].tensors.get(name)?.shape.clone())
-    }
-    fn dtype(&self, name: &str) -> Option<&str> {
-        let i = *self.map.get(name)?;
-        Some(self.files[i].tensors.get(name)?.dtype.as_str())
+    fn tensor(&self, name: &str) -> Option<(&SafeFile, &RawTensor)> {
+        let file = &self.files[*self.map.get(name)?];
+        Some((file, file.tensors.get(name)?))
     }
 
-    /// Release raw byte ranges that are no longer needed (quantized trellises
-    /// have already been copied into `QuantLinear`s by this point), keeping
-    /// only the tensors named in `keep`. Offsets of the retained tensors are
-    /// rewritten to the compacted buffer.
-    fn compact_to(&mut self, keep: &HashSet<String>) {
-        for sf in &mut self.files {
-            let ranges: Vec<(usize, usize)> = sf
-                .tensors
-                .iter()
-                .filter(|(name, _)| keep.contains(*name))
-                .map(|(_, t)| (t.offset, t.offset + t.len))
-                .collect();
-            if ranges.is_empty() {
-                sf.bytes.clear();
-                sf.tensors.clear();
-                continue;
-            }
-            let lo = ranges.iter().map(|r| r.0).min().unwrap();
-            let hi = ranges.iter().map(|r| r.1).max().unwrap();
-            if lo > 0 {
-                sf.bytes.drain(..lo);
-            }
-            sf.bytes.truncate(hi - lo);
-            sf.tensors.retain(|name, _| keep.contains(name));
-            // Only retained tensors have offsets >= lo.
-            for t in sf.tensors.values_mut() {
-                t.offset -= lo;
-            }
+    fn f32(&self, name: &str) -> Result<Option<Vec<f32>>, String> {
+        let Some((file, t)) = self.tensor(name) else {
+            return Ok(None);
+        };
+        let values = match t.dtype.as_str() {
+            "F16" => file.decode(name, t.offset, t.len / 2, |b| {
+                half_to_f32(u16::from_le_bytes(b))
+            }),
+            "BF16" => file.decode(name, t.offset, t.len / 2, |b| {
+                f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16)
+            }),
+            "F32" => file.decode(name, t.offset, t.len / 4, f32::from_le_bytes),
+            "I16" => file.decode(name, t.offset, t.len / 2, |b| i16::from_le_bytes(b) as f32),
+            "I32" => file.decode(name, t.offset, t.len / 4, |b| i32::from_le_bytes(b) as f32),
+            _ => return Ok(None),
+        }?;
+        Ok(Some(values))
+    }
+
+    fn u16(&self, name: &str) -> Result<Option<Vec<u16>>, String> {
+        let Some((file, t)) = self.tensor(name) else {
+            return Ok(None);
+        };
+        if !matches!(t.dtype.as_str(), "I16" | "U16" | "F16") {
+            return Ok(None);
         }
-        self.map.clear();
-        for (i, sf) in self.files.iter().enumerate() {
-            for name in sf.tensors.keys() {
-                self.map.insert(name.clone(), i);
-            }
-        }
+        file.decode(name, t.offset, t.len / 2, u16::from_le_bytes)
+            .map(Some)
+    }
+
+    fn shape(&self, name: &str) -> Option<&[usize]> {
+        self.tensor(name).map(|(_, t)| t.shape.as_slice())
     }
 }
 
@@ -1143,7 +1092,7 @@ fn dequant_linear(shards: &Shards, prefix: &str) -> Result<(Matrix, Option<Vec<f
         expected_len,
     } = parse_linear_layout(shards, prefix)?;
     let packed = shards
-        .u16(&trellis_name)
+        .u16(&trellis_name)?
         .ok_or_else(|| format!("{}: cannot read trellis", trellis_name))?;
     if packed.len() < expected_len {
         return Err(format!("{}: trellis too short", trellis_name));
@@ -1205,7 +1154,7 @@ fn dequant_linear(shards: &Shards, prefix: &str) -> Result<(Matrix, Option<Vec<f
 
     // Optional bias, added by the forward pass.
     let bias = shards
-        .f32(&format!("{}.bias", prefix))
+        .f32(&format!("{}.bias", prefix))?
         .filter(|b| b.len() == n);
 
     Ok((Matrix::from_vec(n, k, w), bias))
@@ -1366,7 +1315,7 @@ impl QuantLinear {
             expected_len,
         } = parse_linear_layout(shards, prefix)?;
         let mut trellis = shards
-            .u16(&trellis_name)
+            .u16(&trellis_name)?
             .ok_or_else(|| format!("{}: cannot read trellis", trellis_name))?;
         if trellis.len() < expected_len {
             return Err(format!("{}: trellis too short", trellis_name));
@@ -1691,11 +1640,11 @@ fn read_signs(
     legacy: &str,
     expected_len: usize,
 ) -> Result<Vec<f32>, String> {
-    let v = match shards.f32(&format!("{}.{}", prefix, f16)) {
+    let v = match shards.f32(&format!("{}.{}", prefix, f16))? {
         Some(v) => v,
         None => {
             let packed = shards
-                .u16(&format!("{}.{}", prefix, legacy))
+                .u16(&format!("{}.{}", prefix, legacy))?
                 .ok_or_else(|| format!("{}: missing {} and {}", prefix, f16, legacy))?;
             let mut v = Vec::with_capacity(packed.len() * 16);
             for &w in &packed {
@@ -1722,65 +1671,62 @@ fn read_signs(
 // Model-level loading
 // ---------------------------------------------------------------------------
 
-/// A fully loaded EXL3 model: config, plain weight matrices, quantized linears,
-/// and 1-D vectors (norm weights, biases, etc.).
-/// Read a 2-D tensor as an fp16 matrix without staging a full f32 copy when
-/// the on-disk dtype is already F16 (the common case for embeddings).
-fn read_f16_matrix(shards: &Shards, name: &str) -> Option<F16Matrix> {
-    let shape = shards.shape(name)?;
-    if shape.len() != 2 {
-        return None;
-    }
-    let (rows, cols) = (shape[0], shape[1]);
-    let len = rows.checked_mul(cols)?;
-    let data = if shards.dtype(name) == Some("F16") {
-        let v = shards.u16(name)?;
-        if v.len() != len {
-            return None;
-        }
-        v
-    } else {
-        // Non-native dtype (e.g. BF16 embeddings): convert straight from
-        // raw bits to fp16 instead of staging a full f32 copy (5+ GB for a
-        // large embedding).
-        let i = *shards.map.get(name)?;
-        let v = read_f16_bits(&shards.files[i], name)?;
-        if v.len() != len {
-            return None;
-        }
-        v
+/// Read an embedding table directly to FP16, without staging an F32 copy.
+fn read_f16_matrix(shards: &Shards, name: &str) -> Result<Option<F16Matrix>, String> {
+    let Some((file, t)) = shards.tensor(name) else {
+        return Ok(None);
     };
-    Some(F16Matrix { rows, cols, data })
+    let &[rows, cols] = t.shape.as_slice() else {
+        return Ok(None);
+    };
+    let data = match t.dtype.as_str() {
+        "F16" => file.decode(name, t.offset, t.len / 2, u16::from_le_bytes),
+        "BF16" => file.decode(name, t.offset, t.len / 2, |b| {
+            f32_to_half(f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16))
+        }),
+        "F32" => file.decode(name, t.offset, t.len / 4, |b| {
+            f32_to_half(f32::from_le_bytes(b))
+        }),
+        _ => return Ok(None),
+    }?;
+    Ok((rows.checked_mul(cols) == Some(data.len())).then_some(F16Matrix { rows, cols, data }))
 }
 
-pub struct Exl3Model {
-    pub config: Json,
-    /// Tensor prefix detected from the shards (`model.` or
-    /// `model.language_model.`). Kept here so `Model` does not have to
-    /// re-detect it from loaded tensors — the embedding may live in
-    /// `embeddings_f16` rather than `weights` for untied models.
-    pub prefix: String,
-    /// Plain (unquantized) 2-D tensors in `(out_features, in_features)` layout.
+#[derive(Default)]
+pub(crate) struct HostWeights {
     pub weights: HashMap<String, Matrix>,
-    /// Embedding tables stored as fp16 (2 bytes/weight), decoded per row on
-    /// lookup. All plain embeddings live here (tied and untied); for tied
-    /// checkpoints the same table is the lm_head and `Model::linear` uses the
-    /// threaded `matmul_f16` on it instead of allocating an f32 matrix.
     pub embeddings_f16: HashMap<String, F16Matrix>,
-    /// Quantized linears, kept packed. Matmul dequantizes on the fly.
     pub linears: HashMap<String, QuantLinear>,
-    /// 1-D tensors (norm weights, biases, A_log, dt_bias, ...).
     pub vectors: HashMap<String, Vec<f32>>,
 }
 
-impl Exl3Model {
-    /// `path` may be a directory containing the model files or a path to one
-    /// of the safetensors shards.
-    /// `weight_mode`: "f32" decode to an f32 W_hat cache (fast, ~4x disk),
-    /// "f16" decode to fp16 (fast-ish, ~2x disk), "packed" keep on-disk form
-    /// and decode per matmul (lowest RAM, much slower).
-    pub fn load(path: &str, weight_mode: &str) -> Result<Exl3Model, String> {
-        let load_start = std::time::Instant::now();
+pub(crate) enum LoadedWeight {
+    Matrix(Matrix),
+    Embedding(F16Matrix),
+    Linear(QuantLinear),
+    #[cfg(feature = "gpu")]
+    Packed(PackedUpload),
+    Vector(Vec<f32>),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum LoadMode {
+    F32,
+    F16,
+    Packed,
+    #[cfg(feature = "gpu")]
+    GpuPacked,
+}
+
+pub(crate) struct Checkpoint {
+    pub config: Json,
+    pub prefix: &'static str,
+    shards: Shards,
+}
+
+impl Checkpoint {
+    /// Accept a checkpoint directory or a path to one of its shards.
+    pub(crate) fn open(path: &str) -> Result<Self, String> {
         let p = Path::new(path);
         let dir = if p.is_dir() {
             p.to_path_buf()
@@ -1795,7 +1741,7 @@ impl Exl3Model {
         let config = crate::json::parse(&config_str)
             .map_err(|e| format!("parse {}: {}", config_path.display(), e))?;
 
-        let mut shards = load_all_shards(&dir)?;
+        let shards = index_shards(&dir)?;
 
         // Detect tensor prefix: multimodal checkpoints nest the text model
         // under `model.language_model.`, text-only ones use `model.`.
@@ -1807,202 +1753,251 @@ impl Exl3Model {
             "model."
         };
 
-        let mut weights: HashMap<String, Matrix> = HashMap::new();
-        let mut embeddings_f16: HashMap<String, F16Matrix> = HashMap::new();
-        let mut linears: HashMap<String, QuantLinear> = HashMap::new();
-        let mut vectors: HashMap<String, Vec<f32>> = HashMap::new();
+        Ok(Self {
+            config,
+            prefix,
+            shards,
+        })
+    }
 
-        // Collect all distinct base names from the shards. The Vec keeps the
-        // load order stable while the HashSet makes dedupe linear.
-        let mut base_names: Vec<String> = Vec::new();
-        let mut seen_bases: HashSet<String> = HashSet::new();
-        for name in shards.map.keys() {
-            if let Some(base) = name.strip_suffix(".trellis") {
-                let base = base.to_string();
-                if seen_bases.insert(base.clone()) {
-                    base_names.push(base);
+    pub(crate) fn load_host(&self, weight_mode: &str) -> Result<HostWeights, String> {
+        let mode = match weight_mode {
+            "f32" => LoadMode::F32,
+            "f16" => LoadMode::F16,
+            "packed" => LoadMode::Packed,
+            other => return Err(format!("unknown weight mode '{other}'")),
+        };
+        let mut host = HostWeights::default();
+        self.stream_weights(mode, |name, weight| {
+            match weight {
+                LoadedWeight::Matrix(m) => {
+                    host.weights.insert(name, m);
                 }
+                LoadedWeight::Embedding(e) => {
+                    host.embeddings_f16.insert(name, e);
+                }
+                LoadedWeight::Linear(l) => {
+                    host.linears.insert(name, l);
+                }
+                LoadedWeight::Vector(v) => {
+                    host.vectors.insert(name, v);
+                }
+                #[cfg(feature = "gpu")]
+                LoadedWeight::Packed(_) => unreachable!("host does not request GPU-packed weights"),
             }
-        }
+            Ok(())
+        })?;
+        Ok(host)
+    }
 
-        // Keep quantized linears packed (skip the vision tower). Matmul will
-        // dequantize tiles on demand instead of allocating f32 weight matrices.
-        let total_linears = base_names
-            .iter()
-            .filter(|b| !b.starts_with("model.visual."))
-            .count();
+    fn load_linear(&self, base: &str, mode: LoadMode) -> Result<LoadedWeight, String> {
+        #[cfg(feature = "gpu")]
+        if matches!(mode, LoadMode::GpuPacked) {
+            return PackedUpload::from_shards(&self.shards, base).map(LoadedWeight::Packed);
+        }
+        let mut ql = QuantLinear::from_shards(&self.shards, base)?;
+        match mode {
+            LoadMode::F32 => ql.build_decode_cache_f32()?,
+            LoadMode::F16 => ql.build_decode_cache()?,
+            _ => {}
+        }
+        Ok(LoadedWeight::Linear(ql))
+    }
+
+    /// Produce one weight at a time. The sink runs before the next payload is
+    /// read, so the GPU sink can upload and release each host buffer promptly.
+    pub(crate) fn stream_weights(
+        &self,
+        mode: LoadMode,
+        mut sink: impl FnMut(String, LoadedWeight) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let start = std::time::Instant::now();
+        let shards = &self.shards;
+        let preferred = format!("{}embed_tokens.weight", self.prefix);
+        let embed_name = if shards.has(&preferred) {
+            &preferred
+        } else {
+            "model.embed_tokens.weight"
+        };
+        let mut has_embedding = false;
+
+        // Read tensors in physical order (a linear's scales can live elsewhere).
+        let mut names: Vec<_> = shards.map.iter().collect();
+        names.sort_unstable_by_key(|&(name, &i)| (i, shards.files[i].tensors[name].offset, name));
         eprintln!(
-            "[load] Loading {} quantized linears (weight_mode={})...",
-            total_linears, weight_mode
+            "[load] Reading weights from {} shards...",
+            shards.files.len()
         );
-        let mut n_linears = 0usize;
-        for base in &base_names {
-            if base.starts_with("model.visual.") {
+        let mut loaded = 0usize;
+        for (name, _) in names {
+            if name.starts_with("model.visual.") {
                 continue;
             }
-            let mut ql = QuantLinear::from_shards(&shards, base)?;
-            match weight_mode {
-                "f32" => ql.build_decode_cache_f32()?,
-                "f16" => ql.build_decode_cache()?,
-                "packed" => {} // decode on every matmul
-                other => return Err(format!("unknown weight mode '{}'", other)),
-            }
-            // Quantized biases are read once by the plain-tensor loop below
-            // (forward currently ignores them).
-            linears.insert(base.clone(), ql);
-            n_linears += 1;
-            if n_linears.is_multiple_of(16) || n_linears == total_linears {
+            let (key, weight) = if let Some(base) = name.strip_suffix(".trellis") {
+                (base.to_string(), self.load_linear(base, mode)?)
+            } else if [".suh", ".svh", ".su", ".sv", ".mcg", ".mul1"]
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
+            {
+                continue;
+            } else if name == embed_name {
+                let Some(emb) = read_f16_matrix(shards, name)? else {
+                    continue;
+                };
+                has_embedding = true;
+                (name.clone(), LoadedWeight::Embedding(emb))
+            } else {
+                let Some(v) = shards.f32(name)? else { continue };
+                let weight = match shards.shape(name) {
+                    Some(&[rows, cols])
+                        if !name.ends_with(".bias") && rows.checked_mul(cols) == Some(v.len()) =>
+                    {
+                        has_embedding |= name == "model.embed_tokens.weight";
+                        LoadedWeight::Matrix(Matrix::from_vec(rows, cols, v))
+                    }
+                    _ => LoadedWeight::Vector(v),
+                };
+                (name.clone(), weight)
+            };
+            sink(key, weight)?;
+            loaded += 1;
+            if loaded.is_multiple_of(64) {
                 eprintln!(
-                    "[load]   linears {}/{}  ({:.1}s)",
-                    n_linears,
-                    total_linears,
-                    load_start.elapsed().as_secs_f64()
+                    "[load]   {loaded} weights ({:.1}s)",
+                    start.elapsed().as_secs_f64()
                 );
             }
         }
+        if !has_embedding {
+            return Err(format!("missing embedding tensor {preferred}"));
+        }
         eprintln!(
-            "[load] Linears done in {:.1}s ({} tensors total in shards)",
-            load_start.elapsed().as_secs_f64(),
-            shards.map.len()
-        );
-
-        // The quantized trellises have been copied into `QuantLinear`s now;
-        // release their raw file bytes before decoding plain tensors.
-        // Snapshot the names before compaction: the `keep` filter below drops
-        // exactly the suffixes excluded by the plain-tensor loop, so this list
-        // stays valid even though `shards.map` is rebuilt without them.
-        let all_names: Vec<String> = shards.map.keys().cloned().collect();
-        let keep: HashSet<String> = all_names
-            .iter()
-            .filter(|name| {
-                !name.ends_with(".trellis")
-                    && !name.ends_with(".suh")
-                    && !name.ends_with(".svh")
-                    && !name.ends_with(".su")
-                    && !name.ends_with(".sv")
-                    && !name.ends_with(".mcg")
-                    && !name.ends_with(".mul1")
-                    && !name.starts_with("model.visual.")
-            })
-            .cloned()
-            .collect();
-        shards.compact_to(&keep);
-
-        // Every plain embedding table is stored as fp16 and decoded per row
-        // (or by the threaded f16 lm_head matmul for tied models), so even
-        // tied checkpoints avoid the full f32 vocab x hidden allocation.
-        let embed_name = {
-            let preferred = format!("{}embed_tokens.weight", prefix);
-            if shards.has(&preferred) {
-                Some(preferred)
-            } else if shards.has("model.embed_tokens.weight") {
-                Some("model.embed_tokens.weight".to_string())
-            } else {
-                None
-            }
-        };
-        let tie_embeddings = config
-            .get("tie_word_embeddings")
-            .or_else(|| {
-                config
-                    .get("text_config")
-                    .and_then(|t| t.get("tie_word_embeddings"))
-            })
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        // Plain (unquantized) tensors: embeddings, lm_head, 1-D vectors.
-        for name in &all_names {
-            // Skip quantized internals and vision tensors.
-            if name.ends_with(".trellis")
-                || name.ends_with(".suh")
-                || name.ends_with(".svh")
-                || name.ends_with(".su")
-                || name.ends_with(".sv")
-                || name.ends_with(".mcg")
-                || name.ends_with(".mul1")
-                || name.starts_with("model.visual.")
-            {
-                continue;
-            }
-            // Loaded directly as fp16 below (no f32 staging buffer).
-            if embed_name.as_deref() == Some(name.as_str()) {
-                continue;
-            }
-            // Already dequantized.
-            if weights.contains_key(name) {
-                continue;
-            }
-            let shape = match shards.shape(name) {
-                Some(s) => s,
-                None => continue,
-            };
-            // Decode each plain tensor exactly once. Calling `shards.f32`
-            // twice here used to store every 2-D tensor (including the huge
-            // embedding matrix) once in `vectors` and once in `weights`.
-            let Some(v) = shards.f32(name) else {
-                continue;
-            };
-            let is_matrix = shape.len() == 2 && !name.ends_with(".bias");
-            let expected_len = if is_matrix {
-                shape[0].checked_mul(shape[1])
-            } else {
-                None
-            };
-            if expected_len == Some(v.len()) {
-                // Any plain 2-D tensor is a linear weight: embeddings,
-                // lm_head, in_proj_a / in_proj_b (16 x hidden), q/k/v
-                // projections that were left unquantized, etc.
-                weights.insert(name.clone(), Matrix::from_vec(shape[0], shape[1], v));
-            } else {
-                // 1-D tensors (norms, biases, A_log, dt_bias, conv1d, ...).
-                // A shape/length mismatch falls back to a flat vector rather
-                // than silently dropping the tensor.
-                vectors.insert(name.clone(), v);
-            }
-        }
-
-        if let Some(name) = &embed_name {
-            if let Some(emb) = read_f16_matrix(&shards, name) {
-                embeddings_f16.insert(name.clone(), emb);
-            }
-        }
-
-        // Sanity: embedding must exist under one of the two possible prefixes.
-        let embed = format!("{}embed_tokens.weight", prefix);
-        if !weights.contains_key(&embed)
-            && !weights.contains_key("model.embed_tokens.weight")
-            && !embeddings_f16.contains_key(&embed)
-            && !embeddings_f16.contains_key("model.embed_tokens.weight")
-        {
-            return Err(format!("missing embedding tensor {}", embed));
-        }
-
-        eprintln!(
-            "[load] Model loaded in {:.1}s ({} linears, {} matrices, {} vectors, tie_word_embeddings={}{})",
-            load_start.elapsed().as_secs_f64(),
-            linears.len(),
-            weights.len(),
-            vectors.len(),
-            tie_embeddings,
+            "[load] Model loaded in {:.1}s ({} weights{})",
+            start.elapsed().as_secs_f64(),
+            loaded,
             rss_mib()
-                .map(|m| format!(", rss={:.0} MiB", m))
+                .map(|m| format!(", rss={m:.0} MiB"))
                 .unwrap_or_default()
         );
-        Ok(Exl3Model {
-            config,
-            prefix: prefix.to_string(),
-            weights,
-            embeddings_f16,
-            linears,
-            vectors,
-        })
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streams_split_shard_weights_before_reading_later_payloads() {
+        use std::io::Write;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        fn write_shard(path: &Path, header: &str, data: &[u8]) {
+            let mut file = File::create(path).unwrap();
+            file.write_all(&(header.len() as u64).to_le_bytes())
+                .unwrap();
+            file.write_all(header.as_bytes()).unwrap();
+            file.write_all(data).unwrap();
+        }
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("exllama-shards-{}-{nonce}", std::process::id())),
+        );
+        fs::create_dir(&dir.0).unwrap();
+        fs::write(dir.0.join("config.json"), "{}").unwrap();
+
+        let first = dir.0.join("model-00001-of-00002.safetensors");
+        let second = dir.0.join("model-00002-of-00002.safetensors");
+        let mut trellis = vec![0; 8 * 40 * 128 * 2]; // Larger than the reader's scratch buffer.
+        trellis[..4].copy_from_slice(&0x1234_abcd_u32.to_le_bytes());
+        let len = trellis.len();
+        trellis[len - 4..].copy_from_slice(&0xa987_6543_u32.to_le_bytes());
+        write_shard(
+            &first,
+            r#"{"lm_head.trellis":{"dtype":"I16","shape":[8,40,128],"data_offsets":[0,81920]}}"#,
+            &trellis,
+        );
+        let mut plain: Vec<u8> = [0x3f80u16, 0x4000]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        plain.extend(
+            [0x3c00u16; 128 + 640]
+                .into_iter()
+                .flat_map(u16::to_le_bytes),
+        );
+        let header = r#"{
+            "model.language_model.embed_tokens.weight":{"dtype":"BF16","shape":[1,2],"data_offsets":[0,4]},
+            "lm_head.suh":{"dtype":"F16","shape":[128],"data_offsets":[4,260]},
+            "lm_head.svh":{"dtype":"F16","shape":[640],"data_offsets":[260,1540]},
+            "model.visual.ignored":{"dtype":"F16","shape":[1],"data_offsets":[1540,1542]},
+            "model.language_model.norm.weight":{"dtype":"F32","shape":[1],"data_offsets":[1542,1546]}
+        }"#;
+        plain.extend(0x3c00u16.to_le_bytes());
+        plain.extend(0.5f32.to_le_bytes());
+        write_shard(&second, header, &plain);
+
+        let checkpoint = Checkpoint::open(dir.0.to_str().unwrap()).unwrap();
+        assert_eq!(checkpoint.prefix, "model.language_model.");
+        let host = checkpoint.load_host("packed").unwrap();
+        let head = &host.linears["lm_head"];
+        assert_eq!((head.k, head.n), (128, 640));
+        assert_eq!(head.svh, vec![1.0; 640]);
+        assert_eq!(
+            host.embeddings_f16["model.language_model.embed_tokens.weight"].data,
+            [0x3c00, 0x4000]
+        );
+        assert_eq!(host.vectors.len(), 1);
+        assert_eq!(host.vectors["model.language_model.norm.weight"], [0.5]);
+
+        #[cfg(feature = "gpu")]
+        {
+            let mut packed = 0;
+            checkpoint
+                .stream_weights(LoadMode::GpuPacked, |name, weight| {
+                    if let LoadedWeight::Packed(up) = weight {
+                        assert_eq!(name, "lm_head");
+                        assert_eq!(up.words.len(), len / 4);
+                        assert_eq!(up.words[0], 0x1234_abcd);
+                        assert_eq!(up.words[len / 4 - 1], 0xa987_6543);
+                        assert_eq!(up.suh, vec![1.0; 128]);
+                        packed += 1;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(packed, 1);
+        }
+
+        // Truncate the last tensor after indexing the headers. The loader must
+        // deliver earlier weights to the sink before reporting the later I/O error.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&second)
+            .unwrap()
+            .set_len((8 + header.len() + plain.len() - 1) as u64)
+            .unwrap();
+        let mut loaded = Vec::new();
+        let err = checkpoint
+            .stream_weights(LoadMode::Packed, |name, _| {
+                loaded.push(name);
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(
+            loaded,
+            ["lm_head", "model.language_model.embed_tokens.weight"]
+        );
+        assert!(err.contains("model.language_model.norm.weight"), "{err}");
+    }
 
     #[test]
     fn codebook_decode_matches_reference() {
@@ -2197,42 +2192,6 @@ mod tests {
     }
 
     #[test]
-    fn shard_compaction_keeps_only_requested_bytes() {
-        let mut sf = SafeFile {
-            bytes: vec![0u8; 100],
-            tensors: HashMap::new(),
-        };
-        sf.tensors.insert(
-            "keep".into(),
-            RawTensor {
-                dtype: "F16".into(),
-                shape: vec![2],
-                offset: 60,
-                len: 20,
-            },
-        );
-        sf.tensors.insert(
-            "drop".into(),
-            RawTensor {
-                dtype: "F16".into(),
-                shape: vec![2],
-                offset: 0,
-                len: 50,
-            },
-        );
-        let mut shards = Shards {
-            files: vec![sf],
-            map: HashMap::new(),
-        };
-        shards.map.insert("keep".into(), 0);
-        shards.map.insert("drop".into(), 0);
-        shards.compact_to(&HashSet::from(["keep".to_string()]));
-        assert_eq!(shards.map.len(), 1);
-        assert_eq!(shards.files[0].tensors["keep"].offset, 0);
-        assert_eq!(shards.files[0].bytes.len(), 20);
-    }
-
-    #[test]
     fn bitrate_detection_integer_and_half() {
         // Integer bitrates: 16*K words, not half.
         for k in 1..=8 {
@@ -2299,7 +2258,7 @@ mod real_model_tests {
             );
         }
         let sf = SafeFile {
-            bytes: chunk,
+            source: TensorSource::Memory(chunk),
             tensors,
         };
         let shards = Shards {
@@ -2556,7 +2515,10 @@ mod synthetic_tests {
 
         let map = tensors.keys().map(|name| (name.clone(), 0usize)).collect();
         Shards {
-            files: vec![SafeFile { bytes, tensors }],
+            files: vec![SafeFile {
+                source: TensorSource::Memory(bytes),
+                tensors,
+            }],
             map,
         }
     }
@@ -2616,7 +2578,7 @@ mod synthetic_tests {
         let shards = synthetic_shards(cb, half);
         let (w, _) = dequant_linear(&shards, "synthetic").unwrap();
         let ql = QuantLinear::from_shards(&shards, "synthetic").unwrap();
-        let up = ql.packed_upload().unwrap();
+        let up = PackedUpload::from_shards(&shards, "synthetic").unwrap();
         let lut = codebook_lut_f32(up.codebook);
         let x: Vec<f32> = (0..ql.k)
             .map(|i| ((i % 17) as f32) * 0.031 - 0.25)
@@ -2754,8 +2716,11 @@ mod synthetic_tests {
     /// end of the byte buffer so all other tensors keep their offsets).
     fn with_sign_len(shards: &mut Shards, name: &str, len: usize) {
         let sf = &mut shards.files[0];
-        let offset = sf.bytes.len();
-        sf.bytes.resize(offset + len * 2, 0);
+        let TensorSource::Memory(bytes) = &mut sf.source else {
+            unreachable!()
+        };
+        let offset = bytes.len();
+        bytes.resize(offset + len * 2, 0);
         let t = sf.tensors.get_mut(name).unwrap();
         t.offset = offset;
         t.len = len * 2;

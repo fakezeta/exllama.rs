@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use crate::exl3::{f32_to_half, half_f32, matmul_f16, Exl3Model, QuantLinear};
+use crate::exl3::{f32_to_half, half_f32, matmul_f16, Checkpoint, QuantLinear};
 #[cfg(feature = "gpu")]
 use crate::gpu::{GpuRunner, GpuSnapshot, GpuWeights};
 use crate::json::Json;
@@ -278,16 +278,8 @@ impl Model {
         if context_size == 0 {
             return Err("context_size must be > 0".into());
         }
-        // With the GPU backend, weights are uploaded to the device exactly once
-        // at load. Keep the packed trellis on the host as a small fallback
-        // source instead of building a large host f32/f16 decode cache.
-        #[cfg(feature = "gpu")]
-        let use_gpu = crate::compute::backend() == crate::compute::Backend::Gpu;
-        #[cfg(not(feature = "gpu"))]
-        let use_gpu = false;
-        let load_mode = if use_gpu { "packed" } else { weight_mode };
-        let ex = Exl3Model::load(path, load_mode)?;
-        let cfg = &ex.config;
+        let checkpoint = Checkpoint::open(path)?;
+        let cfg = &checkpoint.config;
 
         let arch = cfg
             .get("architectures")
@@ -312,13 +304,7 @@ impl Model {
         let num_layers = cfg_num(tc, "num_hidden_layers", 32);
         let rope = tc.get("rope_parameters").unwrap_or(tc);
 
-        // Use the prefix detected from the shards by `Exl3Model::load`.
-        // Re-detecting it from `weights` used to break untied multimodal
-        // models: their embedding lives in `embeddings_f16`, so the
-        // `model.language_model.embed_tokens.weight` key was absent and the
-        // prefix silently fell back to `model.`, causing a "missing embedding
-        // tensor" error at the first token of every request (v0.4.1 bug).
-        let prefix = ex.prefix.clone();
+        let prefix = checkpoint.prefix.to_string();
 
         let config = ModelConfig {
             architecture: arch,
@@ -360,46 +346,40 @@ impl Model {
             build_tables_and_states(&config, context_size);
 
         #[cfg(feature = "gpu")]
-        let gpu = if use_gpu {
+        let (gpu, host) = if crate::compute::backend() == crate::compute::Backend::Gpu {
             let device = crate::compute::device()
                 .ok_or_else(|| "GPU backend selected but no device available".to_string())?;
-            let weights = if gpu_weight_mode == "packed" {
-                GpuWeights::build_packed(
-                    &ex,
-                    &config,
-                    context_size,
-                    &rope_cos,
-                    &rope_sin,
-                    rope_half,
-                    &device,
-                )?
-            } else {
-                GpuWeights::build(
-                    &ex,
-                    &config,
-                    context_size,
-                    &rope_cos,
-                    &rope_sin,
-                    rope_half,
-                    &device,
-                )?
-            };
+            let weights = GpuWeights::build(
+                &checkpoint,
+                &config,
+                context_size,
+                &rope_cos,
+                &rope_sin,
+                rope_half,
+                &device,
+                gpu_weight_mode == "packed",
+            )?;
             eprintln!(
                 "[gpu] device-resident forward active (--weight-mode {} ignored; GPU weights: {})",
                 weight_mode, gpu_weight_mode
             );
-            Some(GpuRunner::new(weights)?)
+            (
+                Some(GpuRunner::new(weights)?),
+                crate::exl3::HostWeights::default(),
+            )
         } else {
-            None
+            (None, checkpoint.load_host(weight_mode)?)
         };
+        #[cfg(not(feature = "gpu"))]
+        let host = checkpoint.load_host(weight_mode)?;
 
         let core = Arc::new(ModelCore {
             config,
             prefix,
-            weights: ex.weights,
-            embeddings_f16: ex.embeddings_f16,
-            linears: ex.linears,
-            vectors: ex.vectors,
+            weights: host.weights,
+            embeddings_f16: host.embeddings_f16,
+            linears: host.linears,
+            vectors: host.vectors,
             threads,
             context_size,
             rope_cos,

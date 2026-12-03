@@ -4,17 +4,18 @@ This is the source of truth for open priorities and acceptance criteria.
 For implementation details, see the [architecture guide](docs/architecture.md);
 for the historical checklist, see the [archive](docs/archive/todo.md).
 
-> **Status (2026-12-03):** v0.10.0 adds opt-in FP16 activations for eager
-> packed CUDA prefill/decode, and ships opt-in CUDA-graph decode. Both remain
-> off by default. Dense batched prefill and concurrent threadpool dispatch
-> were released in v0.9.1; true cross-request batching remains open.
+> **Status (v0.10.1):** GPU weights now stream to the device without a full
+> host copy. Packed FP16 activations and CUDA-graph decode remain opt-in.
+> Dense batched prefill and concurrent threadpool dispatch shipped in v0.9.1;
+> true cross-request batching remains open.
 
 ## Current state
 
-- Branch `main`, latest tag `v0.10.0`, `Cargo.toml` version `0.10.0`.
+- Branch `main`, latest tag `v0.10.1`, `Cargo.toml` version `0.10.1`.
 - Tests: `cargo test` **132 passed / 12 ignored**;
-  `cargo test --features gpu` **167 passed / 12 ignored**. All **12** serial
-  CUDA kernel/graph tests passed on the RTX 5060 Ti.
+  `cargo test --features gpu` **167 passed / 12 ignored**. The release CUDA build
+  passed real-model A/B on both 2B checkpoints and the packed 27B. The **12**
+  serial CUDA kernel/graph tests were last verified in v0.10.0.
 - **CUDA-graph decode is opt-in** (`EXLLAMA_CUDA_GRAPH=1`, default off): the
   single-token forward is captured with a persistent `GraphCtx` + kept
   intermediates + default-pool `RELEASE_THRESHOLD=u64::MAX`
@@ -144,6 +145,37 @@ repeatability before adding a GPU regression gate.
 ---
 
 ## Completed work
+
+### Streaming GPU weight loading
+
+The loader indexes safetensors headers, then uploads one weight at a time
+without retaining a host model. Packed trellises are read directly into the
+32-bit device upload layout; their contents are unchanged.
+
+**Measured on the RTX 5060 Ti (Windows):** matched release `gpu-cuda` builds,
+packed GPU weights, eager default activations, context 1024, two startup A/B
+pairs per checkpoint with reversed order. RAM is the Windows process peak
+working set through `/health`, not VRAM or system file-cache usage. Decode is
+one measured 64-token greedy request per start after a warmup (seed 42).
+
+| Checkpoint | Peak RAM, before → after (MiB) | Startup, before → after (s) | Decode, before → after (tok/s) |
+|---|---:|---:|---:|
+| `qwen3.8_2` (8 bpw) | 6207 → 1276–1292 | 3.13–3.18 → 1.76–1.82 | 33.87–36.09 → 35.55–36.84 |
+| `qwen3.5_2_4bpw` | 4899 → 1276 | 2.51–15.09 → 1.36–1.42 | 37.93–39.54 → 39.82–40.83 |
+
+SHA-256 of reasoning plus visible content matched in every run for each
+checkpoint. The 15.09 s baseline was the first 4 bpw start; the reverse-order
+pair was 2.51 s vs 1.42 s. Startup was not controlled for filesystem cache;
+the decode samples are a regression check, not evidence of a speedup.
+
+**27B follow-up (`qwen3.8_27B_3bpw`, same settings):** peak working set fell
+from **30,982 to 2,736 MiB** (91%); sampled private bytes fell from 31,585 to
+16,430 MiB. Both builds reported the same device weight sizes: 2,470.0 MiB of
+matrices and 12,601.1 MiB of packed linears, excluding vectors and other
+allocations. Decode was 17.62 vs 17.60 tok/s, with matching 64-token output
+hash (`A533AF67…A4233`). Baseline reached `/health` in 127.61 s; the standalone
+streaming repeat took 36.29 s. A separate streaming start logged 134.7 s for
+weight loading alone, so these runs do not establish a startup speedup.
 
 ### Phase 0–2 and the device-resident forward (v0.4–v0.6)
 

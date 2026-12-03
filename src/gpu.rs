@@ -15,9 +15,9 @@ use std::sync::Arc;
 #[cfg(feature = "gpu-cuda")]
 use candle_core::scalar::Scalar;
 use candle_core::{DType, Device, Tensor};
-use half::f16;
+use half::{f16, slice::HalfBitsSliceExt};
 
-use crate::exl3::{Codebook, Exl3Model, PackedLayout, PackedUpload};
+use crate::exl3::{Checkpoint, Codebook, LoadMode, LoadedWeight, PackedLayout};
 use crate::model::ModelConfig;
 
 trait CandleExt<T> {
@@ -119,57 +119,10 @@ pub(crate) struct GpuWeights {
 }
 
 impl GpuWeights {
-    /// Decode and upload every weight once. Nothing is uploaded during inference.
-    pub(crate) fn build(
-        ex: &Exl3Model,
-        config: &ModelConfig,
-        context_size: usize,
-        rope_cos: &[f32],
-        rope_sin: &[f32],
-        rope_half: usize,
-        device: &Device,
-    ) -> Result<Arc<Self>, String> {
-        Self::build_inner(
-            ex,
-            config,
-            context_size,
-            rope_cos,
-            rope_sin,
-            rope_half,
-            device,
-            false,
-        )
-    }
-
-    /// Upload the EXL3 trellises themselves (no host decode, no requantization)
-    /// and decode them on device during the forward.
-    pub(crate) fn build_packed(
-        ex: &Exl3Model,
-        config: &ModelConfig,
-        context_size: usize,
-        rope_cos: &[f32],
-        rope_sin: &[f32],
-        rope_half: usize,
-        device: &Device,
-    ) -> Result<Arc<Self>, String> {
-        if !matches!(device, Device::Cuda(_)) {
-            return Err("--gpu-weight-mode packed requires a CUDA device".into());
-        }
-        Self::build_inner(
-            ex,
-            config,
-            context_size,
-            rope_cos,
-            rope_sin,
-            rope_half,
-            device,
-            true,
-        )
-    }
-
+    /// Stream weights into their final device storage, with no full host model.
     #[allow(clippy::too_many_arguments)]
-    fn build_inner(
-        ex: &Exl3Model,
+    pub(crate) fn build(
+        checkpoint: &Checkpoint,
         config: &ModelConfig,
         context_size: usize,
         rope_cos: &[f32],
@@ -178,141 +131,104 @@ impl GpuWeights {
         device: &Device,
         packed: bool,
     ) -> Result<Arc<Self>, String> {
-        // Both attention paths map query heads onto KV heads by integer
-        // division. A non-divisible count would index past the KV head array
-        // in `narrow` (or silently group the wrong heads), so reject it up
-        // front with a clear message.
-        if config.num_key_value_heads == 0
-            || !config
-                .num_attention_heads
-                .is_multiple_of(config.num_key_value_heads)
-        {
-            return Err(format!(
-                "num_attention_heads ({}) must be a multiple of num_key_value_heads ({})",
-                config.num_attention_heads, config.num_key_value_heads
-            ));
-        }
-        if config.linear_num_key_heads == 0
-            || !config
-                .linear_num_value_heads
-                .is_multiple_of(config.linear_num_key_heads)
-        {
-            return Err(format!(
-                "linear_num_value_heads ({}) must be a multiple of linear_num_key_heads ({})",
-                config.linear_num_value_heads, config.linear_num_key_heads
-            ));
+        if packed && !matches!(device, Device::Cuda(_)) {
+            return Err("--gpu-weight-mode packed requires a CUDA device".into());
         }
         let mut mats = HashMap::new();
-        for (name, m) in &ex.weights {
-            if m.data.len() != m.rows * m.cols {
-                return Err(format!(
-                    "{}: weight buffer has {} elements, expected {} ({}, {})",
-                    name,
-                    m.data.len(),
-                    m.rows * m.cols,
-                    m.rows,
-                    m.cols
-                ));
-            }
-            let vals: Vec<f16> = m.data.iter().map(|&v| f16::from_f32(v)).collect();
-            let t = Tensor::from_slice(&vals, (m.rows, m.cols), device)
-                .map_err(|e| format!("{}: upload matrix: {}", name, e))?;
-            mats.insert(name.clone(), t);
-        }
-        for (name, emb) in &ex.embeddings_f16 {
-            if emb.data.len() != emb.rows * emb.cols {
-                return Err(format!(
-                    "{}: embedding buffer has {} elements, expected {} ({}, {})",
-                    name,
-                    emb.data.len(),
-                    emb.rows * emb.cols,
-                    emb.rows,
-                    emb.cols
-                ));
-            }
-            let vals: Vec<f16> = emb.data.iter().map(|&b| f16::from_bits(b)).collect();
-            let t = Tensor::from_slice(&vals, (emb.rows, emb.cols), device)
-                .map_err(|e| format!("{}: upload embedding: {}", name, e))?;
-            mats.insert(name.clone(), t);
-        }
-        // Default: `upload_device` folds both Hadamards into W_hat on the host
-        // and uploads only the final matrix, so the device never needs the
-        // full-size intermediates a device-side fold would allocate.
-        // Packed: upload the trellis verbatim and decode it in the forward.
-        let mut luts: Vec<Option<Tensor>> = vec![None, None, None];
-        let mut luts_i8: Vec<Option<Tensor>> = vec![None, None, None];
-        let mut w_scales = [0.0f32; 3];
         let mut qhat = HashMap::new();
-        let mut qhat_bytes = 0usize;
-        for (name, ql) in &ex.linears {
-            let qw = if packed {
-                let up: PackedUpload = ql.packed_upload()?;
-                let nw = up.layout.words_per_tile / 2;
-                let trellis = Tensor::from_slice(
-                    &up.words,
-                    (up.layout.tiles_k, up.layout.tiles_n, nw),
-                    device,
-                )
-                .map_err(|e| format!("{}: upload trellis: {}", name, e))?;
-                let id = up.codebook.id();
-                if luts[id].is_none() {
-                    let lut = Tensor::from_slice(
-                        &crate::exl3::codebook_lut_f32(up.codebook),
-                        (65536,),
+        let mut vecs = HashMap::new();
+        let mut norm1 = HashMap::new();
+        let mut luts = [None, None, None];
+        let mut luts_i8 = [None, None, None];
+        let mut w_scales = [0.0f32; 3];
+        let mode = if packed {
+            LoadMode::GpuPacked
+        } else {
+            LoadMode::Packed
+        };
+        checkpoint.stream_weights(mode, |name, weight| {
+            match weight {
+                LoadedWeight::Matrix(m) => {
+                    let vals: Vec<f16> = m.data.iter().map(|&v| f16::from_f32(v)).collect();
+                    let t = Tensor::from_slice(&vals, (m.rows, m.cols), device)
+                        .map_err(|e| format!("{name}: upload matrix: {e}"))?;
+                    mats.insert(name, t);
+                }
+                LoadedWeight::Embedding(emb) => {
+                    let t = Tensor::from_slice(
+                        emb.data.reinterpret_cast::<f16>(),
+                        (emb.rows, emb.cols),
                         device,
                     )
-                    .map_err(|e| format!("{}: upload codebook LUT: {}", name, e))?;
-                    luts[id] = Some(lut);
+                    .map_err(|e| format!("{name}: upload embedding: {e}"))?;
+                    mats.insert(name, t);
                 }
-                let lut = luts[id].as_ref().expect("LUT just uploaded").clone();
-                if luts_i8[id].is_none() {
-                    let (bytes, scale) = crate::exl3::codebook_lut_i8(up.codebook);
-                    let t = Tensor::from_slice(&bytes, (65536,), device)
-                        .map_err(|e| format!("{}: upload INT8 codebook LUT: {}", name, e))?;
-                    luts_i8[id] = Some(t);
-                    w_scales[id] = scale;
+                LoadedWeight::Vector(v) => {
+                    let t = Tensor::from_slice(&v, (v.len(),), device)
+                        .map_err(|e| format!("{name}: upload vector: {e}"))?;
+                    // RMSNorm always multiplies by (1 + w); bake it once.
+                    if name.ends_with("norm.weight") {
+                        norm1.insert(name.clone(), t.affine(1.0, 1.0).ce()?);
+                    }
+                    vecs.insert(name, t);
                 }
-                let lut_i8 = luts_i8[id]
-                    .as_ref()
-                    .expect("INT8 LUT just uploaded")
-                    .clone();
-                let suh = Tensor::from_slice(&up.suh, (up.layout.k,), device).ce()?;
-                let svh = Tensor::from_slice(&up.svh, (up.layout.n,), device).ce()?;
-                let suh_h: Vec<f16> = up.suh.iter().map(|v| f16::from_f32(*v)).collect();
-                let svh_h: Vec<f16> = up.svh.iter().map(|v| f16::from_f32(*v)).collect();
-                let suh_f16 = Tensor::from_slice(&suh_h, (up.layout.k,), device).ce()?;
-                let svh_f16 = Tensor::from_slice(&svh_h, (up.layout.n,), device).ce()?;
-                QuantWeight::Packed {
-                    trellis,
-                    lut,
-                    lut_i8,
-                    w_scale: w_scales[id],
-                    suh,
-                    svh,
-                    suh_f16,
-                    svh_f16,
-                    codebook: up.codebook,
-                    layout: up.layout,
+                LoadedWeight::Linear(ql) => {
+                    qhat.insert(name, QuantWeight::Dense(ql.upload_device(device)?));
                 }
-            } else {
-                QuantWeight::Dense(ql.upload_device(device)?)
-            };
-            qhat_bytes += qw.device_bytes();
-            qhat.insert(name.clone(), qw);
-        }
-        let mut vecs = HashMap::new();
-        for (name, v) in &ex.vectors {
-            let t = Tensor::from_slice(v, (v.len(),), device).ce()?;
-            vecs.insert(name.clone(), t);
-        }
-        // RMSNorm always multiplies by (1 + w); bake that once so the hot
-        // path does not launch a full-size affine kernel per call.
-        let mut norm1 = HashMap::new();
-        for (name, t) in &vecs {
-            if name.ends_with("norm.weight") {
-                norm1.insert(name.clone(), t.affine(1.0, 1.0).ce()?);
+                LoadedWeight::Packed(up) => {
+                    let nw = up.layout.words_per_tile / 2;
+                    let trellis = Tensor::from_slice(
+                        &up.words,
+                        (up.layout.tiles_k, up.layout.tiles_n, nw),
+                        device,
+                    )
+                    .map_err(|e| format!("{}: upload trellis: {}", name, e))?;
+                    let id = up.codebook.id();
+                    if luts[id].is_none() {
+                        let lut = Tensor::from_slice(
+                            &crate::exl3::codebook_lut_f32(up.codebook),
+                            (65536,),
+                            device,
+                        )
+                        .map_err(|e| format!("{}: upload codebook LUT: {}", name, e))?;
+                        luts[id] = Some(lut);
+                    }
+                    let lut = luts[id].as_ref().expect("LUT just uploaded").clone();
+                    if luts_i8[id].is_none() {
+                        let (bytes, scale) = crate::exl3::codebook_lut_i8(up.codebook);
+                        let t = Tensor::from_slice(&bytes, (65536,), device)
+                            .map_err(|e| format!("{}: upload INT8 codebook LUT: {}", name, e))?;
+                        luts_i8[id] = Some(t);
+                        w_scales[id] = scale;
+                    }
+                    let lut_i8 = luts_i8[id]
+                        .as_ref()
+                        .expect("INT8 LUT just uploaded")
+                        .clone();
+                    let suh = Tensor::from_slice(&up.suh, (up.layout.k,), device).ce()?;
+                    let svh = Tensor::from_slice(&up.svh, (up.layout.n,), device).ce()?;
+                    let suh_h: Vec<f16> = up.suh.iter().map(|v| f16::from_f32(*v)).collect();
+                    let svh_h: Vec<f16> = up.svh.iter().map(|v| f16::from_f32(*v)).collect();
+                    let suh_f16 = Tensor::from_slice(&suh_h, (up.layout.k,), device).ce()?;
+                    let svh_f16 = Tensor::from_slice(&svh_h, (up.layout.n,), device).ce()?;
+                    let weight = QuantWeight::Packed {
+                        trellis,
+                        lut,
+                        lut_i8,
+                        w_scale: w_scales[id],
+                        suh,
+                        svh,
+                        suh_f16,
+                        svh_f16,
+                        codebook: up.codebook,
+                        layout: up.layout,
+                    };
+                    qhat.insert(name, weight);
+                }
             }
-        }
+            Ok(())
+        })?;
+        let qhat_bytes: usize = qhat.values().map(QuantWeight::device_bytes).sum();
         let rope_cos_t = Tensor::from_slice(rope_cos, (context_size, rope_half), device).ce()?;
         let rope_sin_t = Tensor::from_slice(rope_sin, (context_size, rope_half), device).ce()?;
         // `mats` holds only fp16 tensors (plain matrices + embeddings).
@@ -334,7 +250,7 @@ impl GpuWeights {
         );
         Ok(Arc::new(Self {
             device: device.clone(),
-            prefix: ex.prefix.clone(),
+            prefix: checkpoint.prefix.to_string(),
             cfg: GpuCfg {
                 num_layers: config.num_layers,
                 hidden_size: config.hidden_size,

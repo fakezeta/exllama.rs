@@ -39,8 +39,9 @@ independent: borrowed buffers must outlive the jobs, including panicking jobs.
 ## Model loading and CPU forward
 
 - [`exl3.rs`](../src/exl3.rs) reads and validates the safetensors shards. It
+  indexes the shard headers first, then reads tensor payloads on demand. It
   detects the text-model prefix from original shard names and skips vision
-  and MTP tensors. Do not infer the prefix again from the loaded weight map:
+  tensors. Do not infer the prefix again from the loaded weight map:
   the embedding may be stored separately. Quantized linear names may omit
   `.weight`; some plain tensors are BF16, including real norm and conv weights.
 - Quantized CPU weights are cached as decoded F32 or F16 codebook values, or
@@ -64,11 +65,15 @@ independent: borrowed buffers must outlive the jobs, including panicking jobs.
 
 [`gpu.rs`](../src/gpu.rs) separates shared `GpuWeights` from per-instance
 `GpuState`; [`fused.rs`](../src/fused.rs) contains Candle custom ops and CUDA
-launchers. With the GPU backend, host weights load in packed mode.
+launchers. The GPU loader uploads each weight as soon as it is ready, then
+releases its host staging buffer before reading the next weight. It does not
+retain raw shard payloads or a CPU copy of the model.
 `--gpu-weight-mode f16` folds the Hadamards and scale vectors on the host,
 then uploads a single FP16 matrix per linear. Do not move those folds back to
 GPU: transient buffers for a vocabulary-sized head can exhaust VRAM.
-`--gpu-weight-mode packed` instead uploads the original trellis and scales;
+`--gpu-weight-mode packed` instead reads each trellis directly into its
+32-bit upload layout without expanding the weights or staging a second
+trellis copy, then uploads it and its scales;
 see the [vendored-kernel guide](../third_party/exllamav3/README.md).
 
 - **Prefill dispatch:** `forward_chunk` batches dense/folded-FP16 prompt

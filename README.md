@@ -79,10 +79,10 @@ For this CPU-only decode workload, the auto probe usually chooses `scalar`
 because GEMV is memory-bound and the hand-written threaded dot beats sgemm;
 prefill batches and GPU-backed runs benefit most from the BLAS/GPU paths.
 
-With `--compute gpu` (or `auto` on a GPU build), `Model::load` uploads every
-weight to the device **once** and runs the entire forward there — embeddings,
-all linears (including the EXL3 Hadamard/dequant math), KV cache and DeltaNet
-state. There is no per-layer host/device traffic: only the input token ids go
+With `--compute gpu` (or `auto` when it selects a GPU), the loader uploads
+weights one at a time and releases each host staging buffer before reading
+the next. No full model is kept in host RAM. The entire forward runs on the
+GPU: embeddings, EXL3 linears, KV cache, and DeltaNet state. There is no per-layer host/device traffic: only the input token ids go
 to the device, and each decode step returns a token id, its logprob and any
 requested top-logprob pairs. Repetition/presence/frequency penalties and
 greedy/temperature/top-k/top-p sampling also run on device (one f32 RNG uniform
@@ -186,12 +186,14 @@ CLI looks for `tokenizer.json` in the parent of the `--model` path.
 Use `--weight-mode` on CPU and `--gpu-weight-mode` on GPU. On CPU, `f32`
 uses the most host RAM and was fastest on the reference x86 host; `f16` caches
 the same codebook values in half precision; `packed` saves RAM but decodes
-weights on every matmul. Peak host RAM during load can exceed steady-state RAM
-because it includes shard bytes and decoded caches. On GPU, folded `f16`
-weights are usually faster; `packed` is the option for checkpoints that do not
-fit folded. Weights, embeddings, KV cache, and per-instance recurrent state all
-contribute to memory use. Raising context size or `--instances` increases
-state memory even when other instances share weights.
+weights on every matmul. On GPU, folded `f16` weights are usually faster;
+use `packed` for checkpoints that do not fit folded. The v0.10.1 streaming
+loader reduced peak host working set from 30.26 to 2.67 GiB on a packed 27B
+checkpoint, with identical greedy output. See the
+[loading benchmarks](IMPROVEMENT_PLAN.md#streaming-gpu-weight-loading).
+Weights, embeddings, KV cache, and per-instance recurrent state all contribute
+to memory use. Raising context size or `--instances` increases state memory
+even when instances share weights.
 
 ## API
 

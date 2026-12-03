@@ -91,5 +91,9 @@ The 27B does not fit the folded FP16 weight mode on a 16 GiB GPU. FP16
   as well as visible content; matching empty content tells you nothing.
 - Distinguish quantized-linear bytes logged at load from peak device memory.
   Record actual peak VRAM separately if memory is an acceptance criterion.
+- For loader A/B, measure the process peak working set from launch through
+  `/health`; report private bytes and GPU memory separately. State whether
+  filesystem cache was controlled before attributing startup-time changes.
+  See the [streaming loader results](../IMPROVEMENT_PLAN.md#streaming-gpu-weight-loading).
 
 See the [improvement plan](../IMPROVEMENT_PLAN.md) for prior measurements.
