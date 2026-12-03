@@ -9,6 +9,7 @@ param(
     [string] $WeightMode = "f16"
 )
 $ErrorActionPreference = "Stop"
+$Model = $Model.Trim([char[]]@('"', "'"))
 $Root = $PSScriptRoot
 $exe = "$Root\target\release\exllama-server.exe"
 $log = "$Root\graph_ab_server.log"
