@@ -461,6 +461,26 @@ impl GpuWeights {
         Self::matmul_w(w, x)
     }
 
+    /// True while this device's stream is inside a CUDA graph capture.
+    /// Cooperative launches (`cuLaunchCooperativeKernel`, used by the
+    /// vendored upstream GEMV/GEMM kernels because they call `grid.sync()`)
+    /// are NOT capturable — they return CUDA_ERROR_INVALID_VALUE under
+    /// capture — so the packed path takes the non-cooperative exact kernel
+    /// while capturing. Outside capture this returns false and the vendored
+    /// kernels are used unchanged.
+    #[cfg(feature = "gpu-cuda")]
+    fn capturing(&self) -> bool {
+        use candle_core::cuda_backend::cudarc::driver::sys;
+        match &self.device {
+            Device::Cuda(d) => d
+                .cuda_stream()
+                .capture_status()
+                .map(|s| s == sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE)
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
     /// `EXLLAMA_PACKED_EXACT=1` selects the hand-written exact kernel instead
     /// of the vendored ExLlamaV3 GEMV (useful for A/B and bit-exact checks).
     fn exact_packed() -> bool {
@@ -510,6 +530,14 @@ impl GpuWeights {
         }
         let x = x.reshape((layout.k,)).ce()?;
         let cb = codebook.id();
+        // Under graph capture the vendored *cooperative* kernels cannot be
+        // recorded (cuLaunchCooperativeKernel is not capturable) — drop to
+        // the exact non-cooperative kernel instead. The vendored 8 bpw
+        // instance launches non-cooperatively, so it stays usable.
+        #[cfg(feature = "gpu-cuda")]
+        let capturing = self.capturing();
+        #[cfg(not(feature = "gpu-cuda"))]
+        let capturing = false;
         // Upstream's fused INT8-activation GEMV only supports the mul1
         // codebook. Opt in with EXLLAMA_PACKED_INT8=1 for A/B; the residual
         // instance keeps accuracy close to the fp16 path.
@@ -539,12 +567,16 @@ impl GpuWeights {
         // INT8 (opt-in) takes priority above and covers the same layouts.
         if !Self::exact_packed()
             && !Self::int8_packed()
+            && !capturing
             && crate::fused::exllama_gemm_supported(layout, cb)
         {
             let xh = x.to_dtype(candle_core::DType::F16).ce()?;
             return crate::fused::exllama_gemm(trellis, &xh, suh_f16, svh_f16, layout);
         }
-        if Self::exact_packed() || !crate::fused::exllama_gemv_supported(layout, cb) {
+        if Self::exact_packed()
+            || capturing && layout.k_bits_int != 8
+            || !crate::fused::exllama_gemv_supported(layout, cb)
+        {
             let xr = crate::fused::input_hadamard(&x, suh)?;
             return crate::fused::packed_linear(trellis, &xr, lut, lut_i8, w_scale, svh, layout);
         }
