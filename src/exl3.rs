@@ -855,7 +855,6 @@ fn read_u16(sf: &SafeFile, name: &str) -> Option<Vec<u16>> {
     )
 }
 
-
 /// Read a raw tensor as fp16 bit patterns without staging an f32 copy.
 /// Handles F16 (native), BF16 (top 16 bits of f32) and F32 storage.
 fn read_f16_bits(sf: &SafeFile, name: &str) -> Option<Vec<u16>> {

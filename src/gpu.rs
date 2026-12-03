@@ -4497,4 +4497,49 @@ mod tests {
         let got = t.to_vec1::<f16>().unwrap();
         assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), bits);
     }
+
+    #[test]
+    fn graphed_causal_mask_broadcasts_over_tlen_only() {
+        // Regression for the graphed-GQA mask: a (tlen,) mask must broadcast
+        // over the context dim of a (nkv, tlen, groups) scores tensor WITHOUT
+        // prepending an extra leading/trailing dim (where_cond requires exact
+        // same shapes between cond and both operands).
+        let dev = Device::Cpu;
+        let (nkv, tlen, groups) = (2usize, 5usize, 3usize);
+        let pos_val = 3u32;
+        let t_range = Tensor::arange(0u32, tlen as u32, &dev).unwrap();
+        let pos = Tensor::from_slice(&[pos_val], (1,), &dev).unwrap();
+        let mask = t_range.broadcast_le(&pos).unwrap();
+        assert_eq!(mask.dims(), &[tlen]);
+
+        let scores = Tensor::from_slice(
+            &vec![1.0f32; nkv * tlen * groups],
+            (nkv, tlen, groups),
+            &dev,
+        )
+        .unwrap();
+        let neg = Tensor::full(-1e30f32, vec![nkv, tlen, groups], &dev).unwrap();
+        let masked = mask
+            .reshape((1, tlen, 1))
+            .unwrap()
+            .broadcast_as(vec![nkv, tlen, groups])
+            .unwrap()
+            .where_cond(&scores, &neg)
+            .unwrap();
+        assert_eq!(masked.dims(), &[nkv, tlen, groups]);
+        let vals = masked.to_vec3::<f32>().unwrap();
+        for (i, t) in vals.iter().enumerate() {
+            for (j, row) in t.iter().enumerate() {
+                for (k, &v) in row.iter().enumerate() {
+                    let _ = (i, j, k);
+                    // every row j <= pos keeps the score; j > pos gets neg
+                    if j as u32 <= pos_val {
+                        assert_eq!(v, 1.0, "t={j} should be kept");
+                    } else {
+                        assert_eq!(v, -1e30, "t={j} should be masked");
+                    }
+                }
+            }
+        }
+    }
 }
