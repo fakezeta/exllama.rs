@@ -23,12 +23,13 @@ priorities with acceptance criteria.
 - Tests: `cargo test` **132 passed / 12 ignored** (added `bench_two_request_overlap`);
   `cargo test --features gpu` **165 / 12**. On the RTX 5060 Ti host with
   `gpu-cuda` the real-GPU `cuda_*` suite is unchanged (**185 / 12**).
-- **CUDA-graph decode is opt-in** (`EXLLAMA_CUDA_GRAPH=1`, default off, dense
-  f16 models only): the single-token forward is captured with a persistent
-  `GraphCtx` + kept intermediates + default-pool `RELEASE_THRESHOLD=u64::MAX`
+- **CUDA-graph decode is opt-in** (`EXLLAMA_CUDA_GRAPH=1`, default off): the
+  single-token forward is captured with a persistent `GraphCtx` + kept
+  intermediates + default-pool `RELEASE_THRESHOLD=u64::MAX`
   + `disable_event_tracking()`, and replayed per token (see the completed-work
-  entry below). Packed trellis models stay ungraphed (cooperative-launch
-  kernels). `cargo fmt --all -- --check` and
+  entry below). Packed trellis models capture the non-cooperative exact
+  kernels (the vendored cooperative GEMV/GEMM kernels cannot be recorded in
+  a graph), so they are also graphable. `cargo fmt --all -- --check` and
   `cargo clippy --all-targets --features gpu-cuda -- -D warnings` are clean
   (default + `gpu` feature verified on the dev host; `gpu-cuda` requires the
   CUDA host).
@@ -223,16 +224,19 @@ across warmup+capture, and capture serialized across instances via
 causal mask, circular-conv window) read the persistent `ctx.pos`/`ctx.token`
 and are patched with `const_set` before each replay.
 
-**Scope:** dense folded-f16 models on a CUDA device only. Packed trellis
-models are excluded by default — their default vendored GEMV/GEMM kernels
-launch cooperatively (`launch_cooperative` + `grid.sync()`), which is
-capture-compatible per a 2026-12-03 standalone test but not yet validated
-inside the in-graph forward. `EXLLAMA_PACKED_EXACT=1` (hand-written exact kernels, no
-cooperative launches) is the only packed mode compatible with capture.
+**Scope:** any CUDA model. Dense folded-f16 models capture the bare GEMV path.
+Packed trellis models capture the non-cooperative exact kernels
+(`input_hadamard` + `packed_linear`) because the default vendored GEMV/GEMM
+kernels launch cooperatively (`launch_cooperative` + `grid.sync()`), which is
+NOT capturable (`cuLaunchCooperativeKernel` returns `CUDA_ERROR_INVALID_VALUE`
+under stream capture). `GpuWeights::packed_linear` detects active capture via
+`stream.capture_status()` and drops to the exact kernels only under capture,
+so the ungraphed path keeps the fast vendored kernels (8 bpw keeps its
+non-cooperative vendored GEMV even under capture).
 
 **Measured (RTX 5060 Ti, 2026-12-03, `graph_ab.ps1`, 64-token greedy):**
 baseline vs graph tok/s — 8 bpw: 57.30 → 57.60 (+0.5%); 4 bpw: 57.25 → 58.70
-(+2.5%); 27B packed: 15.75 → 15.74 (ungraphed, unchanged). Greedy output is
+(+2.5%); 27B packed: not yet re-measured after the capture-safe packed fix. Greedy output is
 **bit-identical** to the ungraphed path (SHA256 match on both 2B checkpoints).
 
 **Action:** shipped on `main` (`graphs_enabled`, `graph_forward`/`forward_token_graphed`/
