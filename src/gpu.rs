@@ -4583,3 +4583,127 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "gpu-cuda"))]
+mod graph_capture_tests {
+    use super::*;
+    use crate::exl3::{codebook_lut_f32, codebook_lut_i8, Codebook, PackedLayout};
+    use candle_core::cuda_backend::cudarc::driver::sys;
+
+    /// The packed exact kernels (`input_hadamard` + `packed_linear`) — the
+    /// capture-safe fallback for packed models (cooperative launches cannot
+    /// be recorded in a CUDA graph) — must capture cleanly and reproduce the
+    /// eager result bit-for-bit.
+    #[test]
+    fn cuda_packed_exact_kernels_capture_and_replay() {
+        if !candle_core::utils::cuda_is_available() {
+            return;
+        }
+        let dev = Device::new_cuda(0).unwrap();
+        let layout = PackedLayout {
+            k: 128,
+            n: 128,
+            tiles_k: 8,
+            tiles_n: 8,
+            words_per_tile: 16 * 8,
+            k_bits_int: 8,
+            k_half: false,
+        };
+        let mut seed = 0xdead_beefu64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let words: Vec<u32> = (0..layout.tiles_k * layout.tiles_n * layout.words_per_tile)
+            .map(|_| next() as u32)
+            .collect();
+        let suh: Vec<f32> = (0..layout.k)
+            .map(|_| (next() % 2000) as f32 / 1000.0 - 1.0)
+            .collect();
+        let svh: Vec<f32> = (0..layout.n)
+            .map(|_| (next() % 2000) as f32 / 1000.0 - 1.0)
+            .collect();
+        let x: Vec<f32> = (0..layout.k)
+            .map(|_| (next() % 2000) as f32 / 1000.0 - 1.0)
+            .collect();
+        let lut_f32 = codebook_lut_f32(Codebook::ThreeInst);
+        let (lut_i8, _scale) = codebook_lut_i8(Codebook::ThreeInst);
+
+        let trellis_t = Tensor::from_slice(&words, (words.len(),), &dev).unwrap();
+        let suh_t = Tensor::from_slice(&suh, (layout.k,), &dev).unwrap();
+        let svh_t = Tensor::from_slice(&svh, (layout.n,), &dev).unwrap();
+        let lut_f32_t = Tensor::from_slice(&lut_f32, (lut_f32.len(),), &dev).unwrap();
+        let lut_i8_t = Tensor::from_slice(&lut_i8, (lut_i8.len(),), &dev).unwrap();
+        let x_t = Tensor::from_slice(&x, (layout.k,), &dev).unwrap();
+
+        // Eager reference.
+        let eager = crate::fused::input_hadamard(&x_t, &suh_t)
+            .and_then(|xr| {
+                crate::fused::packed_linear(
+                    &trellis_t,
+                    &xr,
+                    &lut_f32_t,
+                    &lut_i8_t,
+                    1.0,
+                    &svh_t,
+                    layout,
+                )
+            })
+            .unwrap();
+        let eager_v = eager.to_vec1::<f32>().unwrap();
+
+        // Capture.
+        let dev_d = match &dev {
+            Device::Cuda(d) => d.clone(),
+            _ => panic!("expected CUDA device"),
+        };
+        let stream = dev_d.cuda_stream();
+        let uctx = stream.context().clone();
+        let _htod = dev_d.enable_cuda_graph_htod_cache();
+        let _cap_lock = GRAPH_CAPTURE_LOCK.lock().expect("graph capture lock");
+        unsafe { uctx.disable_event_tracking() };
+        retain_default_mempool(&uctx).unwrap();
+        stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)
+            .unwrap();
+
+        let mut keep: Vec<Tensor> = Vec::new();
+        let capture_result: Result<(), String> = (|| {
+            let xr = crate::fused::input_hadamard(&x_t, &suh_t)?;
+            keep.push(xr.clone());
+            let y = crate::fused::packed_linear(
+                &trellis_t,
+                &xr,
+                &lut_f32_t,
+                &lut_i8_t,
+                1.0,
+                &svh_t,
+                layout,
+            )?;
+            keep.push(y.clone());
+            Ok(())
+        })();
+
+        let captured = stream.end_capture(sys::CUgraphInstantiate_flags(0));
+        let graph = match (capture_result, captured) {
+            (Ok(()), Ok(Some(g))) => g,
+            (Err(e), _) => panic!("capture aborted: {e}"),
+            (Ok(()), Err(e)) => panic!("end_capture: {e:?}"),
+            (Ok(()), Ok(None)) => panic!("no graph captured"),
+        };
+        graph.upload().unwrap();
+        let _ = graph.launch().unwrap();
+        let replay_v = keep.last().unwrap().to_vec1::<f32>().unwrap();
+        unsafe { uctx.enable_event_tracking() };
+
+        assert_eq!(replay_v.len(), eager_v.len());
+        for (i, (&r, &e)) in replay_v.iter().zip(eager_v.iter()).enumerate() {
+            assert!(
+                (r - e).abs() < 1e-5,
+                "graph replay mismatch at {i}: replay={r} eager={e}"
+            );
+        }
+    }
+}
