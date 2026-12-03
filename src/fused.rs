@@ -15,6 +15,36 @@ use candle_core::{
 };
 use half::f16;
 
+#[cfg(feature = "gpu-cuda")]
+fn push_float_storage<'a>(
+    args: &mut candle_core::cuda_backend::cudarc::driver::LaunchArgs<'a>,
+    storage: &'a candle_core::CudaStorage,
+) -> candle_core::Result<()> {
+    use candle_core::cuda_backend::cudarc::driver::PushKernelArg;
+    use candle_core::cuda_backend::CudaStorageSlice;
+    match &storage.slice {
+        CudaStorageSlice::F16(data) => args.arg(data),
+        CudaStorageSlice::F32(data) => args.arg(data),
+        _ => candle_core::bail!("expected a CUDA floating-point activation"),
+    };
+    Ok(())
+}
+
+/// The caller must launch a kernel that initializes the entire allocation.
+#[cfg(feature = "gpu-cuda")]
+unsafe fn alloc_activation(
+    dev: &candle_core::CudaDevice,
+    len: usize,
+    half: bool,
+) -> candle_core::Result<candle_core::CudaStorage> {
+    use candle_core::CudaStorage;
+    Ok(if half {
+        CudaStorage::wrap_cuda_slice(unsafe { dev.alloc::<f16>(len)? }, dev.clone())
+    } else {
+        CudaStorage::wrap_cuda_slice(unsafe { dev.alloc::<f32>(len)? }, dev.clone())
+    })
+}
+
 /// Process-wide env-var flag, read once and never changed.
 pub(crate) struct EnvBool {
     name: &'static str,
@@ -154,20 +184,35 @@ pub(crate) fn output_hadamard_scale_f32(t: &[f32], svh: &[f32]) -> Result<Vec<f3
 /// reshape/matmul/flatten Hadamard with one launch. Falls back to the exact
 /// butterfly if the CUDA kernel cannot be loaded or launched.
 pub(crate) fn input_hadamard(x: &Tensor, suh: &Tensor) -> Result<Tensor, String> {
-    if x.elem_count() != suh.elem_count() || !x.elem_count().is_multiple_of(128) {
+    hadamard(x, suh, false, x.dtype())
+}
+
+fn hadamard(x: &Tensor, sign: &Tensor, after: bool, out_dtype: DType) -> Result<Tensor, String> {
+    if x.elem_count() != sign.elem_count() || !x.elem_count().is_multiple_of(128) {
         return Err(format!(
-            "input hadamard: x={} suh={}, want equal non-zero multiples of 128",
+            "hadamard: x={} sign={}, want equal multiples of 128",
             x.elem_count(),
-            suh.elem_count()
+            sign.elem_count()
         ));
     }
-    if !INPUT_H_OP.ready() {
-        return input_hadamard_fallback(x, suh);
+    let fallback = || {
+        let x = x.to_dtype(DType::F32).map_err(|e| e.to_string())?;
+        let y = if after {
+            output_hadamard_fallback(&x, sign)?
+        } else {
+            input_hadamard_fallback(&x, sign)?
+        };
+        y.to_dtype(out_dtype).map_err(|e| e.to_string())
+    };
+    if !INPUT_H_OP.ready()
+        || (!x.device().is_cuda() && (x.dtype() != DType::F32 || out_dtype != DType::F32))
+    {
+        return fallback();
     }
-    let op = FusedInputH;
-    match x.apply_op2_no_bwd(suh, &op) {
+    let op = FusedH128 { after, out_dtype };
+    match x.apply_op2_no_bwd(sign, &op) {
         Ok(t) => Ok(t),
-        Err(e) => INPUT_H_OP.fallback(&e.to_string(), || input_hadamard_fallback(x, suh)),
+        Err(e) => INPUT_H_OP.fallback(&e.to_string(), fallback),
     }
 }
 
@@ -188,11 +233,15 @@ fn input_hadamard_fallback(x: &Tensor, suh: &Tensor) -> Result<Tensor, String> {
     Tensor::from_vec(out, (x.elem_count(),), x.device()).map_err(|e| e.to_string())
 }
 
-struct FusedInputH;
+struct FusedH128 {
+    after: bool,
+    #[cfg_attr(not(feature = "gpu-cuda"), allow(dead_code))]
+    out_dtype: DType,
+}
 
-impl CustomOp2 for FusedInputH {
+impl CustomOp2 for FusedH128 {
     fn name(&self) -> &'static str {
-        "exlama_fused_input_h128"
+        "exllama_fused_h128"
     }
 
     fn cpu_fwd(
@@ -204,7 +253,12 @@ impl CustomOp2 for FusedInputH {
     ) -> candle_core::Result<(CpuStorage, Shape)> {
         let x = s1.as_slice::<f32>()?;
         let su = s2.as_slice::<f32>()?;
-        let out = input_hadamard_f32(
+        let h = if self.after {
+            output_hadamard_scale_f32
+        } else {
+            input_hadamard_f32
+        };
+        let out = h(
             &x[l1.start_offset()..l1.start_offset() + l1.shape().elem_count()],
             &su[l2.start_offset()..l2.start_offset() + l2.shape().elem_count()],
         )
@@ -221,10 +275,15 @@ impl CustomOp2 for FusedInputH {
         l2: &Layout,
     ) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
         use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
-        let x = s1.as_cuda_slice::<f32>()?;
         let su = s2.as_cuda_slice::<f32>()?;
         let len = l1.shape().elem_count();
-        let out = unsafe { s1.device.alloc::<f32>(len)? };
+        let half_out = self.out_dtype == DType::F16;
+        let out = unsafe { alloc_activation(&s1.device, len, half_out)? };
+        let half_in = u32::from(matches!(
+            s1.slice,
+            candle_core::cuda_backend::CudaStorageSlice::F16(_)
+        ));
+        let half_out = u32::from(half_out);
         let func = s1.device.get_or_load_custom_func(
             "exl3_input_h128",
             "exllama_exl3_h128",
@@ -233,17 +292,19 @@ impl CustomOp2 for FusedInputH {
         let blocks_u = (len / 128) as u32;
         let sx = l1.start_offset() as u32;
         let ss = l2.start_offset() as u32;
-        let after = 0u32;
+        let after = u32::from(self.after);
         let scale = 1.0f32 / (128.0f32).sqrt();
         let mut args = func.builder();
-        args.arg(x)
-            .arg(su)
-            .arg(&out)
-            .arg(&blocks_u)
+        push_float_storage(&mut args, s1)?;
+        args.arg(su);
+        push_float_storage(&mut args, &out)?;
+        args.arg(&blocks_u)
             .arg(&scale)
             .arg(&sx)
             .arg(&ss)
-            .arg(&after);
+            .arg(&after)
+            .arg(&half_in)
+            .arg(&half_out);
         let cfg = LaunchConfig {
             grid_dim: (blocks_u, 1, 1),
             block_dim: (128, 1, 1),
@@ -253,10 +314,7 @@ impl CustomOp2 for FusedInputH {
             args.launch(cfg)
                 .map_err(|e| candle_core::Error::Cuda(Box::new(e)))?
         };
-        Ok((
-            candle_core::CudaStorage::wrap_cuda_slice(out, s1.device.clone()),
-            l1.shape().clone(),
-        ))
+        Ok((out, l1.shape().clone()))
     }
 }
 
@@ -274,14 +332,18 @@ const INPUT_H_PTX: &str = r#"
     .param .f32 p_scale,
     .param .u32 p_start_x,
     .param .u32 p_start_su,
-    .param .u32 p_after
+    .param .u32 p_after,
+    .param .u32 p_half_in,
+    .param .u32 p_half_out
 )
 {
     .reg .u32 %blk, %tidv, %idx, %ix, %is, %off, %off2, %partner, %bit, %after;
     .reg .u32 %sbase, %saddr;
     .reg .u64 %rd1, %rd2, %rd3, %rd4;
     .reg .f32 %val, %other, %scale, %sv;
-    .reg .pred %padd, %pA, %pB;
+    .reg .pred %padd, %pA, %pB, %pHI, %pHO;
+    .reg .b16 %h;
+    .reg .u32 %width, %flag;
     .shared .f32 sdata[128];
 
     mov.u32 %sbase, sdata;
@@ -299,9 +361,14 @@ const INPUT_H_PTX: &str = r#"
     add.u32 %ix, %ix, %idx;
     add.u32 %is, %is, %idx;
 
-    mul.wide.u32 %rd4, %ix, 4;
+    ld.param.u32 %flag, [p_half_in];
+    setp.ne.u32 %pHI, %flag, 0;
+    selp.u32 %width, 2, 4, %pHI;
+    mul.wide.u32 %rd4, %ix, %width;
     add.u64 %rd4, %rd1, %rd4;
-    ld.global.f32 %val, [%rd4];
+    @!%pHI ld.global.f32 %val, [%rd4];
+    @%pHI ld.global.b16 %h, [%rd4];
+    @%pHI cvt.f32.f16 %val, %h;
     mul.wide.u32 %rd4, %is, 4;
     add.u64 %rd4, %rd2, %rd4;
     ld.global.f32 %sv, [%rd4];
@@ -373,9 +440,14 @@ const INPUT_H_PTX: &str = r#"
     setp.ne.u32 %pB, %after, 0;
     @%pB mul.f32 %val, %val, %sv;
     mul.f32 %val, %val, %scale;
-    mul.wide.u32 %rd4, %idx, 4;
+    ld.param.u32 %flag, [p_half_out];
+    setp.ne.u32 %pHO, %flag, 0;
+    selp.u32 %width, 2, 4, %pHO;
+    mul.wide.u32 %rd4, %idx, %width;
     add.u64 %rd4, %rd3, %rd4;
-    st.global.f32 [%rd4], %val;
+    @!%pHO st.global.f32 [%rd4], %val;
+    @%pHO cvt.rn.f16.f32 %h, %val;
+    @%pHO st.global.b16 [%rd4], %h;
     ret;
 }
 "#;
@@ -384,13 +456,19 @@ const INPUT_H_PTX: &str = r#"
 /// at load. `x` is 1-D `(cols,)` or 2-D `(rows, cols)`; the reduction is always
 /// over the last dim (one scale per row/head).
 pub(crate) fn rms_norm(x: &Tensor, w1: &Tensor, eps: f32) -> Result<Tensor, String> {
-    if !RMS_OP.ready() {
-        return rms_norm_fallback(x, w1, eps);
+    let fallback = || {
+        let xf = x.to_dtype(DType::F32).map_err(|e| e.to_string())?;
+        rms_norm_fallback(&xf, w1, eps)?
+            .to_dtype(x.dtype())
+            .map_err(|e| e.to_string())
+    };
+    if !RMS_OP.ready() || (x.dtype() == DType::F16 && !x.device().is_cuda()) {
+        return fallback();
     }
     let op = FusedRmsNorm { eps };
     match x.apply_op2_no_bwd(w1, &op) {
         Ok(t) => Ok(t),
-        Err(e) => RMS_OP.fallback(&e.to_string(), || rms_norm_fallback(x, w1, eps)),
+        Err(e) => RMS_OP.fallback(&e.to_string(), fallback),
     }
 }
 
@@ -471,7 +549,6 @@ impl CustomOp2 for FusedRmsNorm {
     ) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
         use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
 
-        let x = s1.as_cuda_slice::<f32>()?;
         let w = s2.as_cuda_slice::<f32>()?;
         let dims = l1.dims();
         let (rows, cols) = if dims.len() == 2 {
@@ -490,10 +567,17 @@ impl CustomOp2 for FusedRmsNorm {
         } else {
             l2.stride()[0]
         };
-        let func =
-            s1.device
-                .get_or_load_custom_func("rmsnorm_f32", "exllama_fused_rms", RMS_NORM_PTX)?;
-        let out = unsafe { s1.device.alloc::<f32>(rows * cols)? };
+        let func = s1.device.get_or_load_custom_func(
+            "rmsnorm_storage",
+            "exllama_fused_rms",
+            RMS_NORM_PTX,
+        )?;
+        let half = matches!(
+            s1.slice,
+            candle_core::cuda_backend::CudaStorageSlice::F16(_)
+        );
+        let out = unsafe { alloc_activation(&s1.device, rows * cols, half)? };
+        let width = if half { 2u32 } else { 4u32 };
         let cfg = LaunchConfig {
             grid_dim: (rows as u32, 1, 1),
             block_dim: (256, 1, 1),
@@ -504,25 +588,23 @@ impl CustomOp2 for FusedRmsNorm {
         let (sx0_u, sx1_u, sw_u) = (sx0 as u32, sx1 as u32, sw as u32);
         let (ox_u, ow_u) = (l1.start_offset() as u32, l2.start_offset() as u32);
         let mut args = func.builder();
-        args.arg(x)
-            .arg(w)
-            .arg(&out)
-            .arg(&rows_u)
+        push_float_storage(&mut args, s1)?;
+        args.arg(w);
+        push_float_storage(&mut args, &out)?;
+        args.arg(&rows_u)
             .arg(&cols_u)
             .arg(&sx0_u)
             .arg(&sx1_u)
             .arg(&ox_u)
             .arg(&sw_u)
             .arg(&ow_u)
-            .arg(&self.eps);
+            .arg(&self.eps)
+            .arg(&width);
         unsafe {
             args.launch(cfg)
                 .map_err(|e| candle_core::Error::Cuda(Box::new(e)))?
         };
-        Ok((
-            candle_core::CudaStorage::wrap_cuda_slice(out, s1.device.clone()),
-            l1.shape().clone(),
-        ))
+        Ok((out, l1.shape().clone()))
     }
 }
 
@@ -536,8 +618,14 @@ pub(crate) fn rope(
     head_len: usize,
     half: usize,
 ) -> Result<Tensor, String> {
-    if !ROPE_OP.ready() {
-        return rope_fallback(x, cos, sin, heads, head_len, half);
+    let fallback = || {
+        let xf = x.to_dtype(DType::F32).map_err(|e| e.to_string())?;
+        rope_fallback(&xf, cos, sin, heads, head_len, half)?
+            .to_dtype(x.dtype())
+            .map_err(|e| e.to_string())
+    };
+    if !ROPE_OP.ready() || (x.dtype() == DType::F16 && !x.device().is_cuda()) {
+        return fallback();
     }
     let op = FusedRope {
         heads,
@@ -546,9 +634,7 @@ pub(crate) fn rope(
     };
     match x.apply_op3_no_bwd(cos, sin, &op) {
         Ok(t) => Ok(t),
-        Err(e) => ROPE_OP.fallback(&e.to_string(), || {
-            rope_fallback(x, cos, sin, heads, head_len, half)
-        }),
+        Err(e) => ROPE_OP.fallback(&e.to_string(), fallback),
     }
 }
 
@@ -674,14 +760,18 @@ impl CustomOp3 for FusedRope {
     ) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
         use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
 
-        let x = s1.as_cuda_slice::<f32>()?;
         let cos = s2.as_cuda_slice::<f32>()?;
         let sin = s3.as_cuda_slice::<f32>()?;
         let total = (self.heads * self.head_len) as u32;
-        let func = s1
-            .device
-            .get_or_load_custom_func("rope_f32", "exllama_fused_rope", ROPE_PTX)?;
-        let out = unsafe { s1.device.alloc::<f32>(total as usize)? };
+        let func =
+            s1.device
+                .get_or_load_custom_func("rope_storage", "exllama_fused_rope", ROPE_PTX)?;
+        let half = matches!(
+            s1.slice,
+            candle_core::cuda_backend::CudaStorageSlice::F16(_)
+        );
+        let out = unsafe { alloc_activation(&s1.device, total as usize, half)? };
+        let width = if half { 2u32 } else { 4u32 };
         let cfg = LaunchConfig {
             grid_dim: (total.div_ceil(256), 1, 1),
             block_dim: (256, 1, 1),
@@ -703,11 +793,10 @@ impl CustomOp3 for FusedRope {
         let (sc_u, oc_u) = (sc as u32, l2.start_offset() as u32);
         let (ss_u, os_u) = (ss as u32, l3.start_offset() as u32);
         let mut args = func.builder();
-        args.arg(x)
-            .arg(cos)
-            .arg(sin)
-            .arg(&out)
-            .arg(&heads_u)
+        push_float_storage(&mut args, s1)?;
+        args.arg(cos).arg(sin);
+        push_float_storage(&mut args, &out)?;
+        args.arg(&heads_u)
             .arg(&hlen_u)
             .arg(&half_u)
             .arg(&sx_u)
@@ -715,15 +804,13 @@ impl CustomOp3 for FusedRope {
             .arg(&sc_u)
             .arg(&oc_u)
             .arg(&ss_u)
-            .arg(&os_u);
+            .arg(&os_u)
+            .arg(&width);
         unsafe {
             args.launch(cfg)
                 .map_err(|e| candle_core::Error::Cuda(Box::new(e)))?
         };
-        Ok((
-            candle_core::CudaStorage::wrap_cuda_slice(out, s1.device.clone()),
-            l1.shape().clone(),
-        ))
+        Ok((out, l1.shape().clone()))
     }
 }
 
@@ -733,7 +820,7 @@ const RMS_NORM_PTX: &str = r#"
 .target sm_70
 .address_size 64
 
-.visible .entry rmsnorm_f32(
+.visible .entry rmsnorm_storage(
     .param .u64 p_x,
     .param .u64 p_w,
     .param .u64 p_y,
@@ -744,10 +831,12 @@ const RMS_NORM_PTX: &str = r#"
     .param .u32 p_ox,
     .param .u32 p_sw,
     .param .u32 p_ow,
-    .param .f32 p_eps
+    .param .f32 p_eps,
+    .param .u32 p_width
 )
 {
-    .reg .pred %p<5>;
+    .reg .pred %p<6>;
+    .reg .b16 %h;
     .reg .b32 %r<24>;
     .reg .f32 %f<9>;
     .reg .b64 %rd<12>;
@@ -763,6 +852,8 @@ const RMS_NORM_PTX: &str = r#"
     ld.param.u32 %r5, [p_sw];
     ld.param.u32 %r6, [p_ow];
     ld.param.f32 %f1, [p_eps];
+    ld.param.u32 %r23, [p_width];
+    setp.eq.u32 %p5, %r23, 2;
 
     mov.u32 %r10, %tid.x;
     mov.u32 %r11, %ctaid.x;
@@ -774,9 +865,11 @@ sum_loop:
     setp.ge.u32 %p1, %r13, %r1;
     @%p1 bra sum_done;
     mad.lo.u32 %r14, %r13, %r3, %r12;
-    mul.wide.u32 %rd4, %r14, 4;
+    mul.wide.u32 %rd4, %r14, %r23;
     add.u64 %rd5, %rd1, %rd4;
-    ld.global.f32 %f3, [%rd5];
+    @!%p5 ld.global.f32 %f3, [%rd5];
+    @%p5 ld.global.b16 %h, [%rd5];
+    @%p5 cvt.f32.f16 %f3, %h;
     fma.rn.f32 %f2, %f3, %f3, %f2;
     add.u32 %r13, %r13, 256;
     bra sum_loop;
@@ -817,19 +910,19 @@ red_done:
     div.rn.f32 %f6, %f6, %f7;
     add.f32 %f6, %f6, %f1;
     rsqrt.approx.f32 %f6, %f6;
-    setp.eq.u32 %p4, %r10, 0;
-    @%p4 st.shared.f32 [sdata], %f6;
-    bar.sync 0;
-    ld.shared.f32 %f6, [sdata];
+    // Keep the scale in registers: writing sdata[0] here could race
+    // with another warp still reading the sum.
 
     mov.u32 %r13, %r10;
 out_loop:
     setp.ge.u32 %p1, %r13, %r1;
     @%p1 bra out_done;
     mad.lo.u32 %r14, %r13, %r3, %r12;
-    mul.wide.u32 %rd4, %r14, 4;
+    mul.wide.u32 %rd4, %r14, %r23;
     add.u64 %rd5, %rd1, %rd4;
-    ld.global.f32 %f3, [%rd5];
+    @!%p5 ld.global.f32 %f3, [%rd5];
+    @%p5 ld.global.b16 %h, [%rd5];
+    @%p5 cvt.f32.f16 %f3, %h;
     mad.lo.u32 %r20, %r13, %r5, %r6;
     mul.wide.u32 %rd7, %r20, 4;
     add.u64 %rd8, %rd2, %rd7;
@@ -837,9 +930,11 @@ out_loop:
     mul.f32 %f3, %f3, %f6;
     mul.f32 %f3, %f3, %f7;
     mad.lo.u32 %r21, %r11, %r1, %r13;
-    mul.wide.u32 %rd9, %r21, 4;
+    mul.wide.u32 %rd9, %r21, %r23;
     add.u64 %rd10, %rd3, %rd9;
-    st.global.f32 [%rd10], %f3;
+    @!%p5 st.global.f32 [%rd10], %f3;
+    @%p5 cvt.rn.f16.f32 %h, %f3;
+    @%p5 st.global.b16 [%rd10], %h;
     add.u32 %r13, %r13, 256;
     bra out_loop;
 
@@ -854,7 +949,7 @@ const ROPE_PTX: &str = r#"
 .target sm_70
 .address_size 64
 
-.visible .entry rope_f32(
+.visible .entry rope_storage(
     .param .u64 p_x,
     .param .u64 p_c,
     .param .u64 p_s,
@@ -867,10 +962,14 @@ const ROPE_PTX: &str = r#"
     .param .u32 p_sc,
     .param .u32 p_oc,
     .param .u32 p_ss,
-    .param .u32 p_os
+    .param .u32 p_os,
+    .param .u32 p_width
 )
 {
     .reg .pred %p<6>;
+    .reg .pred %is_half;
+    .reg .b16 %h;
+    .reg .u32 %width;
     .reg .b32 %r<26>;
     .reg .f32 %f<9>;
     .reg .b64 %rd<12>;
@@ -888,6 +987,8 @@ const ROPE_PTX: &str = r#"
     ld.param.u32 %r7, [p_oc];
     ld.param.u32 %r8, [p_ss];
     ld.param.u32 %r9, [p_os];
+    ld.param.u32 %width, [p_width];
+    setp.eq.u32 %is_half, %width, 2;
 
     mov.u32 %r10, %ctaid.x;
     mov.u32 %r11, %ntid.x;
@@ -902,9 +1003,11 @@ const ROPE_PTX: &str = r#"
     sub.u32 %r16, %r12, %r15;
 
     mad.lo.u32 %r17, %r12, %r4, %r5;
-    mul.wide.u32 %rd5, %r17, 4;
+    mul.wide.u32 %rd5, %r17, %width;
     add.u64 %rd5, %rd1, %rd5;
-    ld.global.f32 %f1, [%rd5];
+    @!%is_half ld.global.f32 %f1, [%rd5];
+    @%is_half ld.global.b16 %h, [%rd5];
+    @%is_half cvt.f32.f16 %f1, %h;
 
     add.u32 %r18, %r3, %r3;
     setp.ge.u32 %p2, %r16, %r18;
@@ -929,9 +1032,11 @@ const ROPE_PTX: &str = r#"
     // `other` is a dim index; add this head's base before reading x.
     add.u32 %r21, %r21, %r15;
     mad.lo.u32 %r24, %r21, %r4, %r5;
-    mul.wide.u32 %rd8, %r24, 4;
+    mul.wide.u32 %rd8, %r24, %width;
     add.u64 %rd8, %rd1, %rd8;
-    ld.global.f32 %f4, [%rd8];
+    @!%is_half ld.global.f32 %f4, [%rd8];
+    @%is_half ld.global.b16 %h, [%rd8];
+    @%is_half cvt.f32.f16 %f4, %h;
 
     mul.f32 %f5, %f1, %f2;
     fma.rn.f32 %f6, %f4, %f3, %f5;
@@ -944,9 +1049,11 @@ tail:
     mov.f32 %f5, %f1;
 
 store:
-    mul.wide.u32 %rd9, %r12, 4;
+    mul.wide.u32 %rd9, %r12, %width;
     add.u64 %rd9, %rd4, %rd9;
-    st.global.f32 [%rd9], %f5;
+    @!%is_half st.global.f32 [%rd9], %f5;
+    @%is_half cvt.rn.f16.f32 %h, %f5;
+    @%is_half st.global.b16 [%rd9], %h;
 
 done:
     ret;
@@ -977,12 +1084,18 @@ fn silu(v: f32) -> f32 {
 /// Gated RMSNorm for the DeltaNet output: per row,
 /// `o / sqrt(mean(o^2) + eps) * w * silu(z)`. `w` is the *raw* norm weight.
 pub(crate) fn gated_norm(o: &Tensor, w: &Tensor, z: &Tensor, eps: f32) -> Result<Tensor, String> {
-    if !GATED_OP.ready() {
-        return gated_norm_fallback(o, w, z, eps);
+    let fallback = || {
+        let zf = z.to_dtype(DType::F32).map_err(|e| e.to_string())?;
+        gated_norm_fallback(o, w, &zf, eps)?
+            .to_dtype(z.dtype())
+            .map_err(|e| e.to_string())
+    };
+    if !GATED_OP.ready() || (z.dtype() == DType::F16 && !z.device().is_cuda()) {
+        return fallback();
     }
     match o.apply_op3_no_bwd(w, z, &FusedGatedNorm { eps }) {
         Ok(t) => Ok(t),
-        Err(e) => GATED_OP.fallback(&e.to_string(), || gated_norm_fallback(o, w, z, eps)),
+        Err(e) => GATED_OP.fallback(&e.to_string(), fallback),
     }
 }
 
@@ -1062,15 +1175,19 @@ impl CustomOp3 for FusedGatedNorm {
         use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
         let o = s1.as_cuda_slice::<f32>()?;
         let w = s2.as_cuda_slice::<f32>()?;
-        let z = s3.as_cuda_slice::<f32>()?;
         let rows = l1.dim(0)?;
         let cols = l1.dim(1)?;
         let func = s1.device.get_or_load_custom_func(
-            "gated_norm_f32",
+            "gated_norm_storage",
             "exllama_fused_gated_norm",
             GATED_NORM_PTX,
         )?;
-        let out = unsafe { s1.device.alloc::<f32>(rows * cols)? };
+        let half = matches!(
+            s3.slice,
+            candle_core::cuda_backend::CudaStorageSlice::F16(_)
+        );
+        let out = unsafe { alloc_activation(&s1.device, rows * cols, half)? };
+        let width = if half { 2u32 } else { 4u32 };
         let cfg = LaunchConfig {
             grid_dim: (rows as u32, 1, 1),
             block_dim: (256, 1, 1),
@@ -1089,11 +1206,10 @@ impl CustomOp3 for FusedGatedNorm {
             l3.start_offset() as u32,
         );
         let mut args = func.builder();
-        args.arg(o)
-            .arg(w)
-            .arg(z)
-            .arg(&out)
-            .arg(&cols_u)
+        args.arg(o).arg(w);
+        push_float_storage(&mut args, s3)?;
+        push_float_storage(&mut args, &out)?;
+        args.arg(&cols_u)
             .arg(&so0)
             .arg(&so1)
             .arg(&soff)
@@ -1102,15 +1218,13 @@ impl CustomOp3 for FusedGatedNorm {
             .arg(&sz0)
             .arg(&sz1)
             .arg(&zoff)
-            .arg(&self.eps);
+            .arg(&self.eps)
+            .arg(&width);
         unsafe {
             args.launch(cfg)
                 .map_err(|e| candle_core::Error::Cuda(Box::new(e)))?
         };
-        Ok((
-            candle_core::CudaStorage::wrap_cuda_slice(out, s1.device.clone()),
-            l1.shape().clone(),
-        ))
+        Ok((out, l1.shape().clone()))
     }
 }
 
@@ -1257,12 +1371,18 @@ impl CustomOp3 for FusedDeltaNetGates {
 /// Stable softmax over dim 1 of a `(nkv, tlen, groups)` tensor, after scaling
 /// each score by `scale`.
 pub(crate) fn softmax(x: &Tensor, scale: f32) -> Result<Tensor, String> {
-    if !SOFTMAX_OP.ready() {
-        return softmax_fallback(x, scale);
+    let fallback = || {
+        let xf = x.to_dtype(DType::F32).map_err(|e| e.to_string())?;
+        softmax_fallback(&xf, scale)?
+            .to_dtype(x.dtype())
+            .map_err(|e| e.to_string())
+    };
+    if !SOFTMAX_OP.ready() || (x.dtype() == DType::F16 && !x.device().is_cuda()) {
+        return fallback();
     }
     match x.apply_op1_no_bwd(&FusedSoftmax { scale }) {
         Ok(t) => Ok(t),
-        Err(e) => SOFTMAX_OP.fallback(&e.to_string(), || softmax_fallback(x, scale)),
+        Err(e) => SOFTMAX_OP.fallback(&e.to_string(), fallback),
     }
 }
 
@@ -1290,7 +1410,7 @@ impl CustomOp1 for FusedSoftmax {
     fn cpu_fwd(&self, s: &CpuStorage, l: &Layout) -> candle_core::Result<(CpuStorage, Shape)> {
         let v = s.as_slice::<f32>()?;
         let (nkv, tlen, groups) = (l.dim(0)?, l.dim(1)?, l.dim(2)?);
-        let mut out = vec![0.0f32; v.len()];
+        let mut out = vec![0.0f32; l.shape().elem_count()];
         for kh in 0..nkv {
             for g in 0..groups {
                 let mut mx = f32::NEG_INFINITY;
@@ -1330,14 +1450,15 @@ impl CustomOp1 for FusedSoftmax {
         l: &Layout,
     ) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
         use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
-        let x = s.as_cuda_slice::<f32>()?;
         let (nkv, tlen, groups) = (l.dim(0)?, l.dim(1)?, l.dim(2)?);
         let func = s.device.get_or_load_custom_func(
-            "softmax_f32",
+            "softmax_storage",
             "exllama_fused_softmax",
             SOFTMAX_PTX,
         )?;
-        let out = unsafe { s.device.alloc::<f32>(x.len())? };
+        let half = matches!(s.slice, candle_core::cuda_backend::CudaStorageSlice::F16(_));
+        let out = unsafe { alloc_activation(&s.device, l.shape().elem_count(), half)? };
+        let width = if half { 2u32 } else { 4u32 };
         let cfg = LaunchConfig {
             grid_dim: ((nkv * groups) as u32, 1, 1),
             block_dim: (256, 1, 1),
@@ -1351,23 +1472,21 @@ impl CustomOp1 for FusedSoftmax {
             l.start_offset() as u32,
         );
         let mut args = func.builder();
-        args.arg(x)
-            .arg(&out)
-            .arg(&tlen_u)
+        push_float_storage(&mut args, s)?;
+        push_float_storage(&mut args, &out)?;
+        args.arg(&tlen_u)
             .arg(&groups_u)
             .arg(&s0)
             .arg(&s1)
             .arg(&s2)
             .arg(&off)
-            .arg(&scale);
+            .arg(&scale)
+            .arg(&width);
         unsafe {
             args.launch(cfg)
                 .map_err(|e| candle_core::Error::Cuda(Box::new(e)))?
         };
-        Ok((
-            candle_core::CudaStorage::wrap_cuda_slice(out, s.device.clone()),
-            l.shape().clone(),
-        ))
+        Ok((out, l.shape().clone()))
     }
 }
 
@@ -1377,12 +1496,22 @@ pub(crate) fn sigmoid_gate(out: &Tensor, gate: &Tensor) -> Result<Tensor, String
     // kernels below index it linearly, so make the operands contiguous first.
     let out = out.contiguous().map_err(|e| e.to_string())?;
     let gate = gate.contiguous().map_err(|e| e.to_string())?;
-    if !SIGMOID_OP.ready() {
-        return sigmoid_gate_fallback(&out, &gate);
+    if out.shape() != gate.shape() || out.dtype() != gate.dtype() {
+        return Err("sigmoid gate requires the same shape and dtype for both operands".into());
+    }
+    let fallback = || {
+        let of = out.to_dtype(DType::F32).map_err(|e| e.to_string())?;
+        let gf = gate.to_dtype(DType::F32).map_err(|e| e.to_string())?;
+        sigmoid_gate_fallback(&of, &gf)?
+            .to_dtype(out.dtype())
+            .map_err(|e| e.to_string())
+    };
+    if !SIGMOID_OP.ready() || (out.dtype() == DType::F16 && !out.device().is_cuda()) {
+        return fallback();
     }
     match out.apply_op2_no_bwd(&gate, &FusedSigmoidGate) {
         Ok(t) => Ok(t),
-        Err(e) => SIGMOID_OP.fallback(&e.to_string(), || sigmoid_gate_fallback(&out, &gate)),
+        Err(e) => SIGMOID_OP.fallback(&e.to_string(), fallback),
     }
 }
 
@@ -1415,7 +1544,7 @@ impl CustomOp2 for FusedSigmoidGate {
     ) -> candle_core::Result<(CpuStorage, Shape)> {
         let a = s1.as_slice::<f32>()?;
         let b = s2.as_slice::<f32>()?;
-        let n = a.len();
+        let n = l1.shape().elem_count();
         let mut out = vec![0.0f32; n];
         for i in 0..n {
             let x = a[l1.start_offset() + i];
@@ -1431,30 +1560,34 @@ impl CustomOp2 for FusedSigmoidGate {
         s1: &candle_core::CudaStorage,
         l1: &Layout,
         s2: &candle_core::CudaStorage,
-        _l2: &Layout,
+        l2: &Layout,
     ) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
         use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
-        let a = s1.as_cuda_slice::<f32>()?;
-        let b = s2.as_cuda_slice::<f32>()?;
-        let n = a.len();
+        let n = l1.shape().elem_count();
         let func = s1.device.get_or_load_custom_func(
-            "sigmoid_gate_f32",
+            "sigmoid_gate_storage",
             "exllama_fused_sigmoid_gate",
             SIGMOID_PTX,
         )?;
-        let out = unsafe { s1.device.alloc::<f32>(n)? };
+        let half = matches!(
+            s1.slice,
+            candle_core::cuda_backend::CudaStorageSlice::F16(_)
+        );
+        let out = unsafe { alloc_activation(&s1.device, n, half)? };
+        let width = if half { 2u32 } else { 4u32 };
         let cfg = LaunchConfig::for_num_elems(n as u32);
         let n_u = n as u32;
         let mut args = func.builder();
-        args.arg(a).arg(b).arg(&out).arg(&n_u);
+        let (ox, og) = (l1.start_offset() as u32, l2.start_offset() as u32);
+        push_float_storage(&mut args, s1)?;
+        push_float_storage(&mut args, s2)?;
+        push_float_storage(&mut args, &out)?;
+        args.arg(&n_u).arg(&ox).arg(&og).arg(&width);
         unsafe {
             args.launch(cfg)
                 .map_err(|e| candle_core::Error::Cuda(Box::new(e)))?
         };
-        Ok((
-            candle_core::CudaStorage::wrap_cuda_slice(out, s1.device.clone()),
-            l1.shape().clone(),
-        ))
+        Ok((out, l1.shape().clone()))
     }
 }
 
@@ -1738,16 +1871,20 @@ const GATED_NORM_PTX: &str = r#"
 .target sm_70
 .address_size 64
 
-.visible .entry gated_norm_f32(
+.visible .entry gated_norm_storage(
     .param .u64 p_o, .param .u64 p_w, .param .u64 p_z, .param .u64 p_y,
     .param .u32 p_cols,
     .param .u32 p_so0, .param .u32 p_so1, .param .u32 p_oo,
     .param .u32 p_sw, .param .u32 p_wo,
     .param .u32 p_sz0, .param .u32 p_sz1, .param .u32 p_zo,
-    .param .f32 p_eps
+    .param .f32 p_eps,
+    .param .u32 p_width
 )
 {
     .reg .pred %p<5>;
+    .reg .pred %is_half;
+    .reg .b16 %h;
+    .reg .u32 %width;
     .reg .b32 %r<24>;
     .reg .f32 %f<9>;
     .reg .b64 %rd<12>;
@@ -1767,6 +1904,8 @@ const GATED_NORM_PTX: &str = r#"
     ld.param.u32 %r8, [p_sz1];
     ld.param.u32 %r9, [p_zo];
     ld.param.f32 %f1, [p_eps];
+    ld.param.u32 %width, [p_width];
+    setp.eq.u32 %is_half, %width, 2;
 
     mov.u32 %r10, %tid.x;
     mov.u32 %r11, %ctaid.x;
@@ -1820,10 +1959,8 @@ red_done:
     div.rn.f32 %f6, %f6, %f7;
     add.f32 %f6, %f6, %f1;
     rsqrt.approx.f32 %f6, %f6;
-    setp.eq.u32 %p4, %r10, 0;
-    @%p4 st.shared.f32 [sdata], %f6;
-    bar.sync 0;
-    ld.shared.f32 %f6, [sdata];
+    // Keep the scale in registers: writing sdata[0] here could race
+    // with another warp still reading the sum.
 
     mov.u32 %r13, %r10;
 out_loop:
@@ -1840,9 +1977,11 @@ out_loop:
     // z index = row*s_z0 + c*s_z1 + z_offset
     mad.lo.u32 %r21, %r11, %r7, %r9;
     mad.lo.u32 %r21, %r13, %r8, %r21;
-    mul.wide.u32 %rd7, %r21, 4;
+    mul.wide.u32 %rd7, %r21, %width;
     add.u64 %rd7, %rd3, %rd7;
-    ld.global.f32 %f8, [%rd7];
+    @!%is_half ld.global.f32 %f8, [%rd7];
+    @%is_half ld.global.b16 %h, [%rd7];
+    @%is_half cvt.f32.f16 %f8, %h;
     // silu(z) = z / (1 + exp(-z))
     neg.f32 %f4, %f8;
     mul.f32 %f4, %f4, 1.44269504;
@@ -1854,9 +1993,11 @@ out_loop:
     mul.f32 %f3, %f3, %f7;
     mul.f32 %f3, %f3, %f8;
     mad.lo.u32 %r23, %r11, %r1, %r13;
-    mul.wide.u32 %rd8, %r23, 4;
+    mul.wide.u32 %rd8, %r23, %width;
     add.u64 %rd8, %rd4, %rd8;
-    st.global.f32 [%rd8], %f3;
+    @!%is_half st.global.f32 [%rd8], %f3;
+    @%is_half cvt.rn.f16.f32 %h, %f3;
+    @%is_half st.global.b16 [%rd8], %h;
     add.u32 %r13, %r13, 256;
     bra out_loop;
 
@@ -1956,18 +2097,22 @@ const SOFTMAX_PTX: &str = r#"
 .target sm_70
 .address_size 64
 
-.visible .entry softmax_f32(
+.visible .entry softmax_storage(
     .param .u64 p_x, .param .u64 p_y,
     .param .u32 p_tlen, .param .u32 p_groups,
     .param .u32 p_s0, .param .u32 p_s1, .param .u32 p_s2, .param .u32 p_off,
-    .param .f32 p_scale
+    .param .f32 p_scale,
+    .param .u32 p_width
 )
 {
     .reg .pred %p<4>;
+    .reg .pred %is_half;
+    .reg .b16 %h;
+    .reg .u32 %width;
     .reg .b32 %r<20>;
     .reg .f32 %f<8>;
     .reg .b64 %rd<10>;
-    .shared .align 4 .f32 sdata[512];
+    .shared .align 4 .f32 sdata[256];
 
     ld.param.u64 %rd1, [p_x];
     ld.param.u64 %rd2, [p_y];
@@ -1978,6 +2123,8 @@ const SOFTMAX_PTX: &str = r#"
     ld.param.u32 %r5, [p_s2];
     ld.param.u32 %r6, [p_off];
     ld.param.f32 %f1, [p_scale];
+    ld.param.u32 %width, [p_width];
+    setp.eq.u32 %is_half, %width, 2;
     mov.u32 %r7, %ctaid.x;
     // kh = block / groups, g = block % groups
     div.u32 %r8, %r7, %r2;
@@ -1994,9 +2141,11 @@ max_loop:
     setp.ge.u32 %p1, %r13, %r1;
     @%p1 bra max_done;
     mad.lo.u32 %r14, %r13, %r4, %r12;
-    mul.wide.u32 %rd3, %r14, 4;
+    mul.wide.u32 %rd3, %r14, %width;
     add.u64 %rd3, %rd1, %rd3;
-    ld.global.f32 %f3, [%rd3];
+    @!%is_half ld.global.f32 %f3, [%rd3];
+    @%is_half ld.global.b16 %h, [%rd3];
+    @%is_half cvt.f32.f16 %f3, %h;
     mul.f32 %f3, %f3, %f1;
     max.f32 %f2, %f2, %f3;
     add.u32 %r13, %r13, 256;
@@ -2031,16 +2180,20 @@ red_max:
     bra red_max;
 red_max_done:
     ld.shared.f32 %f6, [sdata];
-    // second pass: exp and sum into upper half of shared
+    // All warps must read the max before sdata[0] is reused for the sum.
+    bar.sync 0;
+    // second pass: exp and sum
     mov.f32 %f7, 0f00000000;
     mov.u32 %r13, %r11;
 exp_loop:
     setp.ge.u32 %p1, %r13, %r1;
     @%p1 bra exp_done;
     mad.lo.u32 %r14, %r13, %r4, %r12;
-    mul.wide.u32 %rd3, %r14, 4;
+    mul.wide.u32 %rd3, %r14, %width;
     add.u64 %rd3, %rd1, %rd3;
-    ld.global.f32 %f3, [%rd3];
+    @!%is_half ld.global.f32 %f3, [%rd3];
+    @%is_half ld.global.b16 %h, [%rd3];
+    @%is_half cvt.f32.f16 %f3, %h;
     mul.f32 %f3, %f3, %f1;
     sub.f32 %f3, %f3, %f6;
     mul.f32 %f3, %f3, 1.44269504;
@@ -2086,9 +2239,11 @@ write_loop:
     setp.ge.u32 %p1, %r13, %r1;
     @%p1 bra done;
     mad.lo.u32 %r14, %r13, %r4, %r12;
-    mul.wide.u32 %rd3, %r14, 4;
+    mul.wide.u32 %rd3, %r14, %width;
     add.u64 %rd3, %rd1, %rd3;
-    ld.global.f32 %f3, [%rd3];
+    @!%is_half ld.global.f32 %f3, [%rd3];
+    @%is_half ld.global.b16 %h, [%rd3];
+    @%is_half cvt.f32.f16 %f3, %h;
     mul.f32 %f3, %f3, %f1;
     sub.f32 %f3, %f3, %f6;
     mul.f32 %f3, %f3, 1.44269504;
@@ -2097,9 +2252,11 @@ write_loop:
     // output index = kh*tlen*groups + t*groups + g (block = kh*groups + g)
     mad.lo.u32 %r19, %r8, %r1, %r13;
     mad.lo.u32 %r19, %r19, %r2, %r10;
-    mul.wide.u32 %rd4, %r19, 4;
+    mul.wide.u32 %rd4, %r19, %width;
     add.u64 %rd4, %rd2, %rd4;
-    st.global.f32 [%rd4], %f3;
+    @!%is_half st.global.f32 [%rd4], %f3;
+    @%is_half cvt.rn.f16.f32 %h, %f3;
+    @%is_half st.global.b16 [%rd4], %h;
     add.u32 %r13, %r13, 256;
     bra write_loop;
 
@@ -2114,11 +2271,17 @@ const SIGMOID_PTX: &str = r#"
 .target sm_70
 .address_size 64
 
-.visible .entry sigmoid_gate_f32(
-    .param .u64 p_a, .param .u64 p_b, .param .u64 p_y, .param .u32 p_n
+.visible .entry sigmoid_gate_storage(
+    .param .u64 p_a, .param .u64 p_b, .param .u64 p_y, .param .u32 p_n,
+    .param .u32 p_ox, .param .u32 p_og,
+    .param .u32 p_width
 )
 {
     .reg .pred %p<2>;
+    .reg .pred %is_half;
+    .reg .b16 %h;
+    .reg .u32 %width;
+    .reg .u32 %ox, %og, %ix, %ig;
     .reg .b32 %r<5>;
     .reg .f32 %f<4>;
     .reg .b64 %rd<6>;
@@ -2126,27 +2289,39 @@ const SIGMOID_PTX: &str = r#"
     ld.param.u64 %rd2, [p_b];
     ld.param.u64 %rd3, [p_y];
     ld.param.u32 %r1, [p_n];
+    ld.param.u32 %width, [p_width];
+    setp.eq.u32 %is_half, %width, 2;
     mov.u32 %r2, %ctaid.x;
     mov.u32 %r3, %ntid.x;
     mov.u32 %r4, %tid.x;
     mad.lo.u32 %r4, %r2, %r3, %r4;
     setp.ge.u32 %p1, %r4, %r1;
     @%p1 bra done;
-    mul.wide.u32 %rd4, %r4, 4;
+    ld.param.u32 %ox, [p_ox];
+    ld.param.u32 %og, [p_og];
+    add.u32 %ix, %r4, %ox;
+    add.u32 %ig, %r4, %og;
+    mul.wide.u32 %rd4, %ix, %width;
     add.u64 %rd4, %rd1, %rd4;
-    ld.global.f32 %f1, [%rd4];
-    mul.wide.u32 %rd5, %r4, 4;
+    @!%is_half ld.global.f32 %f1, [%rd4];
+    @%is_half ld.global.b16 %h, [%rd4];
+    @%is_half cvt.f32.f16 %f1, %h;
+    mul.wide.u32 %rd5, %ig, %width;
     add.u64 %rd5, %rd2, %rd5;
-    ld.global.f32 %f2, [%rd5];
+    @!%is_half ld.global.f32 %f2, [%rd5];
+    @%is_half ld.global.b16 %h, [%rd5];
+    @%is_half cvt.f32.f16 %f2, %h;
     neg.f32 %f2, %f2;
     mul.f32 %f2, %f2, 1.44269504;
     ex2.approx.f32 %f2, %f2;
     add.f32 %f2, %f2, 1.0;
     rcp.approx.f32 %f2, %f2;
     mul.f32 %f1, %f1, %f2;
-    mul.wide.u32 %rd5, %r4, 4;
+    mul.wide.u32 %rd5, %r4, %width;
     add.u64 %rd5, %rd3, %rd5;
-    st.global.f32 [%rd5], %f1;
+    @!%is_half st.global.f32 [%rd5], %f1;
+    @%is_half cvt.rn.f16.f32 %h, %f1;
+    @%is_half st.global.b16 [%rd5], %h;
 done:
     ret;
 }
@@ -3100,21 +3275,7 @@ done:
 
 /// `y = svh * H128(t)`, one launch per layer.
 pub(crate) fn output_hadamard(t: &Tensor, svh: &Tensor) -> Result<Tensor, String> {
-    if t.elem_count() != svh.elem_count() || !t.elem_count().is_multiple_of(128) {
-        return Err(format!(
-            "output hadamard: t={} svh={}, want equal non-zero multiples of 128",
-            t.elem_count(),
-            svh.elem_count()
-        ));
-    }
-    static OUTPUT_H_OP: FusedOp = FusedOp::new("output_h128");
-    if !OUTPUT_H_OP.ready() {
-        return output_hadamard_fallback(t, svh);
-    }
-    match t.apply_op2_no_bwd(svh, &FusedOutputH) {
-        Ok(y) => Ok(y),
-        Err(e) => OUTPUT_H_OP.fallback(&e.to_string(), || output_hadamard_fallback(t, svh)),
-    }
+    hadamard(t, svh, true, t.dtype())
 }
 
 fn output_hadamard_fallback(t: &Tensor, svh: &Tensor) -> Result<Tensor, String> {
@@ -3264,80 +3425,6 @@ impl CustomOp2 for FusedPackedDotSplit {
         Ok((
             candle_core::CudaStorage::wrap_cuda_slice(out, s1.device.clone()),
             (self.layout.n,).into(),
-        ))
-    }
-}
-
-/// Output-side H128 + scale vector, one 128-thread block per output block.
-struct FusedOutputH;
-
-impl CustomOp2 for FusedOutputH {
-    fn name(&self) -> &'static str {
-        "exlama_fused_output_h128"
-    }
-
-    fn cpu_fwd(
-        &self,
-        s1: &CpuStorage,
-        l1: &Layout,
-        s2: &CpuStorage,
-        l2: &Layout,
-    ) -> candle_core::Result<(CpuStorage, Shape)> {
-        let t = s1.as_slice::<f32>()?;
-        let sv = s2.as_slice::<f32>()?;
-        let y = output_hadamard_scale_f32(
-            &t[l1.start_offset()..l1.start_offset() + l1.shape().elem_count()],
-            &sv[l2.start_offset()..l2.start_offset() + l2.shape().elem_count()],
-        )
-        .map_err(candle_core::Error::Msg)?;
-        Ok((CpuStorage::F32(y), l1.shape().clone()))
-    }
-
-    #[cfg(feature = "gpu-cuda")]
-    fn cuda_fwd(
-        &self,
-        s1: &candle_core::CudaStorage,
-        l1: &Layout,
-        s2: &candle_core::CudaStorage,
-        l2: &Layout,
-    ) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
-        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
-        let t = s1.as_cuda_slice::<f32>()?;
-        let sv = s2.as_cuda_slice::<f32>()?;
-        let len = l1.shape().elem_count();
-        let out = unsafe { s1.device.alloc::<f32>(len)? };
-        // Same butterfly kernel as the input side; `after = 1` applies the
-        // sign vector after H128 instead of before it.
-        let func = s1.device.get_or_load_custom_func(
-            "exl3_input_h128",
-            "exllama_exl3_h128",
-            INPUT_H_PTX,
-        )?;
-        let blocks = (len / 128) as u32;
-        let scale = 1.0f32 / (128.0f32).sqrt();
-        let (st, ss) = (l1.start_offset() as u32, l2.start_offset() as u32);
-        let after = 1u32;
-        let mut args = func.builder();
-        args.arg(t)
-            .arg(sv)
-            .arg(&out)
-            .arg(&blocks)
-            .arg(&scale)
-            .arg(&st)
-            .arg(&ss)
-            .arg(&after);
-        let cfg = LaunchConfig {
-            grid_dim: (blocks, 1, 1),
-            block_dim: (128, 1, 1),
-            shared_mem_bytes: 128 * 4,
-        };
-        unsafe {
-            args.launch(cfg)
-                .map_err(|e| candle_core::Error::Cuda(Box::new(e)))?
-        };
-        Ok((
-            candle_core::CudaStorage::wrap_cuda_slice(out, s1.device.clone()),
-            l1.shape().clone(),
         ))
     }
 }
@@ -3706,6 +3793,26 @@ fn cuda_packed_linear_matches_cpu_reference() {
     eprintln!("[fused] CUDA packed-linear check passed");
 }
 
+#[cfg(all(test, feature = "gpu-cuda"))]
+fn check_half_output(got: Tensor, expected: Tensor) {
+    assert_eq!(got.dtype(), DType::F16);
+    assert_eq!(got.shape(), expected.shape());
+    let read = |t: Tensor| {
+        t.to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+    };
+    for (g, e) in read(got).iter().zip(read(expected)) {
+        assert!(
+            (g - e).abs() <= 0.0001 + 0.001 * e.abs(),
+            "half output: {g} vs {e}"
+        );
+    }
+}
+
 /// Real-GPU numeric check: the PTX kernels must match the candle-op fallback.
 /// Only runs with `--features gpu-cuda` on a machine with CUDA available.
 #[cfg(all(test, feature = "gpu-cuda"))]
@@ -3747,6 +3854,30 @@ fn cuda_fused_kernels_match_fallback() {
             .unwrap()
             .to_vec1::<f32>()
             .unwrap();
+        let x_half = x.to_dtype(DType::F16).unwrap();
+        let half_got = x_half
+            .apply_op2_no_bwd(&w1, &FusedRmsNorm { eps: 1e-6 })
+            .expect("half RMSNorm CUDA kernel must load");
+        assert_eq!(half_got.dtype(), DType::F16);
+        let half_want = rms_norm_fallback(&x_half.to_dtype(DType::F32).unwrap(), &w1, 1e-6)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let half_got = half_got
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        for (g, e) in half_got.iter().zip(half_want) {
+            assert!(
+                (g - e).abs() <= 0.001 + 0.001 * e.abs(),
+                "half RMSNorm: {g} vs {e}"
+            );
+        }
         let scale = want.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
         for (a, b) in got.iter().zip(&want) {
             assert!(
@@ -3808,6 +3939,24 @@ fn cuda_fused_kernels_match_fallback() {
             assert_eq!(got[h * head_len + d], vals[h * head_len + d]);
         }
     }
+    let xh = x.to_dtype(DType::F16).unwrap();
+    let op = FusedRope {
+        heads,
+        head_len,
+        half,
+    };
+    check_half_output(
+        xh.apply_op3_no_bwd(&cos, &sin, &op).unwrap(),
+        rope_fallback(
+            &xh.to_dtype(DType::F32).unwrap(),
+            &cos,
+            &sin,
+            heads,
+            head_len,
+            half,
+        )
+        .unwrap(),
+    );
     eprintln!("[fused] real-GPU numeric check passed");
 }
 
@@ -3953,6 +4102,13 @@ fn cuda_phase2b_kernels_match_fallback() {
         );
     }
 
+    let zh = z.to_dtype(DType::F16).unwrap();
+    check_half_output(
+        o.apply_op3_no_bwd(&w, &zh, &FusedGatedNorm { eps: 1e-6 })
+            .unwrap(),
+        gated_norm_fallback(&o, &w, &zh.to_dtype(DType::F32).unwrap(), 1e-6).unwrap(),
+    );
+
     // DeltaNet gates.
     let n = 32usize;
     let abv: Vec<f32> = (0..n).map(|i| i as f32 / 4.0 - 4.0).collect();
@@ -4006,6 +4162,26 @@ fn cuda_phase2b_kernels_match_fallback() {
         assert!((a - bb).abs() < 1e-5, "softmax: {} vs {}", a, bb);
     }
 
+    let scores_half = scores.to_dtype(DType::F16).unwrap();
+    check_half_output(
+        scores_half
+            .apply_op1_no_bwd(&FusedSoftmax { scale: 0.5 })
+            .unwrap(),
+        softmax_fallback(&scores_half.to_dtype(DType::F32).unwrap(), 0.5).unwrap(),
+    );
+    // Exercise repeated launches: every warp must read the max before shared
+    // memory is reused for the sum, regardless of scheduling.
+    for _ in 0..16 {
+        let repeat = scores
+            .apply_op1_no_bwd(&FusedSoftmax { scale: 0.5 })
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert_eq!(repeat, got);
+    }
+
     // Sigmoid gate.
     let gv: Vec<f32> = (0..2048).map(|i| i as f32 / 100.0 - 10.0).collect();
     let a = Tensor::from_slice(&gv, (2, 4, 256), &dev).unwrap();
@@ -4031,6 +4207,16 @@ fn cuda_phase2b_kernels_match_fallback() {
             y
         );
     }
+    let ah = a.to_dtype(DType::F16).unwrap();
+    let gh = g.to_dtype(DType::F16).unwrap();
+    check_half_output(
+        ah.apply_op2_no_bwd(&gh, &FusedSigmoidGate).unwrap(),
+        sigmoid_gate_fallback(
+            &ah.to_dtype(DType::F32).unwrap(),
+            &gh.to_dtype(DType::F32).unwrap(),
+        )
+        .unwrap(),
+    );
     eprintln!("[fused] phase 2b real-GPU numeric check passed");
 }
 
@@ -4345,6 +4531,8 @@ struct FusedExllamaGemv {
     // Read only by the CUDA launch (plain-GPU builds still carry it).
     #[allow(dead_code)]
     cfg: usize,
+    #[cfg_attr(not(feature = "gpu-cuda"), allow(dead_code))]
+    half_out: bool,
 }
 
 impl CustomOp2 for FusedExllamaGemv {
@@ -4416,7 +4604,7 @@ impl CustomOp2 for FusedExllamaGemv {
         s1: &candle_core::CudaStorage,
         _l1: &Layout,
         s2: &candle_core::CudaStorage,
-        _l2: &Layout,
+        l2: &Layout,
     ) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
         use candle_core::cuda_backend::cudarc::driver::sys;
         use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
@@ -4428,7 +4616,9 @@ impl CustomOp2 for FusedExllamaGemv {
             ));
         };
         let words = s1.as_cuda_slice::<u32>()?;
-        let x = s2.as_cuda_slice::<f16>()?;
+        let x = s2
+            .as_cuda_slice::<f16>()?
+            .slice(l2.start_offset()..l2.start_offset() + self.layout.k);
         let (ss, _) = self.suh_f16.storage_and_layout();
         let Storage::Cuda(sc) = &*ss else {
             return Err(candle_core::Error::Msg(
@@ -4444,12 +4634,21 @@ impl CustomOp2 for FusedExllamaGemv {
         };
         let svh = vc.as_cuda_slice::<f16>()?;
         let a_had = unsafe { s1.device.alloc::<u16>(self.layout.k)? };
-        let out = unsafe { s1.device.alloc::<f32>(self.layout.n)? };
-        let func = s1.device.get_or_load_custom_func(
-            entry,
-            "exllama_exllamav3_gemv",
-            EXLLAMAV3_GEMV_PTX,
-        )?;
+        let out = unsafe { alloc_activation(&s1.device, self.layout.n, self.half_out)? };
+        let func = if self.half_out {
+            let entry = entry.replacen("ELb1E", "ELb0E", 1);
+            s1.device.get_or_load_custom_func(
+                &entry,
+                "exllama_exllamav3_gemv_f16",
+                include_str!("exllamav3_gemv_f16.ptx"),
+            )?
+        } else {
+            s1.device.get_or_load_custom_func(
+                entry,
+                "exllama_exllamav3_gemv",
+                EXLLAMAV3_GEMV_PTX,
+            )?
+        };
 
         // The narrow instance is compiled with __launch_bounds__(512, 2), so
         // 2 blocks/SM are always co-resident. Cooperative launch needs the
@@ -4487,10 +4686,9 @@ impl CustomOp2 for FusedExllamaGemv {
                 shared_mem_bytes: 0,
             };
             let mut args = func.builder();
-            args.arg(x)
-                .arg(words)
-                .arg(&out)
-                .arg(&m)
+            args.arg(&x).arg(words);
+            push_float_storage(&mut args, &out)?;
+            args.arg(&m)
                 .arg(&k)
                 .arg(&n)
                 .arg(&null_lock)
@@ -4504,10 +4702,7 @@ impl CustomOp2 for FusedExllamaGemv {
             };
             match launched {
                 Ok(_) => {
-                    return Ok((
-                        candle_core::CudaStorage::wrap_cuda_slice(out, s1.device.clone()),
-                        (self.layout.n,).into(),
-                    ));
+                    return Ok((out, (self.layout.n,).into()));
                 }
                 Err(e) => {
                     last = Some(e);
@@ -4573,13 +4768,14 @@ pub(crate) fn exllama_gemv_with_cfg(
         layout,
         cb,
         cfg,
+        half_out: !post_h && x.dtype() == DType::F16,
     };
     match trellis.apply_op2_no_bwd(&xh, &op) {
         Ok(t) => {
             if post_h {
-                output_hadamard(&t, svh)
+                hadamard(&t, svh, true, x.dtype())
             } else {
-                Ok(t)
+                t.to_dtype(x.dtype()).map_err(|e| e.to_string())
             }
         }
         Err(e) => GEMV_OP.fallback(&e.to_string(), || {
@@ -4603,15 +4799,24 @@ fn exllama_gemv_fallback(
     let x_t = x.to_device(&cpu).map_err(|e| e.to_string())?;
     let suh_t = suh.to_device(&cpu).map_err(|e| e.to_string())?;
     let svh_t = svh.to_device(&cpu).map_err(|e| e.to_string())?;
-    let words = words_t.to_vec1::<u32>().map_err(|e| e.to_string())?;
+    let words = words_t
+        .flatten_all()
+        .and_then(|t| t.to_vec1::<u32>())
+        .map_err(|e| e.to_string())?;
     let lut = lut_t.to_vec1::<f32>().map_err(|e| e.to_string())?;
-    let x = x_t.to_vec1::<f32>().map_err(|e| e.to_string())?;
+    let dtype = x.dtype();
+    let x = x_t
+        .to_dtype(DType::F32)
+        .and_then(|t| t.to_vec1::<f32>())
+        .map_err(|e| e.to_string())?;
     let suh = suh_t.to_vec1::<f32>().map_err(|e| e.to_string())?;
     let svh = svh_t.to_vec1::<f32>().map_err(|e| e.to_string())?;
     let xr = input_hadamard_f32(&x, &suh)?;
     let t = crate::exl3::packed_dot_host_impl(&words, layout, &lut, &xr)?;
     let y = output_hadamard_scale_f32(&t, &svh)?;
-    Tensor::from_vec(y, (layout.n,), &dev).map_err(|e| e.to_string())
+    Tensor::from_vec(y, (layout.n,), &dev)
+        .and_then(|t| t.to_dtype(dtype))
+        .map_err(|e| e.to_string())
 }
 
 /// Real-GPU check for the vendored upstream kernel against the exact host
@@ -4692,6 +4897,26 @@ fn cuda_exllamav3_gemv_matches_host_reference() {
         }
     }
     assert_eq!(bad, 0, "{bad} exllamav3 GEMV (CFG1) rows diverge");
+    // Use a nonzero offset: a same-dtype input does not force a new buffer.
+    let xh = Tensor::cat(&[xt.zeros_like().unwrap(), xt], 0)
+        .unwrap()
+        .to_dtype(DType::F16)
+        .unwrap()
+        .narrow(0, layout.k, layout.k)
+        .unwrap();
+    for cfg in 0..=1 {
+        let t = exllama_gemv_with_cfg(&wt, &xh, &st, &vt, &sf, &vf, &lt, 1, layout, cfg).unwrap();
+        assert_eq!(t.dtype(), DType::F16);
+        assert!(GEMV_OP.ready(), "GEMV unexpectedly fell back");
+        assert!(INPUT_H_OP.ready(), "Hadamard unexpectedly fell back");
+        let got = t.to_dtype(DType::F32).unwrap().to_vec1::<f32>().unwrap();
+        for (i, (g, e)) in got.iter().zip(&expect).enumerate() {
+            assert!(
+                (g - e).abs() <= 0.02 + 0.02 * e.abs(),
+                "fp16 CFG{cfg} row {i}: got {g}, expected {e}"
+            );
+        }
+    }
     eprintln!("[fused] exllamav3 GEMV real-GPU check passed (CFG0 + CFG1)");
 }
 
@@ -4770,6 +4995,26 @@ fn cuda_exllamav3_gemv_8bpw_matches_host_reference() {
         }
     }
     assert_eq!(bad, 0, "{bad} exllamav3 8bpw GEMV (CFG1) rows diverge");
+    // Use a nonzero offset: a same-dtype input does not force a new buffer.
+    let xh = Tensor::cat(&[xt.zeros_like().unwrap(), xt], 0)
+        .unwrap()
+        .to_dtype(DType::F16)
+        .unwrap()
+        .narrow(0, layout.k, layout.k)
+        .unwrap();
+    for cfg in 0..=1 {
+        let t = exllama_gemv_with_cfg(&wt, &xh, &st, &vt, &sf, &vf, &lt, 1, layout, cfg).unwrap();
+        assert_eq!(t.dtype(), DType::F16);
+        assert!(GEMV_OP.ready(), "GEMV unexpectedly fell back");
+        assert!(INPUT_H_OP.ready(), "Hadamard unexpectedly fell back");
+        let got = t.to_dtype(DType::F32).unwrap().to_vec1::<f32>().unwrap();
+        for (i, (g, e)) in got.iter().zip(&expect).enumerate() {
+            assert!(
+                (g - e).abs() <= 0.02 + 0.02 * e.abs(),
+                "fp16 CFG{cfg} row {i}: got {g}, expected {e}"
+            );
+        }
+    }
     eprintln!("[fused] exllamav3 8bpw GEMV real-GPU check passed (CFG0 + CFG1)");
 }
 
@@ -5432,7 +5677,7 @@ impl CustomOp2 for FusedExllamaGemm {
         s1: &candle_core::CudaStorage,
         _l1: &Layout,
         s2: &candle_core::CudaStorage,
-        _l2: &Layout,
+        l2: &Layout,
     ) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
         use candle_core::cuda_backend::cudarc::driver::sys;
         use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
@@ -5442,7 +5687,9 @@ impl CustomOp2 for FusedExllamaGemm {
         let n = self.layout.n;
         let k = self.layout.k;
         let words = s1.as_cuda_slice::<u32>()?;
-        let x = s2.as_cuda_slice::<f16>()?;
+        let x = s2
+            .as_cuda_slice::<f16>()?
+            .slice(l2.start_offset()..l2.start_offset() + k);
         let (ss, _) = self.suh_f16.storage_and_layout();
         let candle_core::Storage::Cuda(sc) = &*ss else {
             return Err(candle_core::Error::Msg("gemm: suh_f16 not on CUDA".into()));
@@ -5538,7 +5785,7 @@ impl CustomOp2 for FusedExllamaGemm {
                 shared_mem_bytes: gemm_smem_bytes(shape, bits, half) as u32,
             };
             let mut args = func.builder();
-            args.arg(x)
+            args.arg(&x)
                 .arg(words)
                 .arg(&out)
                 .arg(&m)
@@ -5664,6 +5911,7 @@ pub(crate) fn exllama_gemm(
     suh_f16: &Tensor,
     svh_f16: &Tensor,
     layout: PackedLayout,
+    output_dtype: DType,
 ) -> Result<Tensor, String> {
     let xh = xr.to_dtype(DType::F16).map_err(|e| e.to_string())?;
     let sel_bits = layout.k_bits_int + if layout.k_half { 1 } else { 0 };
@@ -5675,7 +5923,7 @@ pub(crate) fn exllama_gemm(
         layout.k_half,
     );
     static F16: EnvBool = EnvBool::new("EXLLAMA_PACKED_F16");
-    let f16_out = F16.is_set();
+    let f16_out = output_dtype == DType::F16 || F16.is_set();
     let op = FusedExllamaGemm {
         suh_f16: suh_f16.clone(),
         svh_f16: svh_f16.clone(),
@@ -5686,11 +5934,7 @@ pub(crate) fn exllama_gemm(
     let out = trellis
         .apply_op2_no_bwd(&xh, &op)
         .map_err(|e| e.to_string())?;
-    if f16_out {
-        out.to_dtype(DType::F32).map_err(|e| e.to_string())
-    } else {
-        Ok(out)
-    }
+    out.to_dtype(output_dtype).map_err(|e| e.to_string())
 }
 
 /// Real-GPU check for the INT8 GEMV against the exact f32 host oracle.
@@ -5936,10 +6180,23 @@ fn cuda_exllamav3_gemm_matches_host_reference() {
                 .to_dtype(DType::F16)
                 .unwrap(),
         );
-        let got = exllama_gemm(&wt, &xt, &sf, &vf, layout)
+        let got = exllama_gemm(&wt, &xt, &sf, &vf, layout, DType::F32)
             .unwrap()
             .to_vec1::<f32>()
             .unwrap();
+        let got_half = exllama_gemm(&wt, &xt, &sf, &vf, layout, DType::F16).unwrap();
+        assert_eq!(got_half.dtype(), DType::F16);
+        let got_half = got_half
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        for (i, (g, e)) in got_half.iter().zip(&expect).enumerate() {
+            assert!(
+                (g - e).abs() <= 0.025 + 0.02 * e.abs(),
+                "fp16 bits={bits} half={half} row {i}: got {g}, expected {e}"
+            );
+        }
         let mut bad = 0;
         for (i, (g, e)) in got.iter().zip(expect.iter()).enumerate() {
             let tol = 0.02 + 0.02 * e.abs();
@@ -5985,7 +6242,7 @@ fn cuda_exllamav3_gemm_matches_host_reference() {
             .to_dtype(DType::F16)
             .unwrap(),
     );
-    let got = exllama_gemm(&wht, &xht, &sfh, &vfv, head)
+    let got = exllama_gemm(&wht, &xht, &sfh, &vfv, head, DType::F32)
         .unwrap()
         .to_vec1::<f32>()
         .unwrap();

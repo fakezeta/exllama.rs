@@ -96,8 +96,31 @@ Environment flags: `EXLLAMA_PACKED_EXACT=1` selects the original hand-written
 exact kernel; `EXLLAMA_PACKED_GEMV_CFG=0|1` forces the GEMV launch geometry;
 `EXLLAMA_PACKED_INT8_SQ=0` forces the cooperative INT8 kernel instead of the
 per-slice-scale `sq` kernel (which also covers the vocab-sized `lm_head`);
-`EXLLAMA_PACKED_F16=1` experiments with fp16 GEMM output (measured slightly
-slower — not recommended).
+`EXLLAMA_PACKED_F16=1` experiments with fp16 GEMM output alone (measured
+slightly slower — not recommended).
+
+`EXLLAMA_PACKED_FP16_ACTIVATIONS=1` is a separate experiment for CUDA packed
+models. The per-token forward (including packed prefill) keeps embeddings,
+residuals, projections and attention activations in FP16. Norm and softmax
+reductions, DeltaNet recurrent state, and sampling stay FP32. Weights remain
+packed. This mode is off by default and uses eager execution even if CUDA
+graphs are enabled. Compare it with the default on the two 2B checkpoints
+using [`packed_fp16_ab.ps1`](packed_fp16_ab.ps1). To benchmark only the
+27B checkpoint, pass `-Models qwen3.8_27B_3bpw`; add `-Fp16First` to reverse
+run order.
+
+**v0.10.0 packed decode A/B (RTX 5060 Ti):** median decode tok/s across six
+64-token runs per mode, with both run orders:
+
+| Checkpoint | FP32 activations | FP16 activations | Gain |
+|---|---:|---:|---:|
+| 2B 8 bpw | 36.29 | 38.11 | +5.0% |
+| 2B 4 bpw | 39.65 | 42.47 | +7.1% |
+| 27B mixed 3 bpw | 17.51 | 18.20 | +3.9% |
+
+All timed 27B greedy outputs matched. The 2B FP32 baselines varied across
+runs; see [the A/B notes](IMPROVEMENT_PLAN.md#packed-fp16-activations--experimental)
+for output checks and benchmark settings.
 
 Outputs can differ slightly from the CPU path because the device GEMMs use fp16
 activations; synthetic parity tests compare both forwards on identical tiny

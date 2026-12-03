@@ -25,15 +25,15 @@ This document is a complete orienteering guide for AI agents (or humans) continu
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo build                      # debug
 cargo build --release            # optimized binary at target/release/exllama-server
-cargo test                       # 132 unit tests (11 ignored: real-model / /tmp fixtures + benchmarks)
-cargo test --features gpu        # 165 tests (adds device-op + packed-math tests on candle's CPU device)
-cargo test --features gpu-cuda   # 185 tests on a CUDA host (adds real-GPU kernel parity; use -- --test-threads=1)
+cargo test                       # 132 passed, 12 ignored: real-model / /tmp fixtures + benchmarks
+cargo test --features gpu        # 167 passed (adds tests on candle's CPU device)
+cargo test --features gpu-cuda -- --test-threads=1 # includes 12 CUDA kernel/graph tests
 cargo fmt --all
 cargo clippy --all-targets -- -D warnings   # must pass (CI enforces)
 ```
 
-### Current state (v0.9.1)
-Version `0.9.1`, tag `v0.9.1`. `src/server.rs` (3,991 lines) was split into
+### Current state (v0.10.0)
+Version `0.10.0`, tag `v0.10.0`. `src/server.rs` (3,991 lines) was split into
 `params.rs` (request parsing/validation), `engine.rs` (inference engine,
 prefill snapshots, sampling), `api.rs` (HTTP handlers + SSE chunk/tool-call
 streaming), `sse.rs` (shared chunk writer) and `testutil.rs` (test fixtures);
@@ -47,7 +47,12 @@ dispatch order is: `EXLLAMA_PACKED_EXACT=1` → hand-written exact kernel;
 `EXLLAMA_PACKED_INT8_SQ=0` forces coop); upstream vendored GEMV for 2/3/4/8 bpw
 (`EXLLAMA_PACKED_GEMV_CFG=0|1` selects CFG0/CFG1); upstream vendored GEMM for
 5/6 and 1.5/2.5/3.5 bpw with an in-process autotuner; otherwise exact.
-`EXLLAMA_PACKED_F16=1` experiments with fp16 GEMM output (slower, opt-in).
+`EXLLAMA_PACKED_F16=1` experiments with fp16 GEMM output alone (slower, opt-in).
+`EXLLAMA_PACKED_FP16_ACTIVATIONS=1` instead keeps the eager CUDA packed
+per-token activation stream in FP16, with FP32 reductions, DeltaNet state and
+sampling. It applies to packed prefill as well as decode, bypasses CUDA graphs,
+and does not change the stored weights. See `IMPROVEMENT_PLAN.md` and the
+`packed_fp16_ab.ps1` harness.
 
 | GPU mode | kernel/checkpoint | decode (3-run median) | quantized-linear VRAM |
 |---|---|---|---|
@@ -504,7 +509,8 @@ it matters — use `EXLLAMA_BENCH_COMPUTE` to A/B it on a given host.
 | `fused::cuda_exllamav3_gemm_matches_host_reference` | Default upstream GEMM (5 bpw, 2.5 bpw and an lm_head-shaped 5 bpw tile) matches the exact f32 host oracle on device |
 | `fused::cuda_exllamav3_int8_gemv_matches_host_reference` / `..._int8_sq_gemv_matches_upstream_and_covers_lm_head` | Cooperative and per-slice-scale (`sq`) INT8 GEMV match upstream's residual INT8 oracle; sq also runs an lm_head-shaped (n=248320, 3 bpw) tile. 11/11 real-GPU `cuda_*` tests pass serially |
 
-Run `cargo test` — 132 pass, 12 ignored (165 with `--features gpu`, including 4 CPU `fused::tests` and 4 packed-device-math tests; 185 with `--features gpu-cuda` on a CUDA host, including 11 real-GPU `cuda_*` tests). The ignored set
+Run `cargo test` — 132 pass, 12 ignored (167 pass with `--features gpu`;
+`--features gpu-cuda` additionally covers 12 real-GPU kernel/graph tests). The ignored set
 is 6 real-model / `/tmp`-fixture tests (now explicitly marked with reasons) plus
 6 benchmarks (including `bench_n_choices_prefill_reuse` and
 `bench_two_request_overlap`). On a fresh clone the dequantization/matmul guarantee is still
@@ -514,18 +520,29 @@ verified by the committed synthetic fixtures.
 
 ## 10. Git / CI State
 
-### Current release (v0.9.1)
+### Current release (v0.10.0)
 
-- Branch `main`, latest release tag `v0.9.1`, placeholder author identity; `Cargo.toml` version `0.9.1`.
-- **Unreleased (2026-12-03): CUDA-graph decode path (dense f16, opt-in).** `EXLLAMA_CUDA_GRAPH=1` captures the single-token decode forward as a CUDA graph (`GraphCtx` persistent tensors + kept intermediates + default-pool `RELEASE_THRESHOLD=u64::MAX` + `disable_event_tracking()` held for the graph's lifetime, capture serialized via `GRAPH_CAPTURE_LOCK`) and replays it per token, patching token/position via `const_set`. Dense folded-f16 models only — packed trellis models stay ungraphed because their default vendored GEMV/GEMM kernels launch cooperatively (incompatible with capture); `EXLLAMA_PACKED_EXACT=1` is the only packed mode compatible with capture. Verified on the RTX 5060 Ti: greedy output bit-identical to the ungraphed path (SHA256 match on both 2B checkpoints), decode 57.6 vs 57.3 tok/s (8 bpw) and 58.7 vs 57.25 tok/s (4 bpw). `graph_ab.ps1` is the A/B harness (`-Mode graph|baseline`).
+- **Packed FP16 activations (CUDA, opt-in):** `EXLLAMA_PACKED_FP16_ACTIVATIONS=1`
+  keeps the eager per-token activation stream in FP16 without re-quantizing
+  weights. On the RTX 5060 Ti it improves packed decode by 5.0% (2B 8 bpw),
+  7.1% (2B 4 bpw), and 3.9% (27B mixed 3 bpw, 17.51 → 18.20 tok/s). Greedy
+  output matched in all 27B runs; 2B FP32 baselines varied. See
+  `IMPROVEMENT_PLAN.md` for methodology and `packed_fp16_ab.ps1` to reproduce.
+- **Opt-in CUDA-graph decode:** `EXLLAMA_CUDA_GRAPH=1` captures the per-token
+  forward using persistent tensors and patches token/position before replay.
+  Dense folded-FP16 2B checkpoints preserved greedy output and gained
+  0.5–2.5% in decode throughput. Packed replay can launch but is experimental
+  and regressed substantially on the 27B; leave it off for packed serving.
+  Packed FP16 activations use the eager path. See `graph_ab.ps1` and
+  `IMPROVEMENT_PLAN.md`.
+
+### Historical releases
 
 - **v0.9.1 (2026-12-01): batched GPU prompt prefill + concurrent threadpool dispatch (Priority 1, partial).** The device-resident forward now processes prompt chunks (`PROMPT_BATCH=32`) as batched 2-D tensor ops instead of one token per call: one `index_select` embedding gather, `matmul_b` dense f16 GEMMs per projection (via `matmul_c`), partial-RoPE via per-position table gathers, a causal chunk-local mask in the batched GQA, a vectorized depthwise-conv window per chunk and a per-position DeltaNet recurrence; the final RMSNorm + full-vocab `lm_head` run on the last position only and are skipped entirely on prompt chunks whose logits are not consumed (`need_logits=false`, everything but the last chunk). Only applied when every quantized weight is a dense folded-f16 weight; packed models fall back to the per-token loop (`EXLLAMA_BATCHED_PREFILL=0` forces the fallback for A/B). `Model::forward_prefill()` / `forward_device(ids, need_logits)` are the new entry points; `forward()`/`forward_device(ids)` keep the old always-compute-logits semantics for the host path. Two CPU-device regression tests pin the batched path against the per-token fallback. Measured on the RTX 5060 Ti: prefill ~2.3x faster (69 → ~161 tok/s), decode unchanged, greedy output identical on both 2B checkpoints. Also removed the global `threadpool::RUN_LOCK` (Priority 1): `run()` now tracks each batch via an internal `Completion` (atomic pending + caller-side condvar), workers never block at job end, so `--instances N` requests genuinely overlap their decode matmuls instead of serializing behind the lock. A panicking job still releases its signal via a `CompletionGuard`. Added `engine::tests::bench_two_request_overlap` (opt-in, `#[ignore]`d) — concurrent vs sequential wall-clock for a two-request pair with a no-state-cross-talk assertion. Measured on the RTX 5060 Ti (packed 2B, 64-token greedy): sequential 5.3s → concurrent 5.4s (8bpw) and 4.8s → 4.5s (4bpw), speedup 0.98x / 1.06x — GPU-bound, no host-side win (per-request decode slows 34→18–20 tok/s as the single GPU is shared); SHAs identical. True cross-request batched decode (batch-aware attention/DeltaNet) is still not done. Tests: 132 / 165 / 11-real-GPU (185 with `--features gpu-cuda`, but `bench_two_request_overlap` adds a 12th ignored).
 - **v0.9.0 (2026-11-30): structural refactor — no behavior changes.** `src/server.rs` (~3,991 lines) was split into `params.rs` (request parsing/validation), `engine.rs` (inference engine, prefill snapshots, sampling, generation loop), `api.rs` (HTTP handlers + SSE chunk/tool-call streaming), `sse.rs` (shared failure-latching chunk writer) and `testutil.rs` (shared test fixtures). The crate-level `#![allow(dead_code)]` was removed; every dead item was either wired, deleted, gated with `#[cfg(test)]` / `#[cfg(feature = "gpu-cuda")]`, or left with a targeted `#[allow(dead_code)]` + justification comment (CUDA-launch-only fields that plain-GPU builds carry but only the `gpu-cuda` launch reads). Duplicated `SharedPtr` definitions in `tensor.rs`/`exl3.rs` were deduplicated into a single canonical newtype in `tensor.rs` (now also used for `add_at`); the ~15-line per-op fallback blocks in `fused.rs` were replaced by a shared `FusedOp` helper (readiness gate + once-report + fallback closure) and an `EnvBool` for env-var flags. `Engine.threads` was removed (startup-time concern; `Model::load` keeps `--threads`). `run_completion`/`run_completion_inner` were deleted (never called); `OutputRouter`/`ToolCallStreamer` moved to `engine.rs`/`api.rs` respectively. Tests: 132 / 163 / 11 real-GPU (185 on the CUDA host) — same counts; `cargo fmt --all -- --check` and `cargo clippy --all-targets --features gpu -- -D warnings` clean (gpu-cuda requires the CUDA host).
 
 - **v0.8.2 (2026-11-29): upstream GEMM is the default for 5/6 and half-rate MUL1.** `third_party/exllamav3/` now vendors upstream's regular GEMM headers (`quant/exl3_gemm_kernel.cuh`, `quant/exl3_gemm_inner.cuh`, `quant/exl3_devctx.cuh`, the full `quant/exl3_kernel_map.cuh`) and `exl3_gemm_ptx.cu` → `src/exllamav3_gemm.ptx`, instantiated for integer 5/6 and half 1.5/2.5/3.5 (mul1, fp32 output, decode shapes 1..4) plus experimental fp16-output variants. `src/fused.rs` mirrors upstream's shape/smem selection, keeps one zeroed lock buffer per device and implements an upstream-style autotuner (cudarc event timing of compatible shapes × grid sizes, cached per shape key); `src/gpu.rs` uses it by default when `EXLLAMA_PACKED_INT8` is off. Two local patches (MSVC smem macro, reduced instance set) are documented in the vendored README. 27B decode 2.45 -> 11.71 tok/s with the static selector -> **16.33 tok/s** with autotuning (3-run median, SHA `F82BE1A392DDDD38` unchanged vs upstream). `cuda_exllamav3_gemm_matches_host_reference` pins 5/2.5 bpw and an lm_head-shaped tile against the exact f32 oracle. Experimental `EXLLAMA_PACKED_F16=1` (fp16 GEMM output + f32 conversion) measured 16.24 tok/s — not worth enabling; an f16 activation lane across the whole forward would be needed to match upstream's 19.55. Tests: 132 / 163 / 11 real-GPU (185 on the CUDA host). See `IMPROVEMENT_PLAN.md` Priority 0a.
 - **v0.8.2 (2026-11-29): upstream `sq` INT8 GEMV for `lm_head`.** `third_party/exllamav3/exl3_gemv_int8_ptx.cu` now also instantiates upstream's per-slice-scale (`sq`) INT8 kernel at M=1 / fp32 / residual (K=1..6 integer, 1.5/2.5/3.5 half) into `src/exllamav3_gemv_int8.ptx`. Unlike the cooperative instance it is a **regular** launch (no `grid.sync()`), so it runs on vocab-sized linears: `src/fused.rs` mirrors upstream's `sq` host decomposition (grid from occupancy, per-slice workspace with zeroed counters, per-entry max-smem carveout) and `src/gpu.rs` prefers it whenever `EXLLAMA_PACKED_INT8=1` (`EXLLAMA_PACKED_INT8_SQ=0` forces coop; the coop shape gate stays at n<=8192 so `lm_head` still falls back to exact). Real-GPU test `cuda_exllamav3_int8_sq_gemv_matches_upstream_and_covers_lm_head` pins the upstream INT8 oracle and an lm_head-shaped tile. 27B decode 4.89 -> **14.36 tok/s** (3-run median, unchanged greedy SHA) at unchanged VRAM; 2B MCG checkpoints are unchanged regression controls. Tests: 132 / 163 / 11 real-GPU (185 on the CUDA host). See `IMPROVEMENT_PLAN.md` Priority 0a.
-### Historical releases
-
 Numbers below are as-of the named release, not current guidance (see §2).
 
 - **v0.8.1 (2026-11-29): upstream INT8 GEMV port.** `third_party/exllamav3/exl3_gemv_int8_ptx.cu` instantiates upstream's fused INT8-activation GEMV (mul1 only, cooperative residual instance, K=1..8 + half rates) into `src/exllamav3_gemv_int8.ptx`; `src/fused.rs` launches it with a zeroed int workspace and max shared-memory carveout. Opt-in with `EXLLAMA_PACKED_INT8=1`; the caller must pass the **pre-Hadamard** activation because the kernel does the input transform itself. Numeric test compares against upstream `EXL3_INT8_GEMV=1` output (matches to ~3e-5). 27B decode 2.43 -> ~4.84 tok/s with upstream-matching text; `lm_head` stays on the exact path. 9 real-GPU tests pass.

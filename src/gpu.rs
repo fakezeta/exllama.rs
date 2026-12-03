@@ -433,7 +433,7 @@ impl GpuWeights {
         }
         let x16 = x.to_dtype(DType::F16).ce()?.reshape((k, 1)).ce()?;
         let y = matmul_c(w, &x16)?;
-        y.to_dtype(DType::F32).ce()?.flatten_all().ce()
+        y.to_dtype(x.dtype()).ce()?.flatten_all().ce()
     }
 
     /// `y = x @ W^T` for a *batch* of rows: `x` is `(n_tokens, in_features)`,
@@ -521,7 +521,7 @@ impl GpuWeights {
             let xh = x.to_dtype(candle_core::DType::F16).ce()?;
             if Self::int8_sq() && sq_ok {
                 match crate::fused::exllama_gemv_int8_sq(trellis, &xh, suh_f16, svh_f16, layout) {
-                    Ok(y) => return Ok(y),
+                    Ok(y) => return y.to_dtype(x.dtype()).ce(),
                     Err(e) => eprintln!(
                         "[int8 sq] n={} k={}: {e}; falling back to {}",
                         layout.n,
@@ -531,7 +531,9 @@ impl GpuWeights {
                 }
             }
             if coop_ok {
-                return crate::fused::exllama_gemv_int8(trellis, &xh, suh_f16, svh_f16, layout);
+                return crate::fused::exllama_gemv_int8(trellis, &xh, suh_f16, svh_f16, layout)?
+                    .to_dtype(x.dtype())
+                    .ce();
             }
         }
         // Default path for bitrates the vendored GEMV has no instances for
@@ -541,12 +543,13 @@ impl GpuWeights {
             && !Self::int8_packed()
             && crate::fused::exllama_gemm_supported(layout, cb)
         {
-            let xh = x.to_dtype(candle_core::DType::F16).ce()?;
-            return crate::fused::exllama_gemm(trellis, &xh, suh_f16, svh_f16, layout);
+            return crate::fused::exllama_gemm(trellis, &x, suh_f16, svh_f16, layout, x.dtype());
         }
         if Self::exact_packed() || !crate::fused::exllama_gemv_supported(layout, cb) {
-            let xr = crate::fused::input_hadamard(&x, suh)?;
-            return crate::fused::packed_linear(trellis, &xr, lut, lut_i8, w_scale, svh, layout);
+            let xr = crate::fused::input_hadamard(&x.to_dtype(DType::F32).ce()?, suh)?;
+            return crate::fused::packed_linear(trellis, &xr, lut, lut_i8, w_scale, svh, layout)?
+                .to_dtype(x.dtype())
+                .ce();
         }
         crate::fused::exllama_gemv(trellis, &x, suh, svh, suh_f16, svh_f16, lut, cb, layout)
     }
@@ -632,12 +635,12 @@ impl GpuWeights {
         Err(format!("missing linear weight `{}`", name))
     }
 
-    fn embedding(&self, token: u32) -> Result<Tensor, String> {
+    fn embedding(&self, token: u32, dtype: DType) -> Result<Tensor, String> {
         let table = self
             .embedding_table()
             .ok_or_else(|| "missing embedding tensor `embed_tokens.weight`".to_string())?;
         let row = table.get(token as usize).ce()?;
-        row.to_dtype(DType::F32).ce()
+        row.to_dtype(dtype).ce()
     }
 
     /// RMSNorm with a raw norm weight. Used by tests and non-standard callers;
@@ -854,6 +857,8 @@ impl GpuState {
 pub(crate) struct GpuRunner {
     weights: Arc<GpuWeights>,
     state: GpuState,
+    /// Dtype of the eager per-token residual stream and projections.
+    activation_dtype: DType,
     /// Captured CUDA graph for the single-token decode step (`EXLLAMA_CUDA_GRAPH=1`).
     /// Dropped whenever the state tensors are re-created (reset/restore) or a
     /// capture fails, so the ungraphed path is always available as fallback.
@@ -873,9 +878,19 @@ fn softmax_last_dim(x: &Tensor, dim: usize) -> Result<Tensor, String> {
 impl GpuRunner {
     pub(crate) fn new(weights: Arc<GpuWeights>) -> Result<Self, String> {
         let state = GpuState::new(&weights)?;
+        let activation_dtype = if matches!(weights.device, Device::Cuda(_))
+            && !weights.all_dense()
+            && std::env::var_os("EXLLAMA_PACKED_FP16_ACTIVATIONS").is_some_and(|v| v == "1")
+        {
+            eprintln!("[gpu] packed fp16 activations enabled (eager per-token forward)");
+            DType::F16
+        } else {
+            DType::F32
+        };
         Ok(Self {
             weights,
             state,
+            activation_dtype,
             #[cfg(feature = "gpu-cuda")]
             graphs: None,
             #[cfg(feature = "gpu-cuda")]
@@ -1248,6 +1263,7 @@ impl GpuRunner {
             .ce()?;
         // Circular gather + depthwise conv + SiLU in one kernel, then write
         // the new row into the conv state in place.
+        let cur = cur.to_dtype(DType::F32).ce()?;
         let conv_out = crate::fused::conv_step(conv, &cur, &cw, *conv_pos, kernel)?;
         crate::fused::write_conv_row(conv, &cur, *conv_pos)?;
         *conv_pos = (*conv_pos + 1) % hist;
@@ -1273,7 +1289,8 @@ impl GpuRunner {
                 dtbias.elem_count()
             ));
         }
-        let ab = a.add(dtbias).ce()?;
+        let ab = a.to_dtype(DType::F32).ce()?.add(dtbias).ce()?;
+        let b = b.to_dtype(DType::F32).ce()?;
         // Stable softplus, `-exp(A_log)`, and the write-gate sigmoid are
         // fused into one kernel that returns (g, beta) as rows of a 2 x nvh
         // tensor; the narrows below are metadata-only.
@@ -1722,7 +1739,7 @@ impl GpuRunner {
         if pos >= cfg.context_size {
             return Err("context size exceeded".to_string());
         }
-        let mut x = w.embedding(token)?;
+        let mut x = w.embedding(token, self.activation_dtype)?;
         let mut full_idx = 0usize;
         for i in 0..cfg.num_layers {
             let (attn, next_full) = if w.is_full(i) {
@@ -1747,7 +1764,7 @@ impl GpuRunner {
             return Ok(None);
         }
         let xf = w.rms_norm_with(&x, &w.norm1("norm.weight")?)?;
-        let logits = w.linear("lm_head.weight", &xf)?;
+        let logits = w.linear("lm_head.weight", &xf)?.to_dtype(DType::F32).ce()?;
         if logits.dim(0).ce()? != cfg.vocab_size {
             return Err(format!(
                 "lm_head produced {} logits, expected {}",
@@ -2125,20 +2142,21 @@ fn gqa_attention(
 ) -> Result<Tensor, String> {
     let scale = 1.0 / (hd as f32).sqrt();
     let groups = nh / nkv;
+    let dtype = q.dtype();
     // Cache row layout is (nkv, hd); select the used prefix only.
     let kmat = kc
         .narrow(0, 0, tlen)
         .ce()?
         .reshape((tlen, nkv, hd))
         .ce()?
-        .to_dtype(DType::F32)
+        .to_dtype(dtype)
         .ce()?;
     let vmat = vc
         .narrow(0, 0, tlen)
         .ce()?
         .reshape((tlen, nkv, hd))
         .ce()?
-        .to_dtype(DType::F32)
+        .to_dtype(dtype)
         .ce()?;
     let qg = q.reshape((nkv, groups, hd)).ce()?;
     let gate2 = gate.reshape((nkv, groups, hd)).ce()?;
@@ -2368,7 +2386,10 @@ impl GpuRunner {
     /// dispatch in warmup and capture as they do outside the graph.
     #[cfg(feature = "gpu-cuda")]
     pub(crate) fn graphs_enabled(&self) -> bool {
-        if self.graph_capture_failed || !matches!(self.weights.device, Device::Cuda(_)) {
+        if self.activation_dtype != DType::F32
+            || self.graph_capture_failed
+            || !matches!(self.weights.device, Device::Cuda(_))
+        {
             return false;
         }
         std::env::var_os("EXLLAMA_CUDA_GRAPH").is_some_and(|v| v == "1")
@@ -3673,6 +3694,30 @@ mod tests {
         assert!(logits.iter().all(|x| x.is_finite()), "non-finite logits");
     }
 
+    #[test]
+    fn fp16_activation_forward_matches_fp32_on_cpu() {
+        let (_, weights) = tiny_forward_fixture();
+        let mut fp32 = GpuRunner::new(weights.clone()).unwrap();
+        let mut fp16 = GpuRunner::new(weights).unwrap();
+        fp16.activation_dtype = DType::F16;
+        let compare = |got: &[f32], expected: &[f32]| {
+            assert_eq!(got.len(), expected.len());
+            for (g, e) in got.iter().zip(expected) {
+                assert!((g - e).abs() < 0.015, "fp16 {g}, fp32 {e}");
+            }
+        };
+        compare(
+            &fp16.forward(&[0, 1, 2]).unwrap(),
+            &fp32.forward(&[0, 1, 2]).unwrap(),
+        );
+        let snap = fp16.snapshot().unwrap();
+        assert_eq!(snap.logits.as_ref().unwrap().dtype(), DType::F32);
+        let actual = fp16.forward(&[3]).unwrap();
+        compare(&actual, &fp32.forward(&[3]).unwrap());
+        fp16.restore(&snap).unwrap();
+        assert_eq!(fp16.forward(&[3]).unwrap(), actual);
+    }
+
     /// Cross-implementation guard: the device tests above compare GPU ops to
     /// other GPU ops, so a wrong-but-finite forward could pass. Run the CPU
     /// decoder on the *same* tiny weights and compare the final logits.
@@ -4609,7 +4654,8 @@ mod graph_capture_tests {
         let stream = cuda.cuda_stream();
         let _lock = GRAPH_CAPTURE_LOCK.lock().unwrap();
         let _htod = cuda.enable_cuda_graph_htod_cache();
-        let forward = || crate::fused::exllama_gemm(&trellis, &x, &suh, &svh, layout).unwrap();
+        let forward =
+            || crate::fused::exllama_gemm(&trellis, &x, &suh, &svh, layout, DType::F32).unwrap();
         // Preload the module, autotune and construct eager references.
         let expected = [0.25, -0.5].map(|v| {
             x.const_set(Scalar::F16(f16::from_f32(v))).unwrap();

@@ -38,6 +38,13 @@ $env:PATH = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\T
   -arch=sm_80 src/exllamav3_gemv.ptx -o /tmp/exllamav3_gemv.cubin
 ```
 
+To regenerate `src/exllamav3_gemv_f16.ptx`, repeat the commands above with
+`-DEXLLAMA_GEMV_HALF_OUTPUT`, the new output filename, and its own `ptxas`
+check. That module instantiates `c_fp32=false` for cooperative 2/3/4 bpw GEMV
+(CFG0/CFG1). The non-cooperative 8 bpw instances still emit FP32 dot products;
+exllama.rs folds the FP16 store into the separate output Hadamard kernel.
+These paths are used by `EXLLAMA_PACKED_FP16_ACTIVATIONS=1`.
+
 Adding or removing a template parameter changes the mangled entry names —
 update the name table in `src/fused.rs` whenever the wrapper changes.
 

@@ -6,32 +6,24 @@ research and the *why* behind the code live in `AGENTS.md`. `TODO.md` tracks
 individual checked-off tasks; this file groups the remaining work into ordered
 priorities with acceptance criteria.
 
-> **Status (2026-12-01):** v0.9.1 — batched GPU prompt prefill (dense models) +
-> concurrent threadpool dispatch (Priority 1, partial). The device-resident
-> forward processes prompt chunks as batched 2-D ops (~2.3x faster prefill,
-> unchanged decode, identical greedy output); the global `threadpool::RUN_LOCK`
-> is gone, so `--instances N` requests genuinely overlap decode matmuls (see the
-> Priority 1 entry below). Priorities 0, 0a, A (refactor), 0b (batched prefill)
-> and the threadpool half of Priority 1 are done. True cross-request batched
-> decode (batch-aware attention/DeltaNet) is still NOT done. A CUDA-graph decode
-> step (`EXLLAMA_CUDA_GRAPH=1`, packed experimental, see below) is now implemented:
-> persistent `GraphCtx` + kept intermediates + default-pool `RELEASE_THRESHOLD=u64::MAX`.
+> **Status (2026-12-03):** v0.10.0 adds opt-in FP16 activations for eager
+> packed CUDA prefill/decode, and ships opt-in CUDA-graph decode. Both remain
+> off by default. Dense batched prefill and concurrent threadpool dispatch
+> were released in v0.9.1; true cross-request batching remains open.
 
 ## Current state
 
-- Branch `main`, latest tag `v0.9.1`, `Cargo.toml` version `0.9.1`.
-- Tests: `cargo test` **132 passed / 12 ignored** (added `bench_two_request_overlap`);
-  `cargo test --features gpu` **166 passed / 12 ignored**. On the RTX 5060 Ti
-  host with `gpu-cuda`, the full serial release suite passed (**178 passed / 12 ignored**).
+- Branch `main`, latest tag `v0.10.0`, `Cargo.toml` version `0.10.0`.
+- Tests: `cargo test` **132 passed / 12 ignored**;
+  `cargo test --features gpu` **167 passed / 12 ignored**. All **12** serial
+  CUDA kernel/graph tests passed on the RTX 5060 Ti.
 - **CUDA-graph decode is opt-in** (`EXLLAMA_CUDA_GRAPH=1`, default off): the
   single-token forward is captured with a persistent `GraphCtx` + kept
   intermediates + default-pool `RELEASE_THRESHOLD=u64::MAX`
   + `disable_event_tracking()`, and replayed per token (see the completed-work
   entry below). Packed graph replay is experimental; see the acceptance
-  criteria below. `cargo fmt --all -- --check` and
-  `cargo clippy --all-targets --features gpu-cuda -- -D warnings` are clean
-  (default + `gpu` feature verified on the dev host; `gpu-cuda` requires the
-  CUDA host).
+  criteria below. Formatting and Clippy are verified on the default and
+  `gpu` builds; `gpu-cuda` requires the CUDA host.
 - GPU host: `192.168.178.46`, user `fakez`, Windows, RTX 5060 Ti 16 GB (sm_120),
   CUDA 13 toolkit with `ptxas`. Use the real toolchain binaries:
   `C:\Users\fakez\.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin\cargo.exe`
@@ -121,11 +113,39 @@ paths against exact/upstream oracles.
 `EXLLAMA_PACKED_F16=1` instantiates upstream's `c_fp32=false` GEMM variants and
 converts the fp16 output back to f32 for our f32 forward; it measured 16.24
 tok/s (vs 16.33 with fp32 output) — the narrower write is cancelled by the
-extra conversion, so it stays opt-in and is not recommended. Matching upstream
-fp16 would require an f16 activation lane across the whole forward.
+extra conversion, so it stays opt-in and is not recommended. An end-to-end FP16 activation lane is now separately opt-in. The 27B A/B
+below measures 18.20 tok/s with FP16 activations versus 17.51 tok/s with FP32.
 
 *Acceptance:* >= 15 tok/s with the same greedy output ✅ (16.33 tok/s, ~84% of
 upstream fp16).
+
+### Packed FP16 activations — EXPERIMENTAL
+
+`EXLLAMA_PACKED_FP16_ACTIVATIONS=1` keeps the per-token activation stream in FP16
+for CUDA packed models, including packed prefill. The 2/3/4 bpw GEMV variants
+and the regular GEMM write FP16 directly; 8 bpw keeps the raw dot products in
+FP32 and writes FP16 from the separate Hadamard epilogue. CUDA pointwise
+kernels convert at load/store boundaries and keep their reductions in FP32.
+DeltaNet recurrence/conv state and sampling stay FP32. Weights remain packed.
+This mode is off by default and uses the eager path instead of CUDA graphs.
+
+RTX 5060 Ti, `packed_fp16_ab.ps1`, medians across six timed 64-token greedy
+runs per configuration (three baseline-first and three FP16-first, one warmup
+per server, 45 prompt tokens, context 1024):
+
+| checkpoint | FP32 activation baseline | FP16 activations | greedy output |
+|---|---:|---:|---|
+| `qwen3.8_2` (2B, 8 bpw) | 36.29 tok/s | 38.11 tok/s (+5.0%) | FP16 reproduced one SHA in 6/6 runs; baseline matched it in 4/6 |
+| `qwen3.5_2_4bpw` (2B, 4 bpw) | 39.65 tok/s | 42.47 tok/s (+7.1%) | FP16 reproduced one SHA in 6/6 runs; baseline matched it in 3/6 |
+| `qwen3.8_27B_3bpw` (27B, mixed MUL1) | 17.51 tok/s | 18.20 tok/s (+3.9%) | same SHA in all 12 timed runs |
+
+The baseline SHA varied on both 2B checkpoints, so general parity is not
+established. The same change removes shared-memory read/write hazards in the
+normalization and softmax CUDA reductions; this did not eliminate all of the
+observed baseline variability. The 12 serial CUDA kernel/graph tests passed,
+including half-output GEMV/GEMM and pointwise checks. Keep the FP16 lane opt-in.
+The measured 27B result is about 7% below the historical upstream 19.55 tok/s
+reference; upstream was not rerun with this harness.
 
 ### Priority A — Structural refactor of `src/server.rs` — COMPLETE (v0.9.0)
 

@@ -21,6 +21,24 @@
 #include "exllamav3_ext/util.cuh"
 #include "exllamav3_ext/quant/exl3_gemv_kernel.cuh"
 
+#ifdef EXLLAMA_GEMV_HALF_OUTPUT
+// The cooperative epilogue also supports half storage. 8 bpw keeps the
+// existing float intermediate because its output Hadamard is a separate op.
+template __global__ void exl3_gemv_kernel<4, false, 0, 0, 0, false, false, true, true>(EXL3_GEMM_ARGS);
+template __global__ void exl3_gemv_kernel<4, false, 1, 0, 0, false, false, true, true>(EXL3_GEMM_ARGS);
+template __global__ void exl3_gemv_kernel<4, false, 2, 0, 0, false, false, true, true>(EXL3_GEMM_ARGS);
+template __global__ void exl3_gemv_kernel<2, false, 1, 0, 0, false, false, true, true>(EXL3_GEMM_ARGS);
+template __global__ void exl3_gemv_kernel<2, false, 2, 0, 0, false, false, true, true>(EXL3_GEMM_ARGS);
+template __global__ void exl3_gemv_kernel<3, false, 1, 0, 0, false, false, true, true>(EXL3_GEMM_ARGS);
+template __global__ void exl3_gemv_kernel<3, false, 2, 0, 0, false, false, true, true>(EXL3_GEMM_ARGS);
+template __global__ void exl3_gemv_kernel<4, false, 0, 0, 1, false, false, true, true>(EXL3_GEMM_ARGS);
+template __global__ void exl3_gemv_kernel<4, false, 1, 0, 1, false, false, true, true>(EXL3_GEMM_ARGS);
+template __global__ void exl3_gemv_kernel<4, false, 2, 0, 1, false, false, true, true>(EXL3_GEMM_ARGS);
+template __global__ void exl3_gemv_kernel<2, false, 1, 0, 1, false, false, true, true>(EXL3_GEMM_ARGS);
+template __global__ void exl3_gemv_kernel<2, false, 2, 0, 1, false, false, true, true>(EXL3_GEMM_ARGS);
+template __global__ void exl3_gemv_kernel<3, false, 1, 0, 1, false, false, true, true>(EXL3_GEMM_ARGS);
+template __global__ void exl3_gemv_kernel<3, false, 2, 0, 1, false, false, true, true>(EXL3_GEMM_ARGS);
+#else
 // CFG 0 (narrow), all supported bitrates/codebooks.
 template __global__ void exl3_gemv_kernel<4, true, 0, 0, 0, false, false, true, true>(EXL3_GEMM_ARGS);
 template __global__ void exl3_gemv_kernel<4, true, 1, 0, 0, false, false, true, true>(EXL3_GEMM_ARGS);
@@ -44,3 +62,4 @@ template __global__ void exl3_gemv_kernel<3, true, 2, 0, 1, false, false, true, 
 template __global__ void exl3_gemv_kernel<8, true, 0, 0, 1, false, false, true, false>(EXL3_GEMM_ARGS);
 template __global__ void exl3_gemv_kernel<8, true, 1, 0, 1, false, false, true, false>(EXL3_GEMM_ARGS);
 template __global__ void exl3_gemv_kernel<8, true, 2, 0, 1, false, false, true, false>(EXL3_GEMM_ARGS);
+#endif
