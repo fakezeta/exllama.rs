@@ -14,22 +14,21 @@ priorities with acceptance criteria.
 > Priority 1 entry below). Priorities 0, 0a, A (refactor), 0b (batched prefill)
 > and the threadpool half of Priority 1 are done. True cross-request batched
 > decode (batch-aware attention/DeltaNet) is still NOT done. A CUDA-graph decode
-> step (`EXLLAMA_CUDA_GRAPH=1`, dense f16 only, see below) is now implemented:
+> step (`EXLLAMA_CUDA_GRAPH=1`, packed experimental, see below) is now implemented:
 > persistent `GraphCtx` + kept intermediates + default-pool `RELEASE_THRESHOLD=u64::MAX`.
 
 ## Current state
 
 - Branch `main`, latest tag `v0.9.1`, `Cargo.toml` version `0.9.1`.
 - Tests: `cargo test` **132 passed / 12 ignored** (added `bench_two_request_overlap`);
-  `cargo test --features gpu` **165 / 12**. On the RTX 5060 Ti host with
-  `gpu-cuda` the real-GPU `cuda_*` suite is unchanged (**185 / 12**).
+  `cargo test --features gpu` **166 passed / 12 ignored**. On the RTX 5060 Ti
+  host with `gpu-cuda`, the full serial release suite passed (**178 passed / 12 ignored**).
 - **CUDA-graph decode is opt-in** (`EXLLAMA_CUDA_GRAPH=1`, default off): the
   single-token forward is captured with a persistent `GraphCtx` + kept
   intermediates + default-pool `RELEASE_THRESHOLD=u64::MAX`
   + `disable_event_tracking()`, and replayed per token (see the completed-work
-  entry below). Packed trellis models capture the non-cooperative exact
-  kernels (the vendored cooperative GEMV/GEMM kernels cannot be recorded in
-  a graph), so they are also graphable. `cargo fmt --all -- --check` and
+  entry below). Packed graph replay is experimental; see the acceptance
+  criteria below. `cargo fmt --all -- --check` and
   `cargo clippy --all-targets --features gpu-cuda -- -D warnings` are clean
   (default + `gpu` feature verified on the dev host; `gpu-cuda` requires the
   CUDA host).
@@ -224,20 +223,28 @@ across warmup+capture, and capture serialized across instances via
 causal mask, circular-conv window) read the persistent `ctx.pos`/`ctx.token`
 and are patched with `const_set` before each replay.
 
-**Scope:** any CUDA model. Dense folded-f16 models capture the bare GEMV path.
-Packed trellis models capture the non-cooperative exact kernels
-(`input_hadamard` + `packed_linear`) because the default vendored GEMV/GEMM
-kernels launch cooperatively (`launch_cooperative` + `grid.sync()`), which is
-NOT capturable (`cuLaunchCooperativeKernel` returns `CUDA_ERROR_INVALID_VALUE`
-under stream capture). `GpuWeights::packed_linear` detects active capture via
-`stream.capture_status()` and drops to the exact kernels only under capture,
-so the ungraphed path keeps the fast vendored kernels (8 bpw keeps its
-non-cooperative vendored GEMV even under capture).
+**Packed replay follow-up (experimental):** the 27B host log confirms capture
+completed but graph launch returned `CUDA_ERROR_INVALID_VALUE`. Packed graphs
+now retain the normal packed kernel dispatch and use `AUTO_FREE_ON_LAUNCH` to
+address possible live graph allocations between replays. Dense graphs retain
+flags `0`. The capture token uses the executed warmup logits rather than the
+unexecuted graph output. Upload errors are logged and disable graph capture for
+that runner. The CUDA packed GEMM regression exercises two changed inputs on
+one graph. Acceptance still requires the CUDA regression and full packed 2B
+and 27B A/B: matching greedy SHA, repeated replay, peak VRAM, and decode tok/s.
+Host follow-up: CUDA suite passed (178 passed, 12 ignored), including two
+packed GEMM replays. The 27B packed A/B no longer returned the launch error,
+but graph decode ran at 0.10 tok/s (23 tokens before the request deadline),
+versus 15.78 tok/s (64 tokens) eager. Both reported `finish_reason=length`:
+the graph run hit the 300-second request deadline, while eager reached the
+64-token cap. Output parity and peak VRAM were not
+established. Do not enable this for 27B production; the next implementation
+needs preallocated workspaces to avoid graph allocation churn.
 
 **Measured (RTX 5060 Ti, 2026-12-03, `graph_ab.ps1`, 64-token greedy):**
 baseline vs graph tok/s — 8 bpw: 57.30 → 57.60 (+0.5%); 4 bpw: 57.25 → 58.70
-(+2.5%); 27B packed: not yet re-measured after the capture-safe packed fix. Greedy output is
-**bit-identical** to the ungraphed path (SHA256 match on both 2B checkpoints).
+(+2.5%). Greedy output matched the ungraphed path on both dense 2B
+checkpoints (matching SHA256). See above for the separate 27B packed run.
 
 **Action:** shipped on `main` (`graphs_enabled`, `graph_forward`/`forward_token_graphed`/
 `try_capture_graph`, `GraphCtx`/`DecodeGraph`/`SendGraph`, `GRAPH_CAPTURE_LOCK`,

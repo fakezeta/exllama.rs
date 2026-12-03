@@ -461,26 +461,6 @@ impl GpuWeights {
         Self::matmul_w(w, x)
     }
 
-    /// True while this device's stream is inside a CUDA graph capture.
-    /// Cooperative launches (`cuLaunchCooperativeKernel`, used by the
-    /// vendored upstream GEMV/GEMM kernels because they call `grid.sync()`)
-    /// are NOT capturable — they return CUDA_ERROR_INVALID_VALUE under
-    /// capture — so the packed path takes the non-cooperative exact kernel
-    /// while capturing. Outside capture this returns false and the vendored
-    /// kernels are used unchanged.
-    #[cfg(feature = "gpu-cuda")]
-    fn capturing(&self) -> bool {
-        use candle_core::cuda_backend::cudarc::driver::sys;
-        match &self.device {
-            Device::Cuda(d) => d
-                .cuda_stream()
-                .capture_status()
-                .map(|s| s == sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE)
-                .unwrap_or(false),
-            _ => false,
-        }
-    }
-
     /// `EXLLAMA_PACKED_EXACT=1` selects the hand-written exact kernel instead
     /// of the vendored ExLlamaV3 GEMV (useful for A/B and bit-exact checks).
     fn exact_packed() -> bool {
@@ -530,14 +510,6 @@ impl GpuWeights {
         }
         let x = x.reshape((layout.k,)).ce()?;
         let cb = codebook.id();
-        // Under graph capture the vendored *cooperative* kernels cannot be
-        // recorded (cuLaunchCooperativeKernel is not capturable) — drop to
-        // the exact non-cooperative kernel instead. The vendored 8 bpw
-        // instance launches non-cooperatively, so it stays usable.
-        #[cfg(feature = "gpu-cuda")]
-        let capturing = self.capturing();
-        #[cfg(not(feature = "gpu-cuda"))]
-        let capturing = false;
         // Upstream's fused INT8-activation GEMV only supports the mul1
         // codebook. Opt in with EXLLAMA_PACKED_INT8=1 for A/B; the residual
         // instance keeps accuracy close to the fp16 path.
@@ -567,16 +539,12 @@ impl GpuWeights {
         // INT8 (opt-in) takes priority above and covers the same layouts.
         if !Self::exact_packed()
             && !Self::int8_packed()
-            && !capturing
             && crate::fused::exllama_gemm_supported(layout, cb)
         {
             let xh = x.to_dtype(candle_core::DType::F16).ce()?;
             return crate::fused::exllama_gemm(trellis, &xh, suh_f16, svh_f16, layout);
         }
-        if Self::exact_packed()
-            || capturing && layout.k_bits_int != 8
-            || !crate::fused::exllama_gemv_supported(layout, cb)
-        {
+        if Self::exact_packed() || !crate::fused::exllama_gemv_supported(layout, cb) {
             let xr = crate::fused::input_hadamard(&x, suh)?;
             return crate::fused::packed_linear(trellis, &xr, lut, lut_i8, w_scale, svh, layout);
         }
@@ -891,6 +859,8 @@ pub(crate) struct GpuRunner {
     /// capture fails, so the ungraphed path is always available as fallback.
     #[cfg(feature = "gpu-cuda")]
     graphs: Option<DecodeGraph>,
+    #[cfg(feature = "gpu-cuda")]
+    graph_capture_failed: bool,
 }
 
 /// Stable softmax over one dimension (candle 0.11 has no `Tensor::softmax`).
@@ -908,6 +878,8 @@ impl GpuRunner {
             state,
             #[cfg(feature = "gpu-cuda")]
             graphs: None,
+            #[cfg(feature = "gpu-cuda")]
+            graph_capture_failed: false,
         })
     }
 
@@ -1012,7 +984,7 @@ impl GpuRunner {
                     self.state.logits = Some(logits);
                     return Ok(());
                 }
-                // Fall through: graph capture failed; use the ungraphed path.
+                // Fall through if no graph handled this token.
             }
             self.forward_loop(ids, need_logits)
         }
@@ -2392,15 +2364,11 @@ impl Drop for DecodeGraph {
 }
 
 impl GpuRunner {
-    /// Whether CUDA-graph capture is allowed for this instance: any model
-    /// on a CUDA device, with `EXLLAMA_CUDA_GRAPH=1`. Dense folded-f16 models
-    /// capture the bare GEMV path; packed trellis models capture the
-    /// non-cooperative exact kernels (`input_hadamard` + `packed_linear`),
-    /// because the vendored cooperative GEMV/GEMM kernels cannot be recorded.
-    /// Verified on the RTX 5060 Ti (CUDA 13, 2026-12-03).
+    /// CUDA graph decode is opt-in. Packed models use the same linear
+    /// dispatch in warmup and capture as they do outside the graph.
     #[cfg(feature = "gpu-cuda")]
     pub(crate) fn graphs_enabled(&self) -> bool {
-        if !matches!(self.weights.device, Device::Cuda(_)) {
+        if self.graph_capture_failed || !matches!(self.weights.device, Device::Cuda(_)) {
             return false;
         }
         std::env::var_os("EXLLAMA_CUDA_GRAPH").is_some_and(|v| v == "1")
@@ -2809,10 +2777,12 @@ impl GpuRunner {
             let g = self.graphs.take().expect("graphs is Some");
             g.token.const_set(Scalar::U32(token)).ce()?;
             g.pos.const_set(Scalar::U32(pos as u32)).ce()?;
-            g.graph
-                .0
-                .launch()
-                .map_err(|e| format!("graph launch failed: {e:?}"))?;
+            if let Err(e) = g.graph.0.launch() {
+                // CUDA may report an earlier asynchronous failure here. Do
+                // not rerun this token against potentially mutated state.
+                self.graph_capture_failed = true;
+                return Err(format!("graph launch failed at position {pos}: {e:?}"));
+            }
             self.state.position = pos + 1;
             for (_, conv_pos, _) in self.state.linear.iter_mut() {
                 *conv_pos = (*conv_pos + 1) % hist;
@@ -2842,22 +2812,18 @@ impl GpuRunner {
         // Warmup runs the real forward once (validates the graph-safe path
         // and populates caches). It also advances the state — the graph
         // below replays the same math.
-        let _ = self.graph_forward(&mut ctx)?;
+        let warm_logits = self.graph_forward(&mut ctx)?;
         ctx.keep.clear();
 
-        match try_capture_graph(self, &mut ctx)? {
-            Some(g) => {
-                let logits = g.logits.clone();
-                self.state.position = pos + 1;
-                for (_, conv_pos, _) in self.state.linear.iter_mut() {
-                    *conv_pos = (*conv_pos + 1) % hist;
-                }
-                self.state.logits = Some(logits.clone());
-                self.graphs = Some(g);
-                Ok(Some(logits))
-            }
-            None => Ok(None),
+        self.graphs = try_capture_graph(self, &mut ctx)?;
+        self.graph_capture_failed = self.graphs.is_none();
+        // Capture records commands without executing them. Only warmup
+        // produced logits and updated the caches for this token.
+        self.state.position = pos + 1;
+        for (_, conv_pos, _) in self.state.linear.iter_mut() {
+            *conv_pos = (*conv_pos + 1) % hist;
         }
+        Ok(Some(warm_logits))
     }
 }
 
@@ -3115,15 +3081,25 @@ fn try_capture_graph(
 
     if let Err(e) = retain_default_mempool(&uctx) {
         unsafe { uctx.enable_event_tracking() };
-        return Err(e);
+        eprintln!("[gpu] CUDA graph pool setup failed: {e}");
+        return Ok(None);
     }
 
-    stream
-        .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)
-        .map_err(|e| format!("begin_capture: {e:?}"))?;
+    if let Err(e) = stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED) {
+        unsafe { uctx.enable_event_tracking() };
+        eprintln!("[gpu] CUDA graph begin_capture failed: {e:?}");
+        return Ok(None);
+    }
 
     let r = runner.graph_forward(ctx);
-    let captured = stream.end_capture(sys::CUgraphInstantiate_flags(0));
+    let flags = if runner.weights.all_dense() {
+        sys::CUgraphInstantiate_flags(0)
+    } else {
+        // Packed kernels can leave capture-time allocations live between
+        // launches. Reset graph-owned allocations before each replay.
+        sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
+    };
+    let captured = stream.end_capture(flags);
     let keep = std::mem::take(&mut ctx.keep);
 
     let graph = match (r, captured) {
@@ -3147,7 +3123,12 @@ fn try_capture_graph(
         }
     };
 
-    let _ = graph.upload();
+    if let Err(e) = graph.upload() {
+        eprintln!("[gpu] CUDA graph upload failed: {e:?}");
+        drop(graph);
+        unsafe { uctx.enable_event_tracking() };
+        return Ok(None);
+    }
 
     eprintln!("[gpu] CUDA graph captured (decode)");
 
@@ -4587,111 +4568,73 @@ mod tests {
 #[cfg(all(test, feature = "gpu-cuda"))]
 mod graph_capture_tests {
     use super::*;
-    use crate::exl3::{codebook_lut_f32, codebook_lut_i8, Codebook, PackedLayout};
     use candle_core::cuda_backend::cudarc::driver::sys;
 
-    /// The packed exact kernels (`input_hadamard` + `packed_linear`) — the
-    /// capture-safe fallback for packed models (cooperative launches cannot
-    /// be recorded in a CUDA graph) — must capture cleanly and reproduce the
-    /// eager result bit-for-bit.
     #[test]
-    fn cuda_packed_exact_kernels_capture_and_replay() {
+    fn cuda_packed_gemm_graph_replays_with_changed_input() {
         if !candle_core::utils::cuda_is_available() {
             return;
         }
         let dev = Device::new_cuda(0).unwrap();
+        let Device::Cuda(cuda) = &dev else {
+            unreachable!()
+        };
         let layout = PackedLayout {
-            k: 128,
-            n: 128,
-            tiles_k: 8,
-            tiles_n: 8,
-            words_per_tile: 16 * 8,
-            k_bits_int: 8,
-            k_half: false,
+            k: 512,
+            n: 256,
+            tiles_k: 32,
+            tiles_n: 16,
+            words_per_tile: 40,
+            k_bits_int: 2,
+            k_half: true,
         };
-        let mut seed = 0xdead_beefu64;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        let words: Vec<u32> = (0..layout.tiles_k * layout.tiles_n * layout.words_per_tile)
-            .map(|_| next() as u32)
-            .collect();
-        let suh: Vec<f32> = (0..layout.k)
-            .map(|_| (next() % 2000) as f32 / 1000.0 - 1.0)
-            .collect();
-        let svh: Vec<f32> = (0..layout.n)
-            .map(|_| (next() % 2000) as f32 / 1000.0 - 1.0)
-            .collect();
-        let x: Vec<f32> = (0..layout.k)
-            .map(|_| (next() % 2000) as f32 / 1000.0 - 1.0)
-            .collect();
-        let lut_f32 = codebook_lut_f32(Codebook::ThreeInst);
-        let (lut_i8, _scale) = codebook_lut_i8(Codebook::ThreeInst);
-
-        let trellis_t = Tensor::from_slice(&words, (words.len(),), &dev).unwrap();
-        let suh_t = Tensor::from_slice(&suh, (layout.k,), &dev).unwrap();
-        let svh_t = Tensor::from_slice(&svh, (layout.n,), &dev).unwrap();
-        let lut_f32_t = Tensor::from_slice(&lut_f32, (lut_f32.len(),), &dev).unwrap();
-        let lut_i8_t = Tensor::from_slice(&lut_i8, (lut_i8.len(),), &dev).unwrap();
-        let x_t = Tensor::from_slice(&x, (layout.k,), &dev).unwrap();
-
-        // Eager reference.
-        let eager = crate::fused::input_hadamard(&x_t, &suh_t)
-            .and_then(|xr| {
-                crate::fused::packed_linear(
-                    &trellis_t, &xr, &lut_f32_t, &lut_i8_t, 1.0, &svh_t, layout,
-                )
+        let mut seed = 0xdead_beefu32;
+        let words: Vec<u32> = (0..layout.tiles_k * layout.tiles_n * layout.words_per_tile / 2)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed
             })
-            .unwrap();
-        let eager_v = eager.to_vec1::<f32>().unwrap();
-
-        // Capture.
-        let dev_d = match &dev {
-            Device::Cuda(d) => d.clone(),
-            _ => panic!("expected CUDA device"),
-        };
-        let stream = dev_d.cuda_stream();
-        let uctx = stream.context().clone();
-        let _htod = dev_d.enable_cuda_graph_htod_cache();
-        let _cap_lock = GRAPH_CAPTURE_LOCK.lock().expect("graph capture lock");
-        unsafe { uctx.disable_event_tracking() };
-        retain_default_mempool(&uctx).unwrap();
+            .collect();
+        let trellis = Tensor::from_vec(
+            words,
+            (layout.tiles_k * layout.tiles_n * layout.words_per_tile / 2,),
+            &dev,
+        )
+        .unwrap();
+        let suh = Tensor::ones(layout.k, DType::F16, &dev).unwrap();
+        let svh = Tensor::ones(layout.n, DType::F16, &dev).unwrap();
+        let x = Tensor::zeros(layout.k, DType::F16, &dev).unwrap();
+        let stream = cuda.cuda_stream();
+        let _lock = GRAPH_CAPTURE_LOCK.lock().unwrap();
+        let _htod = cuda.enable_cuda_graph_htod_cache();
+        let forward = || crate::fused::exllama_gemm(&trellis, &x, &suh, &svh, layout).unwrap();
+        // Preload the module, autotune and construct eager references.
+        let expected = [0.25, -0.5].map(|v| {
+            x.const_set(Scalar::F16(f16::from_f32(v))).unwrap();
+            forward().to_vec1::<f32>().unwrap()
+        });
+        assert_ne!(expected[0], expected[1]);
+        unsafe { stream.context().disable_event_tracking() };
         stream
             .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)
             .unwrap();
-
-        let mut keep: Vec<Tensor> = Vec::new();
-        let capture_result: Result<(), String> = (|| {
-            let xr = crate::fused::input_hadamard(&x_t, &suh_t)?;
-            keep.push(xr.clone());
-            let y = crate::fused::packed_linear(
-                &trellis_t, &xr, &lut_f32_t, &lut_i8_t, 1.0, &svh_t, layout,
-            )?;
-            keep.push(y.clone());
-            Ok(())
-        })();
-
-        let captured = stream.end_capture(sys::CUgraphInstantiate_flags(0));
-        let graph = match (capture_result, captured) {
-            (Ok(()), Ok(Some(g))) => g,
-            (Err(e), _) => panic!("capture aborted: {e}"),
-            (Ok(()), Err(e)) => panic!("end_capture: {e:?}"),
-            (Ok(()), Ok(None)) => panic!("no graph captured"),
-        };
+        let output = forward();
+        let graph = stream
+            .end_capture(
+                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+            )
+            .unwrap()
+            .unwrap();
         graph.upload().unwrap();
-        let _ = graph.launch().unwrap();
-        let replay_v = keep.last().unwrap().to_vec1::<f32>().unwrap();
-        unsafe { uctx.enable_event_tracking() };
-
-        assert_eq!(replay_v.len(), eager_v.len());
-        for (i, (&r, &e)) in replay_v.iter().zip(eager_v.iter()).enumerate() {
-            assert!(
-                (r - e).abs() < 1e-5,
-                "graph replay mismatch at {i}: replay={r} eager={e}"
-            );
+        for (v, expected) in [0.25, -0.5].into_iter().zip(expected) {
+            x.const_set(Scalar::F16(f16::from_f32(v))).unwrap();
+            graph.launch().unwrap();
+            stream.synchronize().unwrap();
+            assert_eq!(output.to_vec1::<f32>().unwrap(), expected);
         }
+        drop(graph);
+        unsafe { stream.context().enable_event_tracking() };
     }
 }

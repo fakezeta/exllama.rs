@@ -103,7 +103,7 @@ Outputs can differ slightly from the CPU path because the device GEMMs use fp16
 activations; synthetic parity tests compare both forwards on identical tiny
 weights.
 
-### CUDA-graph decode (dense f16 models)
+### CUDA-graph decode
 
 With `EXLLAMA_CUDA_GRAPH=1` (default off), each single-token decode step is
 captured once as a CUDA graph and replayed per token — the same idea as
@@ -111,10 +111,12 @@ upstream ExLlamaV3's `EXL3_GRAPHS`, adapted to candle 0.11. Every intermediate i
 kept alive in a persistent `GraphCtx`, the default stream pool's
 `RELEASE_THRESHOLD` is raised to `u64::MAX` so blocks are not freed between
 replays, and the token/position are patched into persistent tensors before each
-launch. Only dense folded-f16 models on a CUDA device use it: packed trellis
-models stay on the ungraphed path (their default vendored GEMV/GEMM kernels
-use cooperative launches, which CUDA-graph capture forbids), and non-CUDA builds
-fall back automatically. Greedy outputs are bit-identical to the ungraphed path
+launch. Packed graph replay is experimental: it retains the normal packed
+kernel dispatch and uses CUDA's `AUTO_FREE_ON_LAUNCH` flag. In the 27B packed
+A/B, replay succeeded but slowed from 15.78 to 0.10 tok/s and hit the
+300-second request deadline after 23 of 64 tokens. Packed output parity and
+peak VRAM were not established. Leave graphs disabled for packed serving.
+Non-CUDA builds use eager decode. Dense greedy outputs matched the ungraphed path
 (verified on both 2B checkpoints); measured on the RTX 5060 Ti: 57.6 vs 57.3
 tok/s (8 bpw) and 58.7 vs 57.25 tok/s (4 bpw), +0.5%–2.5%.
 
