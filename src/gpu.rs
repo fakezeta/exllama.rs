@@ -2906,12 +2906,17 @@ fn graphed_gqa_attention(
     let qb = rf(keep, qg.transpose(1, 2).ce()?.contiguous().ce()?);
     let scores = rf(keep, matmul_c(&kb, &qb)?);
 
-    // Causal mask from the persistent position: allow t <= pos.
+    // Causal mask from the persistent position: allow t <= pos. The
+    // (tlen,) mask must be reshaped to (1, tlen, 1) before broadcasting —
+    // `broadcast_left` would *prepend* the target shape to the mask's
+    // trailing dims and produce a 4-D tensor that `where_cond` rejects.
     let mask = rf(keep, ctx.t_range.broadcast_le(&ctx.pos).ce()?);
     let neg = rf(keep, Tensor::full(-1e30f32, scores.shape(), &dev).ce()?);
     let masked = rf(
         keep,
-        mask.broadcast_left(scores.shape())
+        mask.reshape((1, ctx_size, 1))
+            .ce()?
+            .broadcast_as(scores.shape())
             .ce()?
             .where_cond(&scores, &neg)
             .ce()?,
