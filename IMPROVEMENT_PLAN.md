@@ -1,10 +1,8 @@
 # Improvement Plan — exllama.rs
 
-This is the **source of truth for open priorities**. Read it before starting
-non-trivial work; keep it updated when priorities change. Architecture, format
-research and the *why* behind the code live in `AGENTS.md`. `TODO.md` tracks
-individual checked-off tasks; this file groups the remaining work into ordered
-priorities with acceptance criteria.
+This is the source of truth for open priorities and acceptance criteria.
+For implementation details, see the [architecture guide](docs/architecture.md);
+for the historical checklist, see the [archive](docs/archive/todo.md).
 
 > **Status (2026-12-03):** v0.10.0 adds opt-in FP16 activations for eager
 > packed CUDA prefill/decode, and ships opt-in CUDA-graph decode. Both remain
@@ -32,15 +30,116 @@ priorities with acceptance criteria.
   `D:\Apps\AI\llama-swap\exllama.rs\qwen3.8_2` (2B, 8 bpw, MCG, tied embeddings).
   Scratch build: `C:\Users\fakez\exllama-ab`.
 
-## Guiding principles
+---
 
-- Std-only core; `matrixmultiply` is the only required crate, `candle-core`/`half`
-  opt-in. No general-purpose crates (serde, tokio, serde_json, …) without approval.
-- Preserve the hand-written dequantizer and the `AGENTS.md` research notes.
-- Fresh-clone-safe tests: no `/tmp` fixtures or model downloads required.
-- Keep fmt and clippy green on every change.
-- Use the weights on disk **as-is**; do not requantize EXL3 into INT8/FP8/FP4
-  or GGML formats without explicit user approval.
+## Open priorities
+
+The practical execution order is **1 → 2 → 3**. Packed batched prefill (0c)
+is a separate future project. See the [contributor guide](AGENTS.md) for
+project constraints.
+
+### Priority 0c — Batched packed trellis prefill for the 27B — NOT STARTED (future)
+
+**Context.** Priority 0b's batched prefill (`forward_chunk` in `src/gpu.rs`) is
+**dense-only**: it is gated by `all_dense()` + `ids.len() >= 2`, and the packed
+trellis kernels in `fused.rs` (`exllama_gemv*` at 2/3/4/8 bpw, `exllama_gemm` at
+5/6 and 1.5/2.5/3.5 bpw, INT8 variants) are all M=1 kernels — the M (batch) dim
+is always 1, and a batched launch would error on the trellis path. The 27B
+(`qwen3.8_27B_3bpw`, MUL1) must run `--gpu-weight-mode packed` (its f16 weights
+would be ~54 GB vs 16 GB — the f16 mode fails at load with `CUDA_ERROR_OUT_OF_MEMORY`
+at `upload folded W_hat`), so 27B prefill stays flat at ~14.6 tok/s.
+
+**Config (measured, 2026-11-30):** hidden 5120, 64 layers (16 full-attn at
+interval 4, 48 linear-attn), intermediate 17408, nh 24 / nkv 4, head_dim 256,
+linear_num_key_heads 16 / linear_num_value_heads 48, linear_key/value_head_dim
+128, conv kernel 4, partial_rotary_factor 0.25, mrope_interleaved, rope_theta
+1e7, vocab 248320, tie_word_embeddings=false, quantization mul1 (`bits` 4.0 /
+head_bits 5), `Qwen3_5ForConditionalGeneration` (vision tower skipped).
+
+**Measured baseline (RTX 5060 Ti, packed mode, 1210-token prompt, single run):**
+prefill 87.9s (14.6 tok/s), decode 2.11s (15.2 tok/s) — i.e. prefill ~= decode,
+the same gap 0b closed for dense models.
+
+**Smoke test:** use [`packed_fp16_ab.ps1`](packed_fp16_ab.ps1) with
+`-Models qwen3.8_27B_3bpw` to check health and generation in packed mode.
+It times short-prompt decode, not long-prompt prefill. For prefill acceptance,
+record the `[prompt]` timing for a fixed long prompt and compare the reported
+prompt token count across modes. See the [benchmark guide](docs/testing.md#real-model-benchmarks).
+
+**What a future implementation must cover:** (a) a batched M>1 packed kernel in
+`fused.rs` (all three codebooks + integer/half rates — the 27B is MUL1 3 bpw,
+the lm_head shape is `(248320, 5120)` — M counts tokens, not output rows);
+(b) a `forward_chunk_packed` path (embedding gather, batched trellis decode of
+the packed weights — which stay packed, no dense fold — then Hadamard + the
+batched norm/attention/DeltaNet structure from 0b); (c) a CPU batched fallback
+for `gpu-cuda` dev (the `CPU fallback` of `fused.rs` is unbatched today); (d)
+numeric parity vs `forward_loop` (CPU-device test) and a `cuda_*` parity test;
+(e) the 0b gates (`all_dense()`, `ids.len() >= 2`) relaxed for the packed path. Use the
+2B folded-FP16 batch-on/batch-off run as a regression control. The historical
+`prefill_ab.ps1` harness was a scratch script, not part of this repository.
+
+*Acceptance (future):* 27B prefill tok/s clearly above decode (~15 tok/s) —
+target ~3-4x — with identical greedy output vs `EXLLAMA_BATCHED_PREFILL=0`
+(SHA of `reasoning_content` + `content`, not just the empty `content`), and
+the 2B f16 A/B unchanged.
+
+### Priority 1 — Batched / continuous inference across requests (PARTIAL)
+
+**Measured (2026-12-01, RTX 5060 Ti, packed 2B models, 64-token greedy, 2 instances):**
+the two-request overlap is **GPU-bound and nets no throughput gain** — the
+pair's total time is unchanged (8 bpw qwen3.8_2: sequential 5.3s → concurrent 5.4s,
+speedup 0.98x; 4 bpw qwen3.5_2_4bpw: 4.8s → 4.5s, speedup 1.06x). Per-request
+decode slows ~2x (34→18 tok/s on 8 bpw, 37→20 on 4 bpw) as the single GPU is
+shared; SHAs are byte-identical between the sequential and concurrent runs
+(greedy, seed 42) — no state cross-talk between the two instances. The host-side
+overlap the dispatch fix enables is real but negligible here (host work per token
+is ~1 ms vs ~28 ms of GPU time). The best-case win from this fix is on the CPU
+path (`--weight-mode f32`/`packed`, where matmuls dispatch through the pool) —
+**not yet measured**; run `bench_two_request_overlap` with the CPU backend
+(`EXLLAMA_BENCH_COMPUTE=scalar`, f32 weights) for that number.
+
+**Done (2026-11-30):** removed the `threadpool::RUN_LOCK` global serialization.
+`run()` now tracks each batch's completion with an internal `Completion`
+(atomic pending count + a caller-side condvar); workers never block at job end,
+so concurrent `run()` calls interleave jobs on the shared workers instead of
+serializing behind the lock. This removes the global-dispatch bottleneck:
+`--instances N` requests now genuinely overlap their decode matmuls (which were
+the main non-overlapped cost — the instances already overlapped tokenize /
+sampling / I/O / state handling and `multiple_instances_serve_concurrent_requests`
+still passes). A panicking job still releases its signal via a `CompletionGuard`.
+Added `engine::tests::bench_two_request_overlap` (opt-in, `#[ignore]`d, requires a
+real model) measuring concurrent vs sequential wall-clock for a two-request
+pair; kept `concurrent_runs_complete_without_deadlock` green.
+
+**Not done (requires batch-aware attention/Gated DeltaNet, not yet scoped):**
+true cross-request **batched** decode — one fused forward pass over K requests'
+tokens sharing the projections, with per-request ragged KV caches and
+per-request DeltaNet state (the "not just a bigger GEMM" half of this priority).
+This is the bulk of Priority 1 and is gated on a design doc + CPU/GPU parity
+tests. Do **not** treat the concurrent-dispatch work as completing the priority.
+
+*Acceptance:* a two-request benchmark shows overlapping decode without state
+cross-talk (`bench_two_request_overlap`, `multiple_instances_serve_concurrent_requests`);
+`multiple_instances_serve_concurrent_requests` still passes. ✅ (bench compiles;
+server-based A/B measured on the 2B packed models — no state cross-talk, ~1x
+throughput as expected for a GPU-bound model; the cargo benchmark itself requires
+a real model and has not been run on hardware yet.) The full cross-request batched
+decode half remains open.
+
+### Priority 2 — GPU coverage in CI
+
+Real-GPU correctness and throughput are not exercised by CI (only candle CPU
+device tests). Keep `cuda_*` tests serial (per-device module cache) and use the
+[packed-mode benchmark](docs/testing.md#real-model-benchmarks) to establish
+repeatability before adding a GPU regression gate.
+
+### Priority 3 — Feature exploration (optional, only after 1–2)
+
+- Vision tower inference for `Qwen3_5ForConditionalGeneration`.
+- Other EXL3 architectures behind a generic config/weight abstraction.
+- Unicode NFC normalization; read `chat_template` from `tokenizer.json`.
+- Dockerfile, crates.io publish, Anthropic `/v1/messages` endpoint.
+- Structured logging (`EXLLAMA_LOG`). (Dead-code cleanup was done in v0.9.0 — see Priority A.)
 
 ---
 
@@ -270,156 +369,3 @@ checkpoints (matching SHA256). See above for the separate 27B packed run.
 `try_capture_graph`, `GraphCtx`/`DecodeGraph`/`SendGraph`, `GRAPH_CAPTURE_LOCK`,
 `retain_default_mempool`). Opt-in via `EXLLAMA_CUDA_GRAPH=1`; `graph_ab.ps1`
 (`-Mode graph|baseline`) is the A/B harness.
-
----
-
-## Open priorities (ordered)
-
-### Priority 0c — Batched packed trellis prefill for the 27B — NOT STARTED (future)
-
-**Context.** Priority 0b's batched prefill (`forward_chunk` in `src/gpu.rs`) is
-**dense-only**: it is gated by `all_dense()` + `ids.len() >= 2`, and the packed
-trellis kernels in `fused.rs` (`exllama_gemv*` at 2/3/4/8 bpw, `exllama_gemm` at
-5/6 and 1.5/2.5/3.5 bpw, INT8 variants) are all M=1 kernels — the M (batch) dim
-is always 1, and a batched launch would error on the trellis path. The 27B
-(`qwen3.8_27B_3bpw`, MUL1) must run `--gpu-weight-mode packed` (its f16 weights
-would be ~54 GB vs 16 GB — the f16 mode fails at load with `CUDA_ERROR_OUT_OF_MEMORY`
-at `upload folded W_hat`), so 27B prefill stays flat at ~14.6 tok/s.
-
-**Config (measured, 2026-11-30):** hidden 5120, 64 layers (16 full-attn at
-interval 4, 48 linear-attn), intermediate 17408, nh 24 / nkv 4, head_dim 256,
-linear_num_key_heads 16 / linear_num_value_heads 48, linear_key/value_head_dim
-128, conv kernel 4, partial_rotary_factor 0.25, mrope_interleaved, rope_theta
-1e7, vocab 248320, tie_word_embeddings=false, quantization mul1 (`bits` 4.0 /
-head_bits 5), `Qwen3_5ForConditionalGeneration` (vision tower skipped).
-
-**Measured baseline (RTX 5060 Ti, packed mode, 1210-token prompt, single run):**
-prefill 87.9s (14.6 tok/s), decode 2.11s (15.2 tok/s) — i.e. prefill ~= decode,
-the same gap 0b closed for dense models.
-
-**Probe script (preserve for the future implementation).** The scratch-dir
-`probe27b.ps1` (host `192.168.178.46`, scratch build `C:\Users\fakez\exllama-ab\src-tree\probe27b.ps1`)
-is the canonical packed-mode health/smoke check — it does NOT exercise prefill
-throughput (that is what 0c targets); it just proves the server starts and
-serves 27B in packed mode and that the response is a well-formed
-`chat.completion`. Full content:
-
-```powershell
-$ErrorActionPreference = "Continue"
-$Root = $PSScriptRoot
-$exe = "$Root\target\release\exllama-server.exe"
-$Model = "D:\Apps\AI\llama-swap\exllama.rs\qwen3.8_27B_3bpw"
-$Port = 8099
-$log = "$Root\probe_server.log"
-$errLog = "$Root\probe_server.err.log"
-Start-Process -FilePath $exe -ArgumentList "--model", $Model, "--tokenizer", "$Model\tokenizer.json", "--context-size", "4096", "--port", "$Port", "--max-tokens", "32", "--gpu-weight-mode", "packed" -RedirectStandardOutput $log -RedirectStandardError $errLog -PassThru | Out-Null
-$up = $false
-for ($i = 0; $i -lt 90; $i++) {
-    Start-Sleep -Seconds 5
-    try { $h = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 3; if ($h.status -eq "ok") { $up = $true; break } } catch {}
-}
-if (-not $up) { "HEALTH_FAILED"; Get-Content $log -Tail 30; exit 1 }
-$body = "{`"messages`":[{`"role`":`"user`",`"content`":`"Hello`"}],`"max_tokens`":32,`"temperature`":0.0,`"seed`":42}"
-try {
-    $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/v1/chat/completions" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 600
-    $resp | ConvertTo-Json -Depth 8
-} catch { "CHAT_ERROR: $($_.Exception.Message)" }
-Get-Process -Name exllama-server -ErrorAction SilentlyContinue | Stop-Process -Force
-```
-
-**Run it on the host with:**
-```powershell
-cd C:\Users\fakez\exllama-ab\src-tree
-powershell -NoProfile -ExecutionPolicy Bypass -File probe27b.ps1
-```
-(change `$Port` if 8099 is taken.) Expected output on a healthy packed load:
-the raw `chat.completion` JSON appears, with `choices[0].message.reasoning_content`
-populated (the 27B is a thinking model; `content` is **empty** when the
-32-token cap hits inside the `<think>` block — that is normal, not a bug),
-`finish_reason=length`, `usage.prompt_tokens=11` / `completion_tokens=32`,
-`model=qwen3.8_27B_3bpw`. The health-check loop tolerates a ~90 s cold load
-(409 linears + autotuner); do not kill it early. A missing response is printed
-as `CHAT_ERROR: ...`; a failed health loop prints `HEALTH_FAILED` + the server log.
-
-**What a future implementation must cover:** (a) a batched M>1 packed kernel in
-`fused.rs` (all three codebooks + integer/half rates — the 27B is MUL1 3 bpw,
-the lm_head shape is `(248320, 5120)` — M counts tokens, not output rows);
-(b) a `forward_chunk_packed` path (embedding gather, batched trellis decode of
-the packed weights — which stay packed, no dense fold — then Hadamard + the
-batched norm/attention/DeltaNet structure from 0b); (c) a CPU batched fallback
-for `gpu-cuda` dev (the `CPU fallback` of `fused.rs` is unbatched today); (d)
-numeric parity vs `forward_loop` (CPU-device test) and a `cuda_*` parity test;
-(e) the 0b gates (`all_dense()`, `ids.len() >= 2`) relaxed for the packed path. The 2B 2x-benchmark harness (`prefill_ab.ps1`, with
-`-WeightMode packed` + a `-Mode batched|fallback` flag) is the A/B harness to
-reuse — for the 27B `Mode batched` currently degenerates to the fallback (no
-batched packed kernel yet), which is a useful zero measurement.
-
-*Acceptance (future):* 27B prefill tok/s clearly above decode (~15 tok/s) —
-target ~3-4x — with identical greedy output vs `EXLLAMA_BATCHED_PREFILL=0`
-(SHA of `reasoning_content` + `content`, not just the empty `content`), and
-the 2B f16 A/B unchanged.
-
-### Priority 1 — Batched / continuous inference across requests (PARTIAL)
-
-**Measured (2026-12-01, RTX 5060 Ti, packed 2B models, 64-token greedy, 2 instances):**
-the two-request overlap is **GPU-bound and nets no throughput gain** — the
-pair's total time is unchanged (8 bpw qwen3.8_2: sequential 5.3s → concurrent 5.4s,
-speedup 0.98x; 4 bpw qwen3.5_2_4bpw: 4.8s → 4.5s, speedup 1.06x). Per-request
-decode slows ~2x (34→18 tok/s on 8 bpw, 37→20 on 4 bpw) as the single GPU is
-shared; SHAs are byte-identical between the sequential and concurrent runs
-(greedy, seed 42) — no state cross-talk between the two instances. The host-side
-overlap the dispatch fix enables is real but negligible here (host work per token
-is ~1 ms vs ~28 ms of GPU time). The best-case win from this fix is on the CPU
-path (`--weight-mode f32`/`packed`, where matmuls dispatch through the pool) —
-**not yet measured**; run `bench_two_request_overlap` with the CPU backend
-(`EXLLAMA_BENCH_COMPUTE=scalar`, f32 weights) for that number.
-
-**Done (2026-11-30):** removed the `threadpool::RUN_LOCK` global serialization.
-`run()` now tracks each batch's completion with an internal `Completion`
-(atomic pending count + a caller-side condvar); workers never block at job end,
-so concurrent `run()` calls interleave jobs on the shared workers instead of
-serializing behind the lock. This removes the global-dispatch bottleneck:
-`--instances N` requests now genuinely overlap their decode matmuls (which were
-the main non-overlapped cost — the instances already overlapped tokenize /
-sampling / I/O / state handling and `multiple_instances_serve_concurrent_requests`
-still passes). A panicking job still releases its signal via a `CompletionGuard`.
-Added `engine::tests::bench_two_request_overlap` (opt-in, `#[ignore]`d, requires a
-real model) measuring concurrent vs sequential wall-clock for a two-request
-pair; kept `concurrent_runs_complete_without_deadlock` green.
-
-**Not done (requires batch-aware attention/Gated DeltaNet, not yet scoped):**
-true cross-request **batched** decode — one fused forward pass over K requests'
-tokens sharing the projections, with per-request ragged KV caches and
-per-request DeltaNet state (the "not just a bigger GEMM" half of this priority).
-This is the bulk of Priority 1 and is gated on a design doc + CPU/GPU parity
-tests. Do **not** treat the concurrent-dispatch work as completing the priority.
-
-*Acceptance:* a two-request benchmark shows overlapping decode without state
-cross-talk (`bench_two_request_overlap`, `multiple_instances_serve_concurrent_requests`);
-`multiple_instances_serve_concurrent_requests` still passes. ✅ (bench compiles;
-server-based A/B measured on the 2B packed models — no state cross-talk, ~1x
-throughput as expected for a GPU-bound model; the cargo benchmark itself requires
-a real model and has not been run on hardware yet.) The full cross-request batched
-decode half remains open.
-
-### Priority 2 — GPU coverage in CI
-
-Real-GPU correctness and throughput are not exercised by CI (only candle CPU
-device tests). Keep `cuda_*` tests serial (per-device module cache) and add a
-packed-mode opt-in benchmark so regressions are measurable on a GPU host.
-
-### Priority 3 — Feature exploration (optional, only after 1–2)
-
-- Vision tower inference for `Qwen3_5ForConditionalGeneration`.
-- Other EXL3 architectures behind a generic config/weight abstraction.
-- Unicode NFC normalization; read `chat_template` from `tokenizer.json`.
-- Dockerfile, crates.io publish, Anthropic `/v1/messages` endpoint.
-- Structured logging (`EXLLAMA_LOG`). (Dead-code cleanup was done in v0.9.0 — see Priority A.)
-
----
-
-## Suggested execution order
-
-Work Priority 1 (batch-aware attention/DeltaNet), then 2 (GPU CI), then 3.
-Update this file with results and re-prioritize after each measurement. No
-commit until the user explicitly approves.

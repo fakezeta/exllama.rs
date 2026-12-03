@@ -1,0 +1,119 @@
+# Architecture and implementation notes
+
+This guide maps the serving path and records assumptions that are easy to miss
+in the code. See [model format and decoder math](model-format.md) for tensor
+layouts, trellis decoding, and the Qwen3.5 equations. For measured results and
+open work, see the [improvement plan](../IMPROVEMENT_PLAN.md).
+
+## Request lifecycle
+
+1. [`main.rs`](../src/main.rs) selects the backend, loads the model and
+   tokenizer, and binds the listener. [`http.rs`](../src/http.rs) reads one
+   bounded request per connection. It caps headers at 64 KiB and bodies at
+   8 MiB, rejects ambiguous framing, and caps active connection threads at 64.
+2. [`api.rs`](../src/api.rs) reserves an admission slot and parses JSON, then
+   [`params.rs`](../src/params.rs) validates the request. The 16 admission slots
+   cover both running and waiting inference requests; excess requests get 429.
+3. For chat, [`chat.rs`](../src/chat.rs) renders messages and tool definitions to
+   the Qwen3.5 text template. Raw completions skip the template. The
+   [`tokenizer.rs`](../src/tokenizer.rs) encoder protects added tokens before
+   applying the pre-tokenizer regex and byte-level BPE.
+4. [`engine.rs`](../src/engine.rs) leases a model instance, resets its state,
+   and prefills in chunks of up to 32 tokens. Only the last chunk needs logits.
+   For `n > 1`, the engine snapshots the prefilled state and restores it for
+   each sequential choice. The deadline covers prefill and decode, including
+   all choices in one request.
+5. The engine samples from CPU or device logits, routes UTF-8, reasoning and
+   stop strings, then forwards the sampled token to advance model state.
+   Reasoning delimiters must still be fed to the model even when not emitted.
+6. `api.rs` formats JSON or streams SSE using [`sse.rs`](../src/sse.rs).
+   Streaming tool-call parsing holds back XML fragments instead of exposing
+   them as text. A failed write is latched so generation can stop.
+
+`--instances N` gives each instance independent KV and DeltaNet state while
+sharing read-only weights. CPU matmul jobs can interleave on the persistent
+[`threadpool.rs`](../src/threadpool.rs) workers. This overlaps requests but
+**does not batch tokens across requests**. Keep completions for each `run()`
+independent: borrowed buffers must outlive the jobs, including panicking jobs.
+
+## Model loading and CPU forward
+
+- [`exl3.rs`](../src/exl3.rs) reads and validates the safetensors shards. It
+  detects the text-model prefix from original shard names and skips vision
+  and MTP tensors. Do not infer the prefix again from the loaded weight map:
+  the embedding may be stored separately. Quantized linear names may omit
+  `.weight`; some plain tensors are BF16, including real norm and conv weights.
+- Quantized CPU weights are cached as decoded F32 or F16 codebook values, or
+  kept packed for tile-by-tile decode. Preserve 128-element Hadamard blocks
+  and validate both linear dimensions; leftover elements must not bypass the
+  transform. Compute half-rate detection with integer tile widths, not float
+  fractional-part tests.
+- [`model.rs`](../src/model.rs) validates attention shapes and implements the
+  CPU forward. Stored matrices are `(out, in)`; linears compute `x @ Wᵀ`.
+  The tied embedding is the last fallback for `lm_head`, not a replacement
+  for an untied plain or quantized head. All plain embeddings and full-attention
+  KV caches are stored in FP16; only the used slice is widened on CPU.
+- [`tensor.rs`](../src/tensor.rs) and [`compute.rs`](../src/compute.rs) implement
+  CPU math and backend selection. Threaded GEMV often wins for decode;
+  `matrixmultiply::sgemm` is useful for larger matrix-matrix operations. The
+  auto backend score weights GEMV more heavily than prefill. Keep `SharedPtr`
+  and `SendSlice` captures intact: raw pointers do not implement `Send` and
+  the threaded writes rely on each job having a disjoint output range.
+
+## Device-resident forward
+
+[`gpu.rs`](../src/gpu.rs) separates shared `GpuWeights` from per-instance
+`GpuState`; [`fused.rs`](../src/fused.rs) contains Candle custom ops and CUDA
+launchers. With the GPU backend, host weights load in packed mode.
+`--gpu-weight-mode f16` folds the Hadamards and scale vectors on the host,
+then uploads a single FP16 matrix per linear. Do not move those folds back to
+GPU: transient buffers for a vocabulary-sized head can exhaust VRAM.
+`--gpu-weight-mode packed` instead uploads the original trellis and scales;
+see the [vendored-kernel guide](../third_party/exllamav3/README.md).
+
+- **Prefill dispatch:** `forward_chunk` batches dense/folded-FP16 prompt
+  chunks of at least two tokens. It batches projections and attention, but
+  DeltaNet recurrence and KV row writes still advance in order. Packed
+  models use `forward_loop`; their vendored kernels currently serve `M=1`.
+  `EXLLAMA_BATCHED_PREFILL=0` forces the per-token path for A/B tests.
+- **Tensor layouts:** Candle `mul` requires equal shapes; use `broadcast_mul`
+  when intended. Norms reduce over the last dimension, Q/gate are interleaved
+  by head, and partial RoPE must preserve the unrotated tail. Use `matmul_c`
+  for CUDA matmuls on permuted views: Candle CPU tests accept strided cases
+  that CUDA may reject. Keep Q/K/V and DeltaNet operations batched over heads;
+  host scalar reads inside these loops caused device syncs per head.
+- **Sampling:** logits normally stay on device. Greedy selection and logprobs
+  read back only the selected token and requested scores; stochastic sampling
+  can copy filtered vocabulary weights for the host inverse-CDF draw. Never
+  use Candle 0.11 `Tensor::cumsum` on a vocabulary vector: it creates an
+  `n × n` triangular matrix (~246 GB for 248,320 FP32 values). Top-k is capped
+  at 1024 because the fallback uses repeated argmax.
+- **CUDA options:** eager packed FP16 activations (`EXLLAMA_PACKED_FP16_ACTIVATIONS=1`)
+  keep projections and residuals narrower without changing weights. The
+  recurrent state, reductions and sampling stay FP32. That path bypasses
+  `EXLLAMA_CUDA_GRAPH=1`. Graph replay requires persistent inputs, captured
+  tensor lifetimes and serialized capture. Packed graph launch works in
+  some cases but is not recommended; see the
+  [measured graph notes](../IMPROVEMENT_PLAN.md#cuda-graph-decode-path--implemented-2026-12-03).
+- **Kernel changes:** keep distinct Candle module names for distinct PTX
+  modules, validate new PTX with `ptxas -arch=sm_80`, and run CUDA tests
+  serially. Candle CPU tests do not validate device launch geometry, memory
+  synchronization, or GPU precision. Kernels must respect layout offsets
+  even when an input cast is a no-op. On device failure some ops fall back;
+  check stderr to ensure A/B runs actually used the intended path.
+
+## Parser and API invariants
+
+| Area | Owned by | Check when changing it |
+|---|---|---|
+| JSON and HTTP | [`json.rs`](../src/json.rs), [`http.rs`](../src/http.rs) | Preserve request bounds and error responses; seeded parser smoke tests are in [`fuzz.rs`](../src/fuzz.rs). |
+| Regex and BPE | [`regex.rs`](../src/regex.rs), `tokenizer.rs` | Preserve regex work caps and Qwen's isolated splitting. Recognize old/new tokenizer JSON spellings and protect the longest matching added token first. NFC normalization is not implemented. |
+| Sampling and stops | `params.rs`, `engine.rs`, [`rng.rs`](../src/rng.rs) | Keep chat and completion validation in sync where appropriate. Logprobs are measured before temperature/top-k/top-p; stop strings and reasoning can span chunk boundaries. |
+| Chat and streaming | `chat.rs`, `api.rs`, `sse.rs` | Preserve generated prompt formatting, malformed tool-parameter tolerance, withheld incomplete calls, and disconnect handling. `json_object` is a prompt hint, not a grammar. |
+
+For an API parameter, update `Params` and its defaults, the relevant parsers,
+the engine or handler, and [`testutil.rs`](../src/testutil.rs)-backed API tests.
+For generation-quality triage, compare rendered chat with the golden fixtures,
+inspect token IDs and EOS, and reproduce with a greedy raw completion before
+changing decoder math. Config-provided `eos_token_id` overrides tokenizer
+fallbacks; do not assume one numeric EOS ID across checkpoints.

@@ -6,13 +6,8 @@ directory. They are not part of `cargo test` (which runs the Rust unit tests).
 The `golden/` directory holds committed chat-prompt fixtures asserted by
 `chat::tests::prompts_match_committed_golden_files` (no downloaded files needed).
 
-`cargo test` itself is fully self-contained: the dequantization/matmul
-equivalence guarantee is covered by `exl3::synthetic_tests` (in-memory EXL3
-fixture, all codebooks and weight modes) and the decoder math by hand-computed
-tests in `model::tests`. Tests that require real-model `/tmp` files (e.g.
-`/tmp/qwen35/tokenizer.json`, `/tmp/unstable_layer0.bin`) are marked `#[ignore]`
-with a reason; run them explicitly with `cargo test -- --ignored` when the
-fixtures are present.
+For the Rust test suites, real-model fixtures, and performance A/B harnesses,
+see [Testing and benchmarking](../docs/testing.md).
 
 ## Prerequisites
 
@@ -27,10 +22,10 @@ fixtures are present.
   `MODEL_NAME` must match the `--name` passed to the server: a non-empty
   `model` field that differs from `--name` is rejected with HTTP 400. Keeping
   them consistent avoids confusion with other clients.
-- The server's `--weight-mode` affects speed, not output: `f32` (default) and
-  `f16` are fast and produce identical answers; `packed` uses the least RAM but
-  runs at ~3.5 s/token on CPU, so long requests exceed these scripts' timeouts.
-  Use `f32`/`f16` for these tests.
+- Use a backend fast enough for the scripts' timeouts. On CPU, prefer `f32`
+  or `f16` for smoke tests: `packed` saves RAM but can be much slower. Do not
+  treat a timeout as a correctness failure without checking the server logs.
+
 
 All scripts print the exact prompt and raw response for each request, so output
 can be pasted back to a developer for diagnosis.

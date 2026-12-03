@@ -25,13 +25,31 @@ The JSON parser, HTTP server, tokenizer, regex engine, PRNG and EXL3 dequantizer
 > [!IMPORTANT]
 > This server is **focused on Qwen3.5** (`qwen3_5` / `Qwen3_5ForConditionalGeneration` and `Qwen3_5ForCausalLM`). Other architectures are not supported. The vision tower of the multimodal checkpoint is ignored; text-only inference works.
 
-## Build
+## Quick start
 
-```bash
+Build the CPU binary or download a matching archive from [GitHub Releases](https://github.com/fakezeta/exllama.rs/releases).
+
+```sh
 cargo build --release
+./target/release/exllama-server \
+  --model /path/to/model-dir \
+  --tokenizer /path/to/model-dir/tokenizer.json \
+  --host 127.0.0.1 --port 8080
 ```
 
-The binary is produced at `target/release/exllama-server`.
+On Windows, use `target\release\exllama-server.exe`. Check that the server
+loaded, then send a chat request:
+
+```sh
+curl http://127.0.0.1:8080/health
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Say hello in one sentence."}],"enable_thinking":false,"max_tokens":32}'
+```
+
+The server does not provide API authentication or TLS. It binds to `0.0.0.0`
+by default; use `--host 127.0.0.1` for local use, and put an authenticated
+reverse proxy in front if you expose it to other users.
 
 ## Compute backends
 
@@ -74,7 +92,7 @@ mode; use `--gpu-weight-mode` instead:
 - `f16` (default) — decode the EXL3 trellis on the host at load, fold both
   Hadamards and the sign vectors, and upload the folded f16 matrix. One GEMV
   per linear, fastest decode, ~2 bytes/weight of VRAM.
-- `packed` — upload the trellis **verbatim** and decode it on device with the
+- `packed` (CUDA only) — upload the trellis **verbatim** and decode it on device with the
   vendored, MIT-licensed ExLlamaV3 kernels in `third_party/exllamav3/`: GEMV for
   2/3/4/8 bpw, regular GEMM for 5/6 and 1.5/2.5/3.5 bpw (with an autotuner),
   and an optional INT8-activation GEMV. No requantization and no full-size
@@ -87,10 +105,10 @@ mode; use `--gpu-weight-mode` instead:
 | `packed` vendored GEMM + autotuner (default for 5/6 and half) | 5/6, 1.5/2.5/3.5 bpw, mul1 | 27B 3 bpw **16.33 tok/s** | 27B 12,601 MiB |
 | `packed` + `EXLLAMA_PACKED_INT8=1` (opt-in) | mul1, K=1..6 + half | 27B 14.36 tok/s | unchanged |
 
-3-run medians (64-token greedy, RTX 5060 Ti, 2026-11-29). Packed output matches
-the f32 reference on both 2B checkpoints; `f16` agrees on 8 bpw but diverges
-slightly on 4 bpw. Upstream exllamav3 1.6.7 fp16 measured 19.55 tok/s on the
-same 27B checkpoint (external reference).
+Historical measurements (64-token greedy, RTX 5060 Ti, 2026-11-29). These
+VRAM figures count quantized linears only, not embeddings, runtime state, or
+peak memory. See the [improvement plan](IMPROVEMENT_PLAN.md) for run settings
+and newer A/B results.
 
 Environment flags: `EXLLAMA_PACKED_EXACT=1` selects the original hand-written
 exact kernel; `EXLLAMA_PACKED_GEMV_CFG=0|1` forces the GEMV launch geometry;
@@ -143,17 +161,11 @@ Non-CUDA builds use eager decode. Dense greedy outputs matched the ungraphed pat
 (verified on both 2B checkpoints); measured on the RTX 5060 Ti: 57.6 vs 57.3
 tok/s (8 bpw) and 58.7 vs 57.25 tok/s (4 bpw), +0.5%–2.5%.
 
-## Usage
+## CLI options and memory
 
-```bash
-./target/release/exllama-server \
-    --model /path/to/model-dir \
-    --tokenizer /path/to/model-dir/tokenizer.json \
-    --context-size 4096 \
-    --port 8080
-```
-
-By default, `--tokenizer` is looked up next to the model file. Run `--help` for all options:
+Run `--help` for the binary's option list. For models supplied as a directory,
+pass `--tokenizer` explicitly as in the quick start: without it, the current
+CLI looks for `tokenizer.json` in the parent of the `--model` path.
 
 ```
 -m, --model <PATH>        Path to the model directory (required)
@@ -171,25 +183,15 @@ By default, `--tokenizer` is looked up next to the model file. Run `--help` for 
 -h, --help                Show help
 ```
 
-> [!NOTE]
-> **`--weight-mode`** (CPU backend) trades memory for speed:
-> - `f32` (default) — decode quantized linears into f32 at load. Fast inference (~0.02 s per large layer matmul), but ~4× on-disk RAM. All EXL3 math is still applied correctly.
-> - `f16` — decode into fp16 (codebook outputs are natively fp16, so lossless). ~2× on-disk. On a 12th-gen x86 host (10 threads, 4 bpw 0.8B) it decoded at ~8.6 tok/s vs f32's ~11.9 tok/s — use it when RAM, not latency, is the constraint.
-> - `packed` — keep weights in their on-disk form and decode tiles on every matmul. ~1× on-disk RAM and ~0.5 s load, but ~1.6 tok/s on that same host — use only when memory is the hard constraint.
->
-> **On the GPU backend `--weight-mode` is ignored; use `--gpu-weight-mode`
-> instead.** Packed weights are fully usable there and much faster than on CPU:
-> 35.5–38.6 tok/s on 2B and ~16 tok/s on 27B, with packed output matching the
-> f32 reference (`f16` diverges slightly on 4 bpw), and about a third of the
-> `f16` quantized-linear VRAM. See the table above for kernels,
-> bitrates and flags; `f16` remains the speed choice.
->
-> These figures are from one host; f32 is the fastest CPU mode there because
-> modern x86 has enough bandwidth for the larger cache, while f16 pays a
-> per-weight conversion cost. Re-measure with `EXLLAMA_BENCH_WEIGHT_MODE` (CPU)
-> or `ab.ps1`-style runs (GPU) before choosing.
->
-> All plain embeddings are stored as fp16 code bits (2 bytes/weight) and decoded per row. For tied models (`tie_word_embeddings=true`, e.g. Qwen3.5-0.8B) `lm_head` uses that same fp16 table through a threaded matmul, so no f32 vocab×hidden matrix is kept. Peak RAM during load includes raw shard bytes plus decoded caches (in `f32` mode, several times on-disk); trellis bytes are compacted away before plain tensors are decoded. The full-attention KV cache is also fp16, halving context RAM.
+Use `--weight-mode` on CPU and `--gpu-weight-mode` on GPU. On CPU, `f32`
+uses the most host RAM and was fastest on the reference x86 host; `f16` caches
+the same codebook values in half precision; `packed` saves RAM but decodes
+weights on every matmul. Peak host RAM during load can exceed steady-state RAM
+because it includes shard bytes and decoded caches. On GPU, folded `f16`
+weights are usually faster; `packed` is the option for checkpoints that do not
+fit folded. Weights, embeddings, KV cache, and per-instance recurrent state all
+contribute to memory use. Raising context size or `--instances` increases
+state memory even when other instances share weights.
 
 ## API
 
@@ -199,7 +201,6 @@ By default, `--tokenizer` is looked up next to the model file. Run `--help` for 
 curl http://localhost:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "my-model",
     "messages": [
       {"role": "system", "content": "You are a helpful assistant."},
       {"role": "user", "content": "Hello!"}
@@ -210,7 +211,10 @@ curl http://localhost:8080/v1/chat/completions \
   }'
 ```
 
-`enable_thinking` defaults to `true` (matching Qwen3.5-9B/4B). Set it to `false` to emit an empty `<think></think>` block (matching 0.8B/2B behavior).
+`enable_thinking` defaults to the model configuration when present. Otherwise
+it defaults to on for hidden sizes ≥2560 (such as 4B/9B) and off for smaller
+models (such as 0.8B/2B). Setting it to `false` puts a closed, empty thinking
+block into the generation prompt.
 
 When thinking is enabled, the reasoning trace is **not** mixed into `content`. It is returned in a separate `reasoning_content` field on the message (and as a `reasoning_content` delta when streaming), matching vLLM/SGLang behavior:
 
@@ -241,7 +245,8 @@ Each token's `logprobs` delta follows its content delta; with
 `stream_options.include_usage`, both endpoints finish with a final chunk whose
 `choices` array is empty and which carries aggregate `usage`. Tool calls are
 streamed as indexed `tool_calls` deltas. A single generation is capped at 300 s
-of wall-clock time so a stalled request cannot block other clients.
+of wall-clock time so a stalled request cannot block other clients. The
+request-wide deadline covers prefill and all choices.
 
 #### Logprobs, multiple choices, and response format
 
@@ -269,11 +274,12 @@ of wall-clock time so a stalled request cannot block other clients.
   state stays aligned.
 - `n` (1–128) returns that many choices. All choices **share one prefill**: the
   post-prompt state is snapshotted and restored for each choice, so only decoding
-  is repeated (generation is still sequential under the model mutex). Each choice
-  gets its own RNG stream derived from `seed`. With greedy decoding
-  (`temperature: 0`) all choices are identical, as with OpenAI. SSE chunks carry
-  the choice `index`, and usage is the sum across choices. At most 16 requests may
-  queue at once; further callers receive HTTP 429.
+  is repeated. Choices run sequentially and use separate RNG streams derived
+  from `seed`. Greedy decoding (`temperature: 0`) removes RNG from the choice
+  but does not guarantee bit-for-bit repeatability on all GPU paths. SSE chunks
+  carry the choice `index`; usage counts the prompt once and sums completion
+  tokens across choices. At most 16 requests can be admitted (running or
+  waiting); further requests receive HTTP 429.
 - `user` is accepted and validated but otherwise ignored (OpenAI uses it for
   abuse monitoring).
 - `response_format` accepts `{"type": "text"}` (default) and
@@ -292,28 +298,29 @@ curl http://localhost:8080/v1/completions \
 ### Models / health
 
 ```
-GET /v1/models
-GET /health   (or /)
+GET /v1/models  (or /models)
+GET /health     (or /)
 ```
 
-Supported request parameters: `temperature`, `top_p`, `top_k`, `max_tokens` / `max_completion_tokens`, `seed`, `stop`, `stop_token_ids`, `repetition_penalty`, `presence_penalty`, `frequency_penalty`, `logit_bias`, `stream`, `stream_options.include_usage`, `enable_thinking`, `tools`, `logprobs`, `top_logprobs` (chat only), `n`, `user`, `response_format`. Assistant messages may carry `reasoning_content` and `tool_calls`; `content` may be a string or an array of text parts. The `model` field is validated against the server's `--name`. Unknown fields are ignored.
+Common request controls include sampling (`temperature`, `top_p`, `top_k`,
+`seed`, penalties, `logit_bias`), length (`max_tokens` or
+`max_completion_tokens`, `stop`, `stop_token_ids`), and streaming (`stream`,
+`stream_options.include_usage`). Chat supports `enable_thinking` and `tools`.
+See [logprobs, multiple choices, and response format](#logprobs-multiple-choices-and-response-format)
+for endpoint-specific options. The `model` field is validated against the
+served name (`--name`); unknown fields are ignored.
 
-## How it works
+## Developer documentation
 
-1. **Model loading** — EXL3 files are standard safetensors. Each quantized linear stores a packed tail-biting trellis plus input/output sign vectors (`suh`/`svh`). On CPU, `--weight-mode` decodes W_hat once at load into an f32/f16 cache (default f32) or keeps it packed. On GPU, `--gpu-weight-mode f16` folds the W_hat on the host and uploads a single f16 matrix; `packed` uploads the trellis verbatim.
-2. **Quantized matmul** — the normalized Sylvester-Hadamard transforms are applied to the *input* and *output* vectors (not the weight matrix), so a linear needs only its W_hat in the rotated basis. CPU `--weight-mode` decides how W_hat is stored: decoded at load (fast) or decoded per matmul (slow, minimum RAM); all three paths are verified equivalent to full reconstruction by the committed in-memory fixtures in `exl3::synthetic_tests`. On GPU, `packed` runs the vendored ExLlamaV3 GEMV kernel (`third_party/exllamav3/`, MIT), which decodes trellis windows in registers with warp shuffles and accumulates with tensor cores; real-GPU tests compare both 4 bpw and 8 bpw paths against the exact f32 host oracle. For `mul1` checkpoints, `EXLLAMA_PACKED_INT8=1` switches to upstream's fused INT8-activation GEMV; its per-slice-scale ("sq") variant is a regular launch and therefore also handles the vocab-sized `lm_head`, where the cooperative kernel cannot be resident.
-3. **Tokenizer** — byte-level BPE with the Qwen3.5 pre-tokenizer regex, added-token protection (so `<|im_start|>` and `<think>` remain single tokens), and byte fallback.
-4. **Inference** — one OS thread per HTTP connection; bounded admission returns 429 past 16 queued requests. `--instances N` runs N decoding instances that share the loaded weights (an Arc core) but keep independent KV/recurrent state, so concurrent requests need not serialize. Prefill runs once per request and its state is reused across `n` choices. Prefill processes the prompt one token at a time (logged in 32-token groups); decoding emits one token at a time with an fp16 KV cache (full attention, halved context RAM) and recurrent state (linear attention). Matmul work is split across a persistent pool of worker threads (sized by `--threads`) instead of spawning threads per call. The server prints progress to stderr: `[load]` during model load, `[prompt] X/N tokens (tok/s)` per prefill batch, and `[decode] N tokens generated (tok/s)` every 16 tokens, with a final `[done]` summary.
-
-## Testing
-
-```bash
-cargo test
-```
-
-Tests cover JSON parsing, regex/pre-tokenizer behavior, chat-template rendering (including committed golden prompts in `tests/golden/`), tool-call parsing, EXL3 codebook/tile-layout correctness against the reference implementation, sampling, logprobs, `n`-choice handling, parameter validation, end-to-end HTTP/SSE behavior against a tiny synthetic model, and deterministic dependency-free fuzz smoke tests for the JSON/HTTP/regex/tokenizer/API parsers (`src/fuzz.rs`). Two suites need no model download and always run: `exl3::synthetic_tests` verifies all three `--weight-mode` paths against full dequantization for every EXL3 codebook using an in-memory fixture, and `model::tests` holds hand-computed golden tests for the decoder math (RMSNorm, RoPE, q_proj interleaving, GQA, DeltaNet). Tests that need `/tmp` reference files (real tokenizer / real EXL3 layer) are explicitly `#[ignore]`d with reasons — run them with `cargo test -- --ignored` when those files exist. Current totals: 132 passed, 11 ignored (163 with `--features gpu`, which adds device-op tests, packed-trellis math tests and full end-to-end and CPU↔GPU parity forwards on candle's CPU device; 185 with `--features gpu-cuda` on a CUDA host, including 11 real-GPU `cuda_*` tests — among them `cuda_exllamav3_gemm_matches_host_reference` and `cuda_exllamav3_int8_sq_gemv_matches_upstream_and_covers_lm_head` — that must be run serially with `-- --test-threads=1`). Half-integer bitrates (2.5/3.5 bpw, MUL1) are checked against upstream ExLlamaV3's `unpack_trellis_frac` on a real tile. For throughput benchmarking with a real model, see `bench_generation_throughput` and `bench_n_choices_prefill_reuse` in `src/engine.rs`; both initialize the threadpool and compute backend exactly like the server and honor `EXLLAMA_BENCH_MODEL`, `EXLLAMA_BENCH_THREADS` (default: all CPUs), `EXLLAMA_BENCH_WEIGHT_MODE` (`f32`/`f16`/`packed`; ignored on GPU) and `EXLLAMA_BENCH_COMPUTE` (`auto`/`scalar`/`blas`/`gpu`, for A/B comparisons). The throughput report splits prefill and decode time, so `decode tok/s` is not diluted by the prompt pass.
-
-For manual end-to-end checks against a **running server**, see [`tests/README.md`](tests/README.md). It contains smoke-test and diagnostic shell scripts (`test_api.sh`, `test_diag.sh`, `test_sample.sh`, `test_prompts.sh`) that exercise the OpenAI-compatible endpoints with curl.
+- [Architecture](docs/architecture.md): request lifecycle, CPU/GPU data flow,
+  prefill and decode dispatch, and implementation pitfalls.
+- [EXL3 format and Qwen3.5 math](docs/model-format.md): trellis layouts, codebooks,
+  Hadamard transforms, attention, and DeltaNet.
+- [Testing and benchmarks](docs/testing.md): portable Rust checks, real CUDA
+  validation, and reproducible model benchmarks.
+- [Manual API tests](tests/README.md): smoke scripts for a running server.
+- [Improvement plan](IMPROVEMENT_PLAN.md): open work, acceptance criteria, and
+  recorded benchmark results.
 
 ## Continuous integration
 
@@ -339,7 +346,7 @@ On tagged releases (`v*`), the **Release** workflow (`.github/workflows/release.
 | `exllama-server-linux-x86_64-gpu-cuda.tar.gz` | `ubuntu-24.04` | `gpu-cuda` |
 | `exllama-server-windows-x86_64-gpu-cuda.zip` | `windows-2022` | `gpu-cuda` |
 
-The CUDA legs install the toolkit (nvcc, CUDA 12.6) on pinned runners — `ubuntu-latest` (26.04) has no CUDA 12.6 packages, and `windows-latest` ships an MSVC version CUDA 12.6 rejects. A CUDA build failure blocks the release, so a published tag always includes the GPU binaries. The old manually triggered `release-gpu.yml` workflow was removed; its binaries are now built automatically on every tag.
+The CUDA legs install the toolkit (nvcc, CUDA 12.6) on pinned runners — `ubuntu-latest` (26.04) has no CUDA 12.6 packages, and `windows-latest` ships an MSVC version CUDA 12.6 rejects. A CUDA build failure blocks the release, so the workflow only publishes a release after all six builds succeed. The old manually triggered `release-gpu.yml` workflow was removed; its binaries are now built automatically on every tag.
 
 ## License
 
