@@ -855,6 +855,41 @@ fn read_u16(sf: &SafeFile, name: &str) -> Option<Vec<u16>> {
     )
 }
 
+
+/// Read a raw tensor as fp16 bit patterns without staging an f32 copy.
+/// Handles F16 (native), BF16 (top 16 bits of f32) and F32 storage.
+fn read_f16_bits(sf: &SafeFile, name: &str) -> Option<Vec<u16>> {
+    let t = sf.tensors.get(name)?;
+    let b = &sf.bytes[t.offset..t.offset + t.len];
+    match t.dtype.as_str() {
+        "F16" => Some(
+            b.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect(),
+        ),
+        "BF16" => Some(
+            b.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| {
+                    let bits = (u16::from_le_bytes([c[0], c[1]]) as u32) << 16;
+                    f32_to_half(f32::from_bits(bits))
+                })
+                .collect(),
+        ),
+        "F32" => Some(
+            b.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32_to_half(f32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
 fn dtype_size(dtype: &str) -> Option<usize> {
     match dtype {
         "F16" | "I16" | "U16" | "BF16" => Some(2),
@@ -1706,11 +1741,15 @@ fn read_f16_matrix(shards: &Shards, name: &str) -> Option<F16Matrix> {
         }
         v
     } else {
-        let v = shards.f32(name)?;
+        // Non-native dtype (e.g. BF16 embeddings): convert straight from
+        // raw bits to fp16 instead of staging a full f32 copy (5+ GB for a
+        // large embedding).
+        let i = *shards.map.get(name)?;
+        let v = read_f16_bits(&shards.files[i], name)?;
         if v.len() != len {
             return None;
         }
-        v.iter().map(|&x| f32_to_half(x)).collect()
+        v
     };
     Some(F16Matrix { rows, cols, data })
 }

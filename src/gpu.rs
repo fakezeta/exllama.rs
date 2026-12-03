@@ -2360,16 +2360,14 @@ impl Drop for DecodeGraph {
 }
 
 impl GpuRunner {
-    /// Whether CUDA-graph capture is allowed for this instance: dense
-    /// (folded-f16) models on a CUDA device, with `EXLLAMA_CUDA_GRAPH=1`.
-    /// Packed trellis models are excluded — the upstream GEMV/GEMM kernels
-    /// they launch (including cooperative `grid.sync()` instances) are not
-    /// verified under capture.
+    /// Whether CUDA-graph capture is allowed for this instance: any model
+    /// on a CUDA device, with `EXLLAMA_CUDA_GRAPH=1`. Dense folded-f16 models
+    /// capture the bare GEMV path; packed trellis models capture the vendored
+    /// GEMV/GEMM kernels, which launch cooperatively — verified capture-
+    /// compatible under `CU_STREAM_CAPTURE_MODE_RELAXED` on the RTX 5060 Ti
+    /// (CUDA 13, 2026-12-03).
     #[cfg(feature = "gpu-cuda")]
     pub(crate) fn graphs_enabled(&self) -> bool {
-        if !self.weights.all_dense() {
-            return false;
-        }
         if !matches!(self.weights.device, Device::Cuda(_)) {
             return false;
         }
@@ -2395,6 +2393,8 @@ impl GpuRunner {
                 .index_select(&ctx.token, 0)
                 .ce()?
                 .to_dtype(DType::F32)
+                .ce()?
+                .reshape((cfg.hidden_size,))
                 .ce()?,
         );
 
@@ -2637,14 +2637,12 @@ impl GpuRunner {
         let hist_f0 = Tensor::zeros((1,), DType::F32, dev).ce()?;
         hist_f0.const_set(Scalar::F32(hist as f32)).ce()?;
         let hist_f = rf(&mut ctx.keep, hist_f0);
-        // Circular slot: slot = pos mod hist, computed exactly without a
-        // floor op — subtract hist while slot >= hist (hist is tiny).
-        let mut slot = pos_f.clone();
-        for _ in 0..hist {
-            let need = rf(&mut ctx.keep, slot.ge(&hist_f).ce()?);
-            let wrapped = rf(&mut ctx.keep, slot.sub(&hist_f).ce()?);
-            slot = rf(&mut ctx.keep, need.where_cond(&wrapped, &slot).ce()?);
-        }
+        // Circular slot: slot = pos mod hist. Compute q = floor(pos / hist)
+        // via round(r - 0.5) (exact for r >= 0 and hist >= 1), then subtract
+        // q * hist.
+        let q = rf(&mut ctx.keep, pos_f.div(&hist_f).ce()?.floor().ce()?);
+        let hist_scaled = rf(&mut ctx.keep, q.mul(&hist_f).ce()?);
+        let slot = rf(&mut ctx.keep, pos_f.sub(&hist_scaled).ce()?);
         // Window rows: row j = (slot - j) mod hist for j in 0..kernel.
         let mut idx_rows = Vec::with_capacity(kernel);
         for j in 0..kernel {

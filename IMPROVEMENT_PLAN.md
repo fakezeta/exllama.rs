@@ -224,9 +224,10 @@ causal mask, circular-conv window) read the persistent `ctx.pos`/`ctx.token`
 and are patched with `const_set` before each replay.
 
 **Scope:** dense folded-f16 models on a CUDA device only. Packed trellis
-models are excluded — their default vendored GEMV/GEMM kernels launch
-cooperatively (`launch_cooperative` + `grid.sync()`), which CU_STREAM_CAPTURE_MODE_RELAXED
-capture forbids. `EXLLAMA_PACKED_EXACT=1` (hand-written exact kernels, no
+models are excluded by default — their default vendored GEMV/GEMM kernels
+launch cooperatively (`launch_cooperative` + `grid.sync()`), which is
+capture-compatible per a 2026-12-03 standalone test but not yet validated
+inside the in-graph forward. `EXLLAMA_PACKED_EXACT=1` (hand-written exact kernels, no
 cooperative launches) is the only packed mode compatible with capture.
 
 **Measured (RTX 5060 Ti, 2026-12-03, `graph_ab.ps1`, 64-token greedy):**
