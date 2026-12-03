@@ -2797,6 +2797,16 @@ impl GpuRunner {
         ctx.token.const_set(Scalar::U32(token)).ce()?;
         ctx.pos.const_set(Scalar::U32(pos as u32)).ce()?;
 
+        // Enable the H2D param cache BEFORE warmup so the warmup populates
+        // it and capture can hit it. Enabling it only inside
+        // try_capture_graph left the cache empty at capture time and every
+        // kernel-param upload failed with "warmup did not populate all
+        // required parameter vectors".
+        let _htod = match &self.weights.device {
+            Device::Cuda(d) => Some(d.enable_cuda_graph_htod_cache()),
+            _ => None,
+        };
+
         // Warmup runs the real forward once (validates the graph-safe path
         // and populates caches). It also advances the state — the graph
         // below replays the same math.
@@ -3075,8 +3085,6 @@ fn try_capture_graph(
         unsafe { uctx.enable_event_tracking() };
         return Err(e);
     }
-
-    let _htod = dev.enable_cuda_graph_htod_cache();
 
     stream
         .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)
