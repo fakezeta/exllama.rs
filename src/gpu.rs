@@ -2394,10 +2394,10 @@ impl Drop for DecodeGraph {
 impl GpuRunner {
     /// Whether CUDA-graph capture is allowed for this instance: any model
     /// on a CUDA device, with `EXLLAMA_CUDA_GRAPH=1`. Dense folded-f16 models
-    /// capture the bare GEMV path; packed trellis models capture the vendored
-    /// GEMV/GEMM kernels, which launch cooperatively — verified capture-
-    /// compatible under `CU_STREAM_CAPTURE_MODE_RELAXED` on the RTX 5060 Ti
-    /// (CUDA 13, 2026-12-03).
+    /// capture the bare GEMV path; packed trellis models capture the
+    /// non-cooperative exact kernels (`input_hadamard` + `packed_linear`),
+    /// because the vendored cooperative GEMV/GEMM kernels cannot be recorded.
+    /// Verified on the RTX 5060 Ti (CUDA 13, 2026-12-03).
     #[cfg(feature = "gpu-cuda")]
     pub(crate) fn graphs_enabled(&self) -> bool {
         if !matches!(self.weights.device, Device::Cuda(_)) {
@@ -4642,13 +4642,7 @@ mod graph_capture_tests {
         let eager = crate::fused::input_hadamard(&x_t, &suh_t)
             .and_then(|xr| {
                 crate::fused::packed_linear(
-                    &trellis_t,
-                    &xr,
-                    &lut_f32_t,
-                    &lut_i8_t,
-                    1.0,
-                    &svh_t,
-                    layout,
+                    &trellis_t, &xr, &lut_f32_t, &lut_i8_t, 1.0, &svh_t, layout,
                 )
             })
             .unwrap();
@@ -4674,13 +4668,7 @@ mod graph_capture_tests {
             let xr = crate::fused::input_hadamard(&x_t, &suh_t)?;
             keep.push(xr.clone());
             let y = crate::fused::packed_linear(
-                &trellis_t,
-                &xr,
-                &lut_f32_t,
-                &lut_i8_t,
-                1.0,
-                &svh_t,
-                layout,
+                &trellis_t, &xr, &lut_f32_t, &lut_i8_t, 1.0, &svh_t, layout,
             )?;
             keep.push(y.clone());
             Ok(())
