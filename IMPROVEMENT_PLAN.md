@@ -4,20 +4,21 @@ This is the source of truth for open priorities and acceptance criteria.
 For implementation details, see the [architecture guide](docs/architecture.md);
 for the historical checklist, see the [archive](docs/archive/todo.md).
 
-> **Status (v0.11.0):** Official builds enable Hugging Face tokenization and
+> **Status (v0.11.1):** Official builds enable Hugging Face tokenization and
 > checkpoint chat templates. Native decoder dispatch is extensible, but only
 > dense Qwen3.5 text inference is supported. CPU F32 prefill batches projections;
-> true cross-request batching remains open. CUDA packed batched prefill and eager
-> FP16 remain the defaults; graph replay is experimental.
+> the server batches decode by default with multiple instances on supported
+> backends. CUDA packed prefill and eager FP16 remain the defaults; graph
+> replay is experimental.
 
 ## Current state
 
-- Branch `main`, release version `0.11.0`.
-- Tests: `cargo test` **138 passed / 12 ignored**;
-  `cargo test --features gpu` **175 passed / 12 ignored**. The 0c CUDA A/B
+- Branch `main`, release version `0.11.1`.
+- Tests: `cargo test` **141 passed / 12 ignored**;
+  `cargo test --features gpu` **179 passed / 12 ignored**. The 0c CUDA A/B
   passed on both 2B checkpoints and the packed 27B. The serial `cuda_` suite
   passed **15/15** on the RTX 5060 Ti (14 device tests and the decode-policy
-  test), including both 0c parity tests. The current Windows release build
+  test), including both 0c parity tests. The v0.11.0 Windows release build
   with `gpu-cuda,hf-tokenizer,hf-chat-template` also passed **15/15** serial
   CUDA tests and one packed chat smoke on each 2B checkpoint (25 prompt /
   16 generated tokens, checkpoint templates loaded). These smoke runs are
@@ -46,46 +47,46 @@ project constraints.
 
 ### Priority 1 — Batched / continuous inference across requests (PARTIAL)
 
-**Measured (2026-12-01, RTX 5060 Ti, packed 2B models, 64-token greedy, 2 instances):**
-the two-request overlap is **GPU-bound and nets no throughput gain** — the
-pair's total time is unchanged (8 bpw qwen3.8_2: sequential 5.3s → concurrent 5.4s,
-speedup 0.98x; 4 bpw qwen3.5_2_4bpw: 4.8s → 4.5s, speedup 1.06x). Per-request
-decode slows ~2x (34→18 tok/s on 8 bpw, 37→20 on 4 bpw) as the single GPU is
-shared; SHAs are byte-identical between the sequential and concurrent runs
-(greedy, seed 42) — no state cross-talk between the two instances. The host-side
-overlap the dispatch fix enables is real but negligible here (host work per token
-is ~1 ms vs ~28 ms of GPU time). The best-case win from this fix is on the CPU
-path (`--weight-mode f32`/`packed`, where matmuls dispatch through the pool) —
-**not yet measured**; run `bench_two_request_overlap` with the CPU backend
-(`EXLLAMA_BENCH_COMPUTE=scalar`, f32 weights) for that number.
+**Implemented (2026-12-04):** [cross-request decode batching](docs/decode-batching.md)
+is the server default with at least two instances on supported backends.
+`--independent-concurrency` restores independent forwarding without reducing
+instance count. One layer-major forward shares the projections of ready
+decode tokens; GQA and Gated DeltaNet
+operate on each lane's own ragged state. Native CPU F32 and supported eager
+device projections can batch, with single-token fallbacks. Prefill, sampling,
+streaming, deadlines and lease lifetime remain request-local. Cross-request
+prefill and slot eviction between tokens are not part of this scheduler.
 
-**Done (2026-11-30):** removed the `threadpool::RUN_LOCK` global serialization.
-`run()` now tracks each batch's completion with an internal `Completion`
-(atomic pending count + a caller-side condvar); workers never block at job end,
-so concurrent `run()` calls interleave jobs on the shared workers instead of
-serializing behind the lock. This removes the global-dispatch bottleneck:
-`--instances N` requests now genuinely overlap their decode matmuls (which were
-the main non-overlapped cost — the instances already overlapped tokenize /
-sampling / I/O / state handling and `multiple_instances_serve_concurrent_requests`
-still passes). A panicking job still releases its signal via a `CompletionGuard`.
-Added `engine::tests::bench_two_request_overlap` (opt-in, `#[ignore]`d, requires a
-real model) measuring concurrent vs sequential wall-clock for a two-request
-pair; kept `concurrent_runs_complete_without_deadlock` green.
+**Parity:** synthetic tests cover unequal positions, swapped lane order, and
+solo continuation on native CPU and Candle CPU (including packed weights).
+`multiple_instances_serve_concurrent_requests` still passes. Added a serial
+CUDA parity test for both dense and packed weights; real-device validation
+and a matched CUDA speed comparison remain open.
 
-**Not done (requires batch-aware attention/Gated DeltaNet, not yet scoped):**
-true cross-request **batched** decode — one fused forward pass over K requests'
-tokens sharing the projections, with per-request ragged KV caches and
-per-request DeltaNet state (the "not just a bigger GEMM" half of this priority).
-This is the bulk of Priority 1 and is gated on a design doc + CPU/GPU parity
-tests. Do **not** treat the concurrent-dispatch work as completing the priority.
+**Independent overlap (2026-11-30/12-01):** `threadpool::run()` no longer needs
+`RUN_LOCK`; each call tracks completion independently, including panicking
+jobs. Before batching, independent requests on one RTX 5060 Ti were GPU-bound
+(64-token greedy, two instances): sequential → concurrent took 5.3 → 5.4 s
+on `qwen3.8_2` (8 bpw), and 4.8 → 4.5 s on `qwen3.5_2_4bpw` (4 bpw).
+Output hashes matched; individual decode speeds nearly halved. This validates
+independent overlap, not shared projections.
 
-*Acceptance:* a two-request benchmark shows overlapping decode without state
-cross-talk (`bench_two_request_overlap`, `multiple_instances_serve_concurrent_requests`);
-`multiple_instances_serve_concurrent_requests` still passes. ✅ (bench compiles;
-server-based A/B measured on the 2B packed models — no state cross-talk, ~1x
-throughput as expected for a GPU-bound model; the cargo benchmark itself requires
-a real model and has not been run on hardware yet.) The full cross-request batched
-decode half remains open.
+**CPU A/B (2026-12-04):** i7-6700K, four worker threads, Qwen3.5-0.8B
+EXL3 4 bpw (same checkpoint as the CPU prefill benchmark below), CPU F32
+weights, context 4096, two instances. Two greedy chat requests (26 and 16
+prompt tokens, 16 generated each, seed 42, logprobs on). One timed pair per
+mode after warmup; wall time includes prefill. Generated token IDs, rendered
+output and finish reasons matched for each request in all modes.
+
+| Compute | Sequential pair | Independent concurrent | Batched concurrent | Two-row steps | Batched / independent throughput |
+|---|---:|---:|---:|---:|---:|
+| `auto` (scalar GEMV, BLAS GEMM) | 14.30 s | 12.30 s | 15.29 s | 14 | 0.80× |
+| `scalar` | 21.29 s | 19.09 s | 20.23 s | 15 | 0.94× |
+
+*Acceptance to close:* repeat the [two-request A/B](docs/testing.md#two-request-decode-ab)
+on CUDA with actual two-row steps, and run the serial dense and packed CUDA
+parity test. CPU parity is established; the CPU timing is not evidence of a
+speedup. `gpu-cuda` compiles locally but no CUDA device was exercised.
 
 ### Priority 2 — GPU coverage in CI
 

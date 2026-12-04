@@ -34,10 +34,14 @@ open work, see the [improvement plan](../IMPROVEMENT_PLAN.md).
    them as text. A failed write is latched so generation can stop.
 
 `--instances N` gives each instance independent KV and DeltaNet state while
-sharing read-only weights. CPU matmul jobs can interleave on the persistent
-[`threadpool.rs`](../src/threadpool.rs) workers. This overlaps requests but
-**does not batch tokens across requests**. Keep completions for each `run()`
-independent: borrowed buffers must outlive the jobs, including panicking jobs.
+sharing read-only weights. With two or more instances, supported backends
+share projections for ready decode tokens by default; prefill and sampling
+remain per request. With `--independent-concurrency` or an unsupported
+backend, requests forward independently and CPU matmul jobs can interleave
+on the persistent [`threadpool.rs`](../src/threadpool.rs) workers. See the
+[decode batching design](decode-batching.md) for lease ownership, ragged
+attention and fallbacks. Keep completions for each `run()` independent:
+borrowed buffers must outlive the jobs, including panicking jobs.
 
 ## Architecture dispatch and weight loading
 

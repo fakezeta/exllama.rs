@@ -57,8 +57,9 @@ struct Cli {
     gpu_weight_mode: GpuWeightMode,
     /// Compute backend: "auto" (best available), "blas", "gpu", "scalar".
     compute: String,
-    /// Number of independent decoding instances sharing the loaded weights.
+    /// Number of decoding instances sharing the loaded weights.
     instances: usize,
+    independent_concurrency: bool,
 }
 
 fn print_usage() {
@@ -81,6 +82,7 @@ fn print_usage() {
                --gpu-weight-mode <M> packed (CUDA default) | f16 (other GPU default)\n\
                --compute <BACKEND>   auto (best, default) | blas | gpu | scalar\n\
                --instances <N>       Concurrent decoding instances (default 1)\n\
+               --independent-concurrency  Run each instance independently instead of batching decode\n\
            -h, --help                Show this help"
     );
 }
@@ -101,6 +103,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         gpu_weight_mode: GpuWeightMode::Default,
         compute: "auto".into(),
         instances: 1,
+        independent_concurrency: false,
     };
     // A single iterator owns argument advancement. The old code incremented
     // `i` both inside a value closure and after each match arm — easy to
@@ -154,6 +157,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             "--instances" => {
                 cli.instances = value()?.parse().map_err(|_| "invalid --instances")?;
             }
+            "--independent-concurrency" => cli.independent_concurrency = true,
             _ => return Err(format!("unknown argument: {}", a)),
         }
     }
@@ -254,7 +258,7 @@ fn main() -> ExitCode {
     });
 
     eprintln!("[init] decoding instances: {}", cli.instances);
-    let engine = Engine::new_with_instances(
+    let mut engine = Engine::new_with_instances(
         model.decoder,
         tokenizer,
         name.clone(),
@@ -262,6 +266,15 @@ fn main() -> ExitCode {
         model.default_enable_thinking,
         cli.instances,
     );
+    if cli.instances > 1 {
+        if cli.independent_concurrency {
+            eprintln!("[init] independent concurrency enabled");
+        } else if engine.enable_decode_batching() {
+            eprintln!("[init] cross-request decode batching enabled");
+        } else {
+            eprintln!("[init] decode batching unavailable; using independent concurrency");
+        }
+    }
     #[cfg(feature = "hf-chat-template")]
     let engine = if let Some(template) = checkpoint_template {
         eprintln!("[init] using checkpoint chat template");
@@ -392,6 +405,10 @@ mod tests {
     fn cli_parses_instance_count() {
         let cli = parse_cli(&args(&["--instances", "4"])).unwrap();
         assert_eq!(cli.instances, 4);
+        assert!(!cli.independent_concurrency);
+        let cli = parse_cli(&args(&["--independent-concurrency", "--instances", "4"])).unwrap();
+        assert_eq!(cli.instances, 4);
+        assert!(cli.independent_concurrency);
         assert!(parse_cli(&args(&["--instances", "0"])).is_err());
         assert!(parse_cli(&args(&["--instances", "999"])).is_err());
     }

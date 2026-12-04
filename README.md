@@ -21,6 +21,9 @@ The server uses `serde_json` for JSON and `matrixmultiply` for linear algebra (o
   - `config.json`
   - `model.safetensors` or sharded `model-*.safetensors` (+ `model.safetensors.index.json`)
   - `tokenizer.json`
+  - `chat_template.jinja` (required only to use a standalone checkpoint template).
+    It must be in the same directory as the model weights, `tokenizer.json`,
+    and `config.json`. Release archives do not include this file.
 
 > [!IMPORTANT]
 > The shipped decoder supports **dense Qwen3.5** (`Qwen3_5ForConditionalGeneration` and `Qwen3_5ForCausalLM`). The vision tower is ignored. The loader rejects other architectures; see [porting an upstream text architecture](docs/architecture.md#porting-an-upstream-text-architecture) for how to add one.
@@ -206,6 +209,7 @@ Run `--help` for the binary's option list. `--tokenizer` defaults to
     --gpu-weight-mode <M> packed (CUDA default) | f16 (other GPU default)
     --compute <BACKEND>   auto (best, default) | blas | gpu | scalar
     --instances <N>       Concurrent decoding instances sharing weights (default 1)
+    --independent-concurrency  Run each instance independently instead of batching decode
 -h, --help                Show help
 ```
 
@@ -220,7 +224,11 @@ checkpoint, with identical greedy output. See the
 [loading benchmarks](IMPROVEMENT_PLAN.md#streaming-gpu-weight-loading).
 Weights, embeddings, KV cache, and per-instance recurrent state all contribute
 to memory use. Raising context size or `--instances` increases state memory
-even when instances share weights.
+even when instances share weights. With two or more instances, supported
+backends [batch ready decode tokens](docs/decode-batching.md) by default.
+Use `--independent-concurrency` to disable batching without reducing the
+instance count. Batching was slower in the measured CPU workload and has
+not yet been validated on CUDA hardware.
 
 ## Opt-in flags and overrides
 
@@ -387,7 +395,7 @@ served name (`--name`); unknown fields are ignored.
 
 Every CI build and future release archive enables `hf-tokenizer` and
 `hf-chat-template`. Local Cargo builds without those features remain supported
-and are tested separately in CI. The tables list additional GPU features.
+and are tested separately in CI. The CI table lists only the extra GPU features.
 
 GitHub Actions builds and tests on every push and pull request for:
 
@@ -402,14 +410,18 @@ The macOS build enables `gpu-metal` (Metal ships with macOS, so no extra setup).
 
 On tagged releases (`v*`), the **Release** workflow (`.github/workflows/release.yml`) builds and attaches **all six** binaries to the GitHub Release:
 
-| Archive | Runner | Additional features |
-|---------|--------|----------|
-| `exllama-server-linux-x86_64.tar.gz` | `ubuntu-latest` | — |
-| `exllama-server-linux-arm64.tar.gz` | `ubuntu-24.04-arm` | — |
-| `exllama-server-macos-arm64.tar.gz` | `macos-latest` | `gpu-metal` |
-| `exllama-server-windows-x86_64.zip` | `windows-latest` | — |
-| `exllama-server-linux-x86_64-gpu-cuda.tar.gz` | `ubuntu-24.04` | `gpu-cuda` |
-| `exllama-server-windows-x86_64-gpu-cuda.zip` | `windows-2022` | `gpu-cuda` |
+| Archive | Runner | Cargo features |
+|---------|--------|----------------|
+| `exllama-server-linux-x86_64.tar.gz` | `ubuntu-latest` | `hf-tokenizer`, `hf-chat-template` |
+| `exllama-server-linux-arm64.tar.gz` | `ubuntu-24.04-arm` | `hf-tokenizer`, `hf-chat-template` |
+| `exllama-server-macos-arm64.tar.gz` | `macos-latest` | `gpu-metal`, `hf-tokenizer`, `hf-chat-template` |
+| `exllama-server-windows-x86_64.zip` | `windows-latest` | `hf-tokenizer`, `hf-chat-template` |
+| `exllama-server-linux-x86_64-gpu-cuda.tar.gz` | `ubuntu-24.04` | `gpu-cuda`, `hf-tokenizer`, `hf-chat-template` |
+| `exllama-server-windows-x86_64-gpu-cuda.zip` | `windows-2022` | `gpu-cuda`, `hf-tokenizer`, `hf-chat-template` |
+
+The Windows CUDA archive does not bundle NVIDIA runtime DLLs. Install a
+compatible NVIDIA driver and make the CUDA 12 libraries (including
+`cublas64_12.dll` and `curand64_10.dll`) available on `PATH`.
 
 The CUDA legs install the toolkit (nvcc, CUDA 12.6) on pinned runners — `ubuntu-latest` (26.04) has no CUDA 12.6 packages, and `windows-latest` ships an MSVC version CUDA 12.6 rejects. A CUDA build failure blocks the release, so the workflow only publishes a release after all six builds succeed. The old manually triggered `release-gpu.yml` workflow was removed; its binaries are now built automatically on every tag.
 

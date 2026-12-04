@@ -28,7 +28,8 @@ cargo test --locked --release --features gpu-cuda cuda_ -- --nocapture --test-th
 
 Run CUDA tests serially to avoid device and module-cache interference. Check
 that CUDA was available rather than skipped. This suite covers fused PTX,
-packed GEMV/GEMM/INT8 kernels, half-output variants, and graph replay. For
+packed GEMV/GEMM/INT8 kernels, half-output variants, graph replay, and
+`cuda_ragged_decode_batch_matches_eager` (dense and packed decode). For
 changes to PTX, also assemble the affected modules with `ptxas -arch=sm_80`;
 see the [kernel guide](../third_party/exllamav3/README.md).
 
@@ -90,9 +91,27 @@ EXLLAMA_BENCH_MODEL=/path/to/model EXLLAMA_BENCH_COMPUTE=scalar \
 `EXLLAMA_BENCH_THREADS` defaults to all CPUs; `EXLLAMA_BENCH_WEIGHT_MODE` selects
 `f32` (default), `f16`, or `packed` for CPU. Other filters include
 `bench_n_choices_prefill_reuse` and `bench_two_request_overlap`. These
-benchmarks initialize compute and the worker pool like the server does. Use
-the server harness for packed CUDA; the Rust generation benchmark chooses
-folded FP16 GPU weights if a GPU backend is selected.
+benchmarks initialize compute and the worker pool like the server does.
+The generation benchmark uses folded FP16 on GPU; for packed CUDA generation,
+use the server harness or the two-request benchmark below.
+
+### Two-request decode A/B
+
+```sh
+EXLLAMA_BENCH_MODEL=/path/to/model EXLLAMA_BENCH_COMPUTE=scalar \
+  EXLLAMA_BENCH_THREADS=4 cargo test --locked --release \
+  bench_two_request_overlap -- --ignored --nocapture
+```
+
+After warmup, this runs two distinct greedy requests in three modes:
+sequential, independent concurrent and batched concurrent. It checks generated
+token IDs, content and stop reason, reports pair wall time including prefill,
+and counts actual two-row steps. `EXLLAMA_BENCH_TOKENS` sets the per-request
+budget (default 32). Repeat with `EXLLAMA_BENCH_COMPUTE=auto` for the default
+CPU policy. On CUDA, add `--features gpu-cuda` and use `EXLLAMA_BENCH_COMPUTE=gpu`
+with `EXLLAMA_BENCH_GPU_WEIGHT_MODE=packed` (default `f16`). Disable graph
+replay for the batching arm. A run with zero grouped steps does not measure a
+batched forward.
 
 ### CPU prefill A/B
 

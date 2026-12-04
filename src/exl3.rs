@@ -1187,17 +1187,44 @@ fn dequant_linear(shards: &Shards, prefix: &str) -> Result<(Matrix, Option<Vec<f
 /// Rows `r0..r1` of an fp16 matrix into disjoint output slots. Shared by the
 /// inline single-thread path and the threaded job closures.
 fn f16_matrix_rows(base: SharedPtr, x: &[f32], data: &[u16], cols: usize, r0: usize, r1: usize) {
+    if x.len() == cols {
+        for j in r0..r1 {
+            base.write_at(j, dot_f16(x, &data[j * cols..(j + 1) * cols]));
+        }
+        return;
+    }
+    let rows = data.len() / cols;
+    let mut decoded = vec![0.0; cols];
     for j in r0..r1 {
-        base.write_at(j, dot_f16(x, &data[j * cols..(j + 1) * cols]));
+        for (dst, &bits) in decoded.iter_mut().zip(&data[j * cols..(j + 1) * cols]) {
+            *dst = half_f32(bits);
+        }
+        for (i, input) in x.chunks_exact(cols).enumerate() {
+            base.write_at(i * rows + j, crate::tensor::dot(input, &decoded));
+        }
     }
 }
 
 /// Threaded `y = W @ x` for an fp16 weight matrix (e.g. a tied embedding used
-/// as `lm_head`). Weights stay as fp16 bits in RAM and are decoded through the
-/// LUT inside `dot_f16`; only one output slice is written by each worker.
+/// as `lm_head`). The single-row path decodes weights inside `dot_f16`.
 pub(crate) fn matmul_f16(x: &[f32], w: &F16Matrix, y: &mut [f32], threads: usize) {
     assert_eq!(x.len(), w.cols, "matmul_f16: input length mismatch");
-    assert_eq!(y.len(), w.rows, "matmul_f16: output length mismatch");
+    matmul_f16_batch(x, w, y, threads);
+}
+
+/// Weight-stationary projection for multiple rows. Each worker decodes one
+/// weight row into scratch and reuses it across every input before proceeding.
+/// Workers write disjoint output columns, without expanding the whole table.
+pub(crate) fn matmul_f16_batch(x: &[f32], w: &F16Matrix, y: &mut [f32], threads: usize) {
+    assert!(
+        w.cols > 0 && x.len().is_multiple_of(w.cols) && !x.is_empty(),
+        "matmul_f16: input length mismatch"
+    );
+    assert_eq!(
+        y.len(),
+        (x.len() / w.cols) * w.rows,
+        "matmul_f16: output length mismatch"
+    );
     let rows = w.rows;
     let cols = w.cols;
     let base = SharedPtr(y.as_mut_ptr());
@@ -1212,6 +1239,7 @@ pub(crate) fn matmul_f16(x: &[f32], w: &F16Matrix, y: &mut [f32], threads: usize
         return;
     }
     let chunk = rows.div_ceil(n_threads);
+    let x_len = x.len();
     let x_p = SendSlice::new(x);
     let w_p = SendSlice::new(&w.data);
     let mut jobs: Vec<Box<dyn FnOnce() + Send + 'static>> = Vec::new();
@@ -1223,7 +1251,7 @@ pub(crate) fn matmul_f16(x: &[f32], w: &F16Matrix, y: &mut [f32], threads: usize
         let r1 = (r0 + chunk).min(rows);
         let (base, x_p, w_p) = (base, x_p, w_p);
         jobs.push(Box::new(move || unsafe {
-            f16_matrix_rows(base, x_p.get(cols), w_p.get(rows * cols), cols, r0, r1);
+            f16_matrix_rows(base, x_p.get(x_len), w_p.get(rows * cols), cols, r0, r1);
         }));
     }
     crate::threadpool::run(jobs);
@@ -1525,7 +1553,7 @@ impl QuantLinear {
         self.what_f32.is_some()
     }
 
-    /// Dense F32 projection across prompt rows, without expanding packed or
+    /// Dense F32 projection across token rows, without expanding packed or
     /// FP16 caches. The same EXL3 transforms apply independently to each row.
     pub(crate) fn matmul_batch_f32(
         &self,

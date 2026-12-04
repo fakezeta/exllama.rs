@@ -13,7 +13,7 @@ use crate::tokenizer::Tokenizer;
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{mpsc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// A single generation holds the model mutex, so bound its wall-clock time
@@ -326,6 +326,133 @@ struct ModelLease<'a> {
     idx: usize,
 }
 
+impl ModelLease<'_> {
+    fn decode(&mut self, token: u32, deadline: Instant) -> Result<Vec<f32>, String> {
+        let engine = self.engine;
+        let Some(batch) = engine.decode_batch.as_ref() else {
+            return self.advance(&[token], true);
+        };
+        if deadline.saturating_duration_since(Instant::now()) <= batch.wait
+            || engine
+                .available
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len()
+                == engine.models.len() - 1
+        {
+            return self.advance(&[token], true);
+        }
+        // Keep the slot leased, but let the collector lock it for the group.
+        self.guard.take();
+        let result = batch.submit(&engine.models, self.idx, token);
+        self.guard = Some(
+            engine.models[self.idx]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        result
+    }
+}
+
+type DecodeResult = Result<Vec<f32>, String>;
+
+struct DecodeJob {
+    slot: usize,
+    token: u32,
+    reply: mpsc::Sender<DecodeResult>,
+}
+
+struct DecodeBatcher {
+    pending: Mutex<Vec<DecodeJob>>,
+    ready: Condvar,
+    /// Allow the next group to collect while the current group computes.
+    /// Without this, two staggered single-row forwards can stay out of phase
+    /// for the entire request pair.
+    flight: Mutex<()>,
+    width: usize,
+    wait: Duration,
+    #[cfg(test)]
+    grouped_steps: AtomicUsize,
+}
+
+impl DecodeBatcher {
+    fn new(instances: usize, wait: Duration) -> Self {
+        Self {
+            pending: Mutex::new(Vec::new()),
+            ready: Condvar::new(),
+            flight: Mutex::new(()),
+            width: instances.min(8),
+            wait,
+            #[cfg(test)]
+            grouped_steps: AtomicUsize::new(0),
+        }
+    }
+
+    fn submit(&self, models: &[Mutex<Model>], slot: usize, token: u32) -> DecodeResult {
+        let (reply, result) = mpsc::channel();
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.len() == self.width {
+            drop(pending);
+            return models[slot]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .advance(&[token], true);
+        }
+        let leader = pending.is_empty();
+        pending.push(DecodeJob { slot, token, reply });
+        if pending.len() == self.width {
+            self.ready.notify_one();
+        }
+        drop(pending);
+        if leader {
+            let _flight = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut pending, _) = self
+                .ready
+                .wait_timeout_while(pending, self.wait, |queue| queue.len() < self.width)
+                .unwrap_or_else(|e| e.into_inner());
+            let jobs = std::mem::take(&mut *pending);
+            drop(pending);
+            self.run(models, jobs);
+        }
+        result
+            .recv()
+            .map_err(|_| "decode batch collector dropped the result")?
+    }
+
+    fn run(&self, models: &[Mutex<Model>], jobs: Vec<DecodeJob>) {
+        let logits = {
+            // Every job belongs to a different leased instance. Other groups
+            // cannot acquire these same slots. Release all locks before reply.
+            let mut guards: Vec<_> = jobs
+                .iter()
+                .map(|job| models[job.slot].lock().unwrap_or_else(|e| e.into_inner()))
+                .collect();
+            if let [job] = jobs.as_slice() {
+                guards[0].advance(&[job.token], true).map(|row| vec![row])
+            } else {
+                #[cfg(test)]
+                self.grouped_steps.fetch_add(1, Ordering::Relaxed);
+                let mut lanes: Vec<_> = guards.iter_mut().map(|guard| &mut ***guard).collect();
+                let tokens: Vec<_> = jobs.iter().map(|job| job.token).collect();
+                crate::model::advance_decode_batch(&mut lanes, &tokens)
+            }
+        };
+        match logits {
+            Ok(rows) => {
+                for (job, row) in jobs.into_iter().zip(rows) {
+                    let _ = job.reply.send(Ok(row));
+                }
+            }
+            Err(err) => {
+                for job in jobs {
+                    let _ = job.reply.send(Err(err.clone()));
+                }
+            }
+        }
+    }
+}
+
 impl Drop for ModelLease<'_> {
     fn drop(&mut self) {
         self.guard.take(); // release the model before advertising the slot
@@ -355,6 +482,7 @@ impl DerefMut for ModelLease<'_> {
 pub struct Engine {
     /// Independent instances sharing the loaded weights (Arc-shared core).
     models: Vec<Mutex<Model>>,
+    decode_batch: Option<DecodeBatcher>,
     available: Mutex<Vec<usize>>,
     ready: Condvar,
     tokenizer: Tokenizer,
@@ -418,6 +546,7 @@ impl Engine {
         }
         Engine {
             models,
+            decode_batch: None,
             available: Mutex::new((0..instances).collect()),
             ready: Condvar::new(),
             tokenizer,
@@ -433,6 +562,25 @@ impl Engine {
                 active: AtomicUsize::new(0),
             },
         }
+    }
+
+    pub(crate) fn enable_decode_batching(&mut self) -> bool {
+        let instances = self.models.len();
+        let model = &**self.models[0].get_mut().unwrap_or_else(|e| e.into_inner());
+        if instances < 2 || !crate::model::supports_decode_batch(model) {
+            return false;
+        }
+        // CPU sampling and logprobs scan the vocabulary on the request
+        // thread. Give it time to rejoin a waiting lane after a forward.
+        let wait = Duration::from_millis(10);
+        #[cfg(feature = "gpu")]
+        let wait = if model.samples_on_device() {
+            Duration::from_millis(2)
+        } else {
+            wait
+        };
+        self.decode_batch = Some(DecodeBatcher::new(instances, wait));
+        true
     }
 
     /// Wait for a free model instance and hold it until the lease drops.
@@ -741,7 +889,7 @@ impl Engine {
             // forward() would desync the KV cache / recurrent state / position
             // from the token sequence the model itself generated.
             if router.is_delimiter(tok) {
-                logits = model.advance(&[tok], true)?;
+                logits = model.decode(tok, deadline)?;
                 if router.push(&decoder.flush()?, &mut on_token)
                     || router.toggle(tok, &mut on_token)
                 {
@@ -772,7 +920,7 @@ impl Engine {
                 finish = "stop".into();
                 break;
             }
-            logits = model.advance(&[tok], true)?;
+            logits = model.decode(tok, deadline)?;
 
             // Report decode progress every DECODE_BATCH generated tokens.
             let generated = step + 1;
@@ -1582,6 +1730,49 @@ mod tests {
 
             assert!(res.completion_tokens > 0);
         }
+    }
+
+    #[test]
+    fn decode_batcher_groups_two_leases_and_returns_their_own_logits() {
+        let mut engine = Engine::new_with_instances(
+            crate::model::tiny(),
+            Tokenizer::tiny(),
+            "tiny".into(),
+            8,
+            false,
+            2,
+        );
+        assert!(engine.enable_decode_batching());
+        let batch = engine.decode_batch.as_mut().unwrap();
+        // Tests should not depend on OS scheduling within the live window.
+        batch.wait = Duration::from_secs(2);
+        let ready = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let calls = [(&[0, 1][..], 4), (&[2, 1, 0, 3][..], 8)].map(|(prompt, token)| {
+                let mut reference = crate::model::tiny();
+                reference.advance(prompt, false).unwrap();
+                let expected = reference.advance(&[token], true).unwrap();
+                let engine = &engine;
+                let ready = &ready;
+                scope.spawn(move || {
+                    let mut lane = engine.acquire_model();
+                    let prefill = lane.advance(prompt, false);
+                    ready.wait();
+                    prefill.unwrap();
+                    let got = lane
+                        .decode(token, Instant::now() + Duration::from_secs(10))
+                        .unwrap();
+                    assert_eq!(got.len(), expected.len());
+                    assert!(got.iter().zip(expected).all(|(g, e)| (g - e).abs() < 1e-5));
+                })
+            });
+            for call in calls {
+                call.join().unwrap();
+            }
+        });
+        let batch = engine.decode_batch.as_ref().unwrap();
+        assert_eq!(batch.grouped_steps.load(Ordering::Relaxed), 1);
+        assert_eq!(engine.available.lock().unwrap().len(), 2);
     }
 
     #[test]
@@ -2486,12 +2677,9 @@ mod tests {
     /// Opt-in two-request overlap benchmark. Requires a real EXL3 model:
     ///   EXLLAMA_BENCH_MODEL=/path/to/model cargo test --release \
     ///       bench_two_request_overlap -- --ignored --nocapture
-    /// Builds a 2-instance engine and compares the wall-clock time of one pair
-    /// of requests run concurrently against the same pair run sequentially.
-    /// This is the Priority 1 acceptance benchmark: concurrent requests must
-    /// both make progress with distinct outputs (no state cross-talk). The
-    /// wall-clock comparison is reported (not asserted): on the GPU path the
-    /// pair is GPU-bound and nets ~1x, so the honest signal is the assertion.
+    /// Builds a two-instance engine and compares sequential, independent
+    /// concurrent, and (where supported) batched concurrent execution.
+    /// Timing is reported, not asserted; greedy output parity is asserted.
     #[test]
     #[ignore]
     fn bench_two_request_overlap() {
@@ -2507,38 +2695,32 @@ mod tests {
         crate::threadpool::init(threads);
         let backend = crate::compute::init(&compute, threads);
 
+        let gpu_weights = match std::env::var("EXLLAMA_BENCH_GPU_WEIGHT_MODE").as_deref() {
+            Ok("packed") => crate::model::GpuWeightMode::Packed,
+            Ok("f16") | Err(_) => crate::model::GpuWeightMode::FoldedF16,
+            Ok(mode) => panic!("invalid EXLLAMA_BENCH_GPU_WEIGHT_MODE: {mode}"),
+        };
         eprintln!(
-            "BENCH config: threads={} weight_mode={} compute={} backend={} instances=2",
-            threads,
-            weight_mode,
-            compute,
+            "BENCH config: threads={threads} weight_mode={weight_mode} gpu_weights={gpu_weights:?} compute={compute} backend={} instances=2",
             backend.name()
         );
 
-        let model = crate::model::load(
-            &dir,
-            4096,
-            threads,
-            &weight_mode,
-            crate::model::GpuWeightMode::FoldedF16,
-        )
-        .unwrap();
+        let model = crate::model::load(&dir, 4096, threads, &weight_mode, gpu_weights).unwrap();
         let tok_path = std::path::Path::new(&dir).join("tokenizer.json");
         let tokenizer = Tokenizer::load(&tok_path.to_string_lossy()).unwrap();
 
-        let engine = std::sync::Arc::new(Engine::new_with_instances(
-            model.decoder,
-            tokenizer,
-            "bench".into(),
-            32,
-            false,
-            2,
-        ));
+        let mut engine =
+            Engine::new_with_instances(model.decoder, tokenizer, "bench".into(), 32, false, 2);
 
+        let max_tokens = std::env::var("EXLLAMA_BENCH_TOKENS")
+            .ok()
+            .map_or(32, |n| n.parse().expect("invalid EXLLAMA_BENCH_TOKENS"));
         let params = Params {
             temperature: 0.0,
-            max_tokens: 32,
+            max_tokens,
             enable_thinking: false,
+            seed: Some(42),
+            logprobs: true,
             ..Default::default()
         };
 
@@ -2550,50 +2732,65 @@ mod tests {
             }]
         };
 
-        // Sequential baseline: the same pair, one after another.
-        let messages_a = messages_for("Count: 1, 2, 3, 4,");
-        let messages_b = messages_for("List five colors.");
-        let t0 = std::time::Instant::now();
-        engine.run_chat(&messages_a, &params, |_, _| true).unwrap();
-        engine.run_chat(&messages_b, &params, |_, _| true).unwrap();
-        let sequential = t0.elapsed().as_secs_f64();
-
-        // Concurrent pair: both in flight at the same time.
-        let engine_a = engine.clone();
-        let engine_b = engine.clone();
-        let params_a = params.clone();
-        let params_b = params.clone();
-        let t0 = std::time::Instant::now();
-        let handle_a = std::thread::spawn(move || {
-            engine_a
-                .run_chat(&messages_for("Count: 1, 2, 3, 4,"), &params_a, |_, _| true)
+        let messages = [
+            messages_for("Count: 1, 2, 3, 4,"),
+            messages_for("List five colors."),
+        ];
+        let run = |engine: &Engine, messages: &[Message]| {
+            engine.run_chat(messages, &params, |_, _| true).unwrap()
+        };
+        let pair = |engine: &Engine| {
+            let ready = &std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let calls = messages.each_ref().map(|msg| {
+                    scope.spawn(move || {
+                        ready.wait();
+                        run(engine, msg)
+                    })
+                });
+                calls.map(|call| call.join().expect("request panicked"))
+            })
+        };
+        let check = |expected: &[GenResult; 2], got: &[GenResult; 2]| {
+            for (e, g) in expected.iter().zip(got) {
+                assert_eq!(e.text, g.text);
+                assert_eq!(e.reasoning_content, g.reasoning_content);
+                assert_eq!(e.completion_tokens, g.completion_tokens);
+                assert_eq!(e.finish_reason, g.finish_reason);
+                assert!(e
+                    .logprobs
+                    .iter()
+                    .map(|lp| lp.token_id)
+                    .eq(g.logprobs.iter().map(|lp| lp.token_id)));
+            }
+        };
+        // Warm both instances before timing, with the same pair.
+        let _ = pair(&engine);
+        let start = Instant::now();
+        let expected = messages.each_ref().map(|msg| run(&engine, msg));
+        let sequential = start.elapsed().as_secs_f64();
+        let start = Instant::now();
+        let concurrent = pair(&engine);
+        let independent = start.elapsed().as_secs_f64();
+        check(&expected, &concurrent);
+        assert!(expected.iter().all(|r| r.completion_tokens > 0));
+        assert_ne!(expected[0].text, expected[1].text);
+        let tokens: usize = expected.iter().map(|r| r.completion_tokens).sum();
+        eprintln!("BENCH overlap: sequential={sequential:.2}s independent={independent:.2}s ({:.2}x) generated={tokens}", sequential / independent);
+        if engine.enable_decode_batching() {
+            let start = Instant::now();
+            let grouped = pair(&engine);
+            let elapsed = start.elapsed().as_secs_f64();
+            check(&expected, &grouped);
+            let steps = engine
+                .decode_batch
+                .as_ref()
                 .unwrap()
-        });
-        let handle_b = std::thread::spawn(move || {
-            engine_b
-                .run_chat(&messages_for("List five colors."), &params_b, |_, _| true)
-                .unwrap()
-        });
-        let ra = handle_a.join().expect("req A panicked");
-        let rb = handle_b.join().expect("req B panicked");
-        let concurrent = t0.elapsed().as_secs_f64();
-
-        eprintln!(
-            "BENCH overlap: sequential={:.2}s concurrent={:.2}s speedup={:.2}x (reqA {} tok, reqB {} tok)",
-            sequential,
-            concurrent,
-            sequential / concurrent.max(1e-6),
-            ra.completion_tokens,
-            rb.completion_tokens
-        );
-
-        assert!(
-            !ra.text.is_empty() && !rb.text.is_empty(),
-            "both concurrent requests must produce output"
-        );
-        assert_ne!(
-            ra.text, rb.text,
-            "concurrent requests must not share output (state cross-talk)"
-        );
+                .grouped_steps
+                .load(Ordering::Relaxed);
+            eprintln!("BENCH batched: {elapsed:.2}s ({:.2}x vs independent) {:.2} tok/s groups={steps}; greedy token parity passed", independent / elapsed, tokens as f64 / elapsed);
+        } else {
+            eprintln!("BENCH batched: unsupported backend or weights");
+        }
     }
 }

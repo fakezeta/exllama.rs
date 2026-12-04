@@ -8,7 +8,9 @@ use super::{Decoder, GpuWeightMode, LoadedModel, Model, Snapshot};
 #[cfg(feature = "gpu")]
 use super::{DeviceSample, SampleSpec};
 use crate::chat::ChatFormat;
-use crate::exl3::{f32_to_half, half_f32, matmul_f16, Checkpoint, QuantLinear, WeightSelection};
+use crate::exl3::{
+    f32_to_half, half_f32, matmul_f16, matmul_f16_batch, Checkpoint, QuantLinear, WeightSelection,
+};
 #[cfg(feature = "gpu")]
 use crate::gpu::{GpuRunner, GpuSnapshot, GpuWeights};
 use crate::json::Json;
@@ -180,6 +182,7 @@ struct ModelCore {
     threads: usize,
     context_size: usize,
     cpu_batch_prefill: bool,
+    cpu_f32_projections: bool,
     /// Precomputed RoPE phases: `rope_cos[position * rope_half + d]`.
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
@@ -262,6 +265,29 @@ pub struct Qwen35 {
     /// Device-resident forward path; `None` on CPU builds/backends.
     #[cfg(feature = "gpu")]
     gpu: Option<GpuRunner>,
+}
+
+/// Prompt rows visit one sequence in order; decode rows each visit their
+/// own sequence. Both share the same layer-major projection code.
+enum CpuRows<'a, 'b> {
+    Prompt(&'a mut Qwen35),
+    Decode(&'a mut [&'b mut Qwen35]),
+}
+
+impl CpuRows<'_, '_> {
+    fn model(&mut self, row: usize) -> &mut Qwen35 {
+        match self {
+            Self::Prompt(model) => model,
+            Self::Decode(models) => models[row],
+        }
+    }
+
+    fn position(&mut self, row: usize) -> usize {
+        match self {
+            Self::Prompt(model) => model.position + row,
+            Self::Decode(models) => models[row].position,
+        }
+    }
 }
 
 fn cfg_num(j: &Json, key: &str, default: usize) -> Result<usize, String> {
@@ -396,10 +422,12 @@ impl Qwen35 {
         #[cfg(not(feature = "gpu"))]
         let host = checkpoint.load_host(&selection, weight_mode)?;
 
-        let cpu_batch_prefill = host.linears.values().all(QuantLinear::has_f32_cache)
+        let cpu_f32_projections = host.linears.values().all(QuantLinear::has_f32_cache);
+        let cpu_batch_prefill = cpu_f32_projections
             && std::env::var("EXLLAMA_CPU_BATCHED_PREFILL").as_deref() != Ok("0");
         let core = Arc::new(ModelCore {
             cpu_batch_prefill,
+            cpu_f32_projections,
             config,
             prefix: prefix.to_owned(),
             weights: host.weights,
@@ -788,13 +816,7 @@ impl Qwen35 {
         // table is the lm_head. Decode it on the fly via the threaded f16
         // matmul instead of maintaining a full f32 vocab x hidden matrix.
         if name == "lm_head.weight" {
-            let embed = format!("{}embed_tokens.weight", self.core.prefix);
-            if let Some(w) = self
-                .core
-                .embeddings_f16
-                .get(&embed)
-                .or_else(|| self.core.embeddings_f16.get("model.embed_tokens.weight"))
-            {
+            if let Some(w) = self.embedding_f16() {
                 let mut y = vec![0.0f32; w.rows];
                 matmul_f16(x, w, &mut y, self.core.threads);
                 return Ok(y);
@@ -1068,19 +1090,19 @@ impl Qwen35 {
         Ok(())
     }
 
-    /// Look up one embedding row. Untied models store the table as fp16 and
-    /// decode just one row; tied models keep the f32 matrix (also used by the
-    /// tied lm_head). The prefixed fp16 key is tried first, so a multimodal
-    /// checkpoint (`model.language_model.`) resolves correctly.
+    fn embedding_f16(&self) -> Option<&F16Matrix> {
+        let name = format!("{}embed_tokens.weight", self.core.prefix);
+        self.core
+            .embeddings_f16
+            .get(&name)
+            .or_else(|| self.core.embeddings_f16.get("model.embed_tokens.weight"))
+    }
+
+    /// Look up one embedding row without expanding the FP16 table. The
+    /// prefixed key is tried first, including `model.language_model.`.
     fn embedding_row(&self, token: u32) -> Result<Vec<f32>, String> {
         let id = token as usize;
-        let embed_name = format!("{}embed_tokens.weight", self.core.prefix);
-        if let Some(emb) = self
-            .core
-            .embeddings_f16
-            .get(&embed_name)
-            .or_else(|| self.core.embeddings_f16.get("model.embed_tokens.weight"))
-        {
+        if let Some(emb) = self.embedding_f16() {
             if id >= emb.rows {
                 return Err(format!(
                     "token id {} is outside embedding range ({} rows)",
@@ -1193,21 +1215,33 @@ impl Qwen35 {
             }
             return w
                 .matmul_batch_f32(x, rows, self.core.threads)
-                .ok_or_else(|| format!("linear {name}: batched CPU prefill requires F32 weights"));
+                .ok_or_else(|| {
+                    format!("linear {name}: batched CPU projections require F32 weights")
+                });
+        }
+        if name == "lm_head.weight" {
+            if let Some(w) = self.embedding_f16() {
+                if w.cols != cols {
+                    return Err(format!("linear {name}: input width {cols} != {}", w.cols));
+                }
+                let mut y = vec![0.0; rows * w.rows];
+                matmul_f16_batch(x, w, &mut y, self.core.threads);
+                return Ok(y);
+            }
         }
         Err(format!("missing linear weight `{name}`"))
     }
 
-    /// Layer-major execution across prompt rows. Projections run as GEMMs;
-    /// the causal attention and DeltaNet recurrence still advance in order.
-    fn forward_cpu_chunk(&mut self, ids: &[u32], need_logits: bool) -> Result<Vec<f32>, String> {
+    /// Layer-major execution shared by prompt and cross-request rows. Return
+    /// all hidden rows so callers can choose which logits to compute.
+    fn forward_cpu_rows(state: &mut CpuRows<'_, '_>, ids: &[u32]) -> Result<Vec<f32>, String> {
         let rows = ids.len();
-        let hidden = self.core.config.hidden_size;
-        let eps = self.core.config.rms_norm_eps;
-        let pos = self.position;
+        let core = Arc::clone(&state.model(0).core);
+        let hidden = core.config.hidden_size;
+        let eps = core.config.rms_norm_eps;
         let mut x = Vec::with_capacity(rows * hidden);
         for &id in ids {
-            let embedding = self.embedding_row(id)?;
+            let embedding = state.model(0).embedding_row(id)?;
             if embedding.len() != hidden {
                 return Err("embedding width does not match hidden size".into());
             }
@@ -1224,38 +1258,42 @@ impl Qwen35 {
         }
         let mut full_idx = 0;
         let mut linear_idx = 0;
-        for layer in 0..self.core.config.num_layers {
+        for layer in 0..core.config.num_layers {
+            let w = state.model(0);
             let xn = normalize(
                 &x,
-                self.vec(&format!("layers.{layer}.input_layernorm.weight"))?,
+                w.vec(&format!("layers.{layer}.input_layernorm.weight"))?,
             );
             let mut attn = Vec::with_capacity(rows * hidden);
-            let (output, projection) = if self.core.config.is_full_layer(layer) {
+            let (output, projection) = if core.config.is_full_layer(layer) {
                 let base = format!("layers.{layer}.self_attn");
-                let qp = self.project_batch(&xn, rows, &format!("{base}.q_proj"))?;
-                let kp = self.project_batch(&xn, rows, &format!("{base}.k_proj"))?;
-                let vp = self.project_batch(&xn, rows, &format!("{base}.v_proj"))?;
+                let qp = w.project_batch(&xn, rows, &format!("{base}.q_proj"))?;
+                let kp = w.project_batch(&xn, rows, &format!("{base}.k_proj"))?;
+                let vp = w.project_batch(&xn, rows, &format!("{base}.v_proj"))?;
                 for i in 0..rows {
-                    attn.extend(self.full_attention_row(
+                    let pos = state.position(i);
+                    attn.extend(state.model(i).full_attention_row(
                         layer,
                         full_idx,
-                        pos + i,
+                        pos,
                         [row(&qp, i, rows), row(&kp, i, rows), row(&vp, i, rows)],
                     )?);
                 }
                 full_idx += 1;
                 (
-                    self.project_batch(&attn, rows, &format!("{base}.o_proj"))?,
+                    state
+                        .model(0)
+                        .project_batch(&attn, rows, &format!("{base}.o_proj"))?,
                     "o_proj",
                 )
             } else {
                 let base = format!("layers.{layer}.linear_attn");
-                let qkv = self.project_batch(&xn, rows, &format!("{base}.in_proj_qkv"))?;
-                let z = self.project_batch(&xn, rows, &format!("{base}.in_proj_z"))?;
-                let b = self.project_batch(&xn, rows, &format!("{base}.in_proj_b"))?;
-                let a = self.project_batch(&xn, rows, &format!("{base}.in_proj_a"))?;
+                let qkv = w.project_batch(&xn, rows, &format!("{base}.in_proj_qkv"))?;
+                let z = w.project_batch(&xn, rows, &format!("{base}.in_proj_z"))?;
+                let b = w.project_batch(&xn, rows, &format!("{base}.in_proj_b"))?;
+                let a = w.project_batch(&xn, rows, &format!("{base}.in_proj_a"))?;
                 for i in 0..rows {
-                    attn.extend(self.linear_attention_row(
+                    attn.extend(state.model(i).linear_attention_row(
                         layer,
                         linear_idx,
                         [
@@ -1268,35 +1306,96 @@ impl Qwen35 {
                 }
                 linear_idx += 1;
                 (
-                    self.project_batch(&attn, rows, &format!("{base}.out_proj"))?,
+                    state
+                        .model(0)
+                        .project_batch(&attn, rows, &format!("{base}.out_proj"))?,
                     "out_proj",
                 )
             };
-            self.check_hidden_width(layer, projection, output.len() / rows)?;
+            let w = state.model(0);
+            w.check_hidden_width(layer, projection, output.len() / rows)?;
             for (dst, src) in x.iter_mut().zip(output) {
                 *dst += src;
             }
 
             let xn = normalize(
                 &x,
-                self.vec(&format!("layers.{layer}.post_attention_layernorm.weight"))?,
+                w.vec(&format!("layers.{layer}.post_attention_layernorm.weight"))?,
             );
             let base = format!("layers.{layer}.mlp");
-            let gate = self.project_batch(&xn, rows, &format!("{base}.gate_proj"))?;
-            let up = self.project_batch(&xn, rows, &format!("{base}.up_proj"))?;
+            let gate = w.project_batch(&xn, rows, &format!("{base}.gate_proj"))?;
+            let up = w.project_batch(&xn, rows, &format!("{base}.up_proj"))?;
             let act = Self::swiglu(layer, gate, &up)?;
-            let down = self.project_batch(&act, rows, &format!("{base}.down_proj"))?;
-            self.check_hidden_width(layer, "down_proj", down.len() / rows)?;
+            let down = w.project_batch(&act, rows, &format!("{base}.down_proj"))?;
+            w.check_hidden_width(layer, "down_proj", down.len() / rows)?;
             for (dst, src) in x.iter_mut().zip(down) {
                 *dst += src;
             }
         }
-        self.position += rows;
+        Ok(x)
+    }
+
+    fn forward_cpu_chunk(&mut self, ids: &[u32], need_logits: bool) -> Result<Vec<f32>, String> {
+        let hidden = self.core.config.hidden_size;
+        let x = Self::forward_cpu_rows(&mut CpuRows::Prompt(self), ids)?;
+        self.position += ids.len();
         if need_logits {
-            self.output_logits(row(&x, rows - 1, rows))
+            self.output_logits(&x[x.len() - hidden..])
         } else {
             Ok(Vec::new())
         }
+    }
+
+    pub(super) fn supports_decode_batch(&self) -> bool {
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = &self.gpu {
+            return gpu.supports_decode_batch();
+        }
+        self.core.cpu_f32_projections
+    }
+
+    pub(super) fn advance_decode_batch(
+        lanes: &mut [&mut Self],
+        ids: &[u32],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        if lanes.len() < 2 || lanes.len() != ids.len() {
+            return Err("invalid decode batch size".into());
+        }
+        if lanes.iter().any(|lane| {
+            !Arc::ptr_eq(&lanes[0].core, &lane.core) || lane.position >= lane.context_size()
+        }) {
+            return Err("decode batch has mismatched weights or exceeded context".into());
+        }
+        #[cfg(feature = "gpu")]
+        if lanes[0].gpu.is_some() {
+            let mut runners = lanes
+                .iter_mut()
+                .map(|lane| lane.gpu.as_mut().ok_or("incompatible GPU decode lane"))
+                .collect::<Result<Vec<_>, _>>()?;
+            GpuRunner::advance_decode_batch(&mut runners, ids)?;
+            for lane in lanes {
+                lane.position += 1;
+            }
+            return Ok(vec![Vec::new(); ids.len()]);
+        }
+
+        let x = Self::forward_cpu_rows(&mut CpuRows::Decode(lanes), ids)?;
+        let model = &*lanes[0];
+        let cfg = &model.core.config;
+        let weights = model.vec("norm.weight")?;
+        let xf: Vec<_> = x
+            .chunks_exact(cfg.hidden_size)
+            .flat_map(|row| Self::rms_norm(row, weights, cfg.rms_norm_eps))
+            .collect();
+        let logits = model.project_batch(&xf, ids.len(), "lm_head.weight")?;
+        let vocab = cfg.vocab_size;
+        if vocab == 0 || logits.len() != ids.len() * vocab {
+            return Err("unexpected batched lm_head shape".into());
+        }
+        for lane in lanes {
+            lane.position += 1;
+        }
+        Ok(logits.chunks_exact(vocab).map(<[_]>::to_vec).collect())
     }
 
     /// Full forward for the last-`input_ids` span: always computes the
@@ -1493,6 +1592,7 @@ impl Qwen35 {
         let (_, _, _, full_states, linear_states) = build_tables_and_states(&config, context_size);
         let core = Arc::new(ModelCore {
             cpu_batch_prefill: true,
+            cpu_f32_projections: true,
             config,
             prefix: String::new(),
             weights,
@@ -1590,6 +1690,7 @@ impl Qwen35 {
         }];
         let core = Arc::new(ModelCore {
             cpu_batch_prefill: true,
+            cpu_f32_projections: true,
             config,
             prefix: "model.".into(),
             weights,
@@ -1721,8 +1822,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn batched_prefill_preserves_hybrid_state_across_chunks_and_decode() {
+    fn tiny_hybrid() -> Qwen35 {
         let mut batched = Qwen35::tiny();
         let core = batched.core_mut();
         core.config.num_layers = 2;
@@ -1758,14 +1858,50 @@ mod tests {
         let (_, _, _, _, linear) = build_tables_and_states(&core.config, core.context_size);
         core.linear_template = linear.clone();
         batched.linear_states = linear;
+        batched
+    }
+
+    fn close(a: &[f32], b: &[f32]) {
+        assert_eq!(a.len(), b.len());
+        for (a, b) in a.iter().zip(b) {
+            assert!((a - b).abs() < 1e-5, "{a} != {b}");
+        }
+    }
+
+    #[test]
+    fn ragged_cpu_decode_batch_matches_independent_hybrid_states() {
+        let mut a = tiny_hybrid();
+        let mut b = a.spawn();
+        let mut ref_a = a.spawn();
+        let mut ref_b = b.spawn();
+        for (model, reference, prompt) in [
+            (&mut a, &mut ref_a, &[1, 2][..]),
+            (&mut b, &mut ref_b, &[17, 8, 3, 5, 6, 11][..]),
+        ] {
+            model.forward_prefill(prompt, false).unwrap();
+            reference.restore(&model.snapshot());
+        }
+        let logits = Qwen35::advance_decode_batch(&mut [&mut a, &mut b], &[11, 42]).unwrap();
+        close(&logits[0], &ref_a.forward(&[11]).unwrap());
+        close(&logits[1], &ref_b.forward(&[42]).unwrap());
+        let logits = Qwen35::advance_decode_batch(&mut [&mut b, &mut a], &[13, 25]).unwrap();
+        close(&logits[0], &ref_b.forward(&[13]).unwrap());
+        close(&logits[1], &ref_a.forward(&[25]).unwrap());
+        assert_eq!((a.position, b.position), (4, 8));
+        close(&a.forward(&[14]).unwrap(), &ref_a.forward(&[14]).unwrap());
+        for (model, reference) in [(&a, &ref_a), (&b, &ref_b)] {
+            let (s, r) = (&model.linear_states[0], &reference.linear_states[0]);
+            assert_eq!(s.conv_pos, r.conv_pos);
+            close(&s.conv, &r.conv);
+            close(&s.state, &r.state);
+        }
+    }
+
+    #[test]
+    fn batched_prefill_preserves_hybrid_state_across_chunks_and_decode() {
+        let mut batched = tiny_hybrid();
         let mut sequential = batched.spawn();
         let ids: Vec<u32> = (0..38).collect();
-        let close = |a: &[f32], b: &[f32]| {
-            assert_eq!(a.len(), b.len());
-            for (a, b) in a.iter().zip(b) {
-                assert!((a - b).abs() < 1e-5, "{a} != {b}");
-            }
-        };
         assert!(batched
             .forward_prefill(&ids[..2], false)
             .unwrap()
@@ -1919,7 +2055,7 @@ mod tests {
     }
 
     #[test]
-    fn tied_f16_embedding_supports_forward() {
+    fn tied_f16_embedding_supports_single_and_batched_forward() {
         let mut m = Qwen35::tiny();
         // Simulate a tied checkpoint: the embedding is fp16-only and the
         // separate f32 lm_head matrix is absent, so lm_head must read the
@@ -1941,6 +2077,13 @@ mod tests {
         let logits = m.forward(&[0]).unwrap();
         assert_eq!(logits.len(), m.core.config.vocab_size);
         assert!(logits.iter().all(|v| v.is_finite()));
+        let mut b = m.spawn();
+        let mut ref_a = m.spawn();
+        ref_a.restore(&m.snapshot());
+        let mut ref_b = b.spawn();
+        let got = Qwen35::advance_decode_batch(&mut [&mut m, &mut b], &[4, 17]).unwrap();
+        close(&got[0], &ref_a.forward(&[4]).unwrap());
+        close(&got[1], &ref_b.forward(&[17]).unwrap());
     }
 
     #[test]

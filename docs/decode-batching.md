@@ -1,0 +1,70 @@
+# Cross-request decode batching
+
+Priority 1 is about sharing a model forward, not merely running independent
+forwards on the same thread pool or GPU. **Decode-only microbatches** are the
+server default with `--instances 2` or more on supported backends. Pass
+`--independent-concurrency` to keep instances concurrent without sharing decode
+forwards. Prefill, admission, output streaming, and `n>1` prefill reuse are
+unchanged.
+
+## Scheduling and ownership
+
+A generation loop submits a single token only when it needs another decode
+forward. It retains its instance lease but releases the instance mutex while
+waiting. One collector at a time dispatches decode; the next group can queue
+while the current group computes. Letting two staggered single-row forwards
+run independently in the batching path can keep them out of phase indefinitely.
+After the preceding group completes, the first submitter waits for ready
+peers (up to eight rows), then locks the participating instances and executes
+one layer-major forward. The collection window is 10 ms for host sampling
+and 2 ms for device sampling, giving CPU sampling and logprobs time to finish
+without imposing the longer wait on CUDA. One lease can have only one outstanding
+step. Instance locks are released before results go back to their callers.
+No worker holds a request's callback or waits for its network I/O. A lone
+leased instance, a request too near its deadline to collect, or a full queue
+can bypass the collector. One-row groups use the existing single-token kernel.
+The window bounds collection, not waiting for an already active forward
+or executing the next one; those forwards are not interruptible today.
+
+Requests keep independent KV buffers, convolution rings, recurrence, logits,
+sampling parameters, RNGs, token histories and stop conditions. Each layer
+projects the stacked hidden rows together; each attention row reads and
+writes only its own instance (including its own RoPE position and ragged KV
+length). Stack attention outputs again for the output and MLP projections.
+Batch the LM head too. For tied FP16 tables on the native CPU, each worker
+widens one weight row and reuses it across the batch without expanding the
+table. GPU sampling still consumes each lane's own device logits. No
+KV/recurrent state is padded or copied between lanes.
+
+## Dispatch and failure rules
+
+Dispatch batches only for compatible instances spawned from one loaded
+model. Native CPU uses GEMM over F32 projection weights; models with packed
+or F16-only CPU projections keep the single-token path. Device batching uses
+the existing dense/packed batched projection implementation only on supported
+devices and layouts. Graph replay and batching are mutually exclusive; a runner
+using graph replay keeps the old path. Compute may change rounding versus
+GEMV; verify finite logits and greedy output, not floating-point bit identity.
+
+A forward failure after mutation fails the whole group instead of retrying a
+partially advanced lane. Subsequent requests reset or restore the instance as
+usual. Dropping a lease (including on error) returns the instance to the pool.
+
+## Validation and rollout
+
+- Synthetic hybrid models: compare separate and grouped decode at different
+  prompt lengths, permute lane order, let one lane leave, then verify lone
+  continuation. Check native CPU and Candle CPU, plus serial CUDA parity for
+  dense and supported packed weights before relying on CUDA batch execution.
+- Engine: prove a fused group actually forms and preserves each request's
+  output under concurrent serving; preserve the normal single-request path.
+- Real checkpoints: compare sequential, independent concurrent and batched
+  concurrent execution with identical requests, instance count, backend and
+  weights. Record actual grouped steps, throughput and greedy output parity.
+  A batching implementation is not evidence that batching is faster.
+
+Out of scope for this first scheduler: batching prefill across requests,
+continuous slot eviction between tokens, graph capture of dynamic batches,
+and fusing attention kernels across ragged caches. See the
+[improvement plan](../IMPROVEMENT_PLAN.md) for measured CPU results and pending
+CUDA validation.

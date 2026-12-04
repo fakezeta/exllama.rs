@@ -2,22 +2,30 @@
 use crate::engine::Engine;
 use crate::json::Json;
 use crate::tokenizer::Tokenizer;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub(crate) struct TempDir(pub PathBuf);
 
 impl TempDir {
     pub(crate) fn new() -> Self {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("exllama-{}-{nonce}", std::process::id()));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
+        // Parallel tests can see the same clock tick. Reserve a distinct
+        // sequence number per caller and skip stale directories from reused PIDs.
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir();
+        let pid = std::process::id();
+        loop {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = root.join(format!("exllama-test-{pid}-{id}"));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("could not create test directory {}: {err}", path.display()),
+            }
+        }
     }
 }
 
@@ -25,6 +33,27 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn temp_dirs_are_unique_across_threads() {
+    let ready = std::sync::Barrier::new(8);
+    let dirs: Vec<_> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    ready.wait();
+                    (0..16).map(|_| TempDir::new()).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect()
+    });
+    let paths: std::collections::HashSet<_> = dirs.iter().map(|dir| &dir.0).collect();
+    assert_eq!(paths.len(), dirs.len());
 }
 
 pub(crate) fn tiny_engine() -> Engine {

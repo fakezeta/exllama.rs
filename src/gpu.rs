@@ -942,6 +942,115 @@ impl GpuRunner {
                 && self.weights.supports_packed_prefill())
     }
 
+    pub(crate) fn supports_decode_batch(&self) -> bool {
+        #[cfg(feature = "gpu-cuda")]
+        if self.graph_decode {
+            return false;
+        }
+        (self.weights.device.is_cpu() || self.weights.device.is_cuda())
+            && (self.weights.all_dense()
+                || (GpuWeights::standard_packed_kernels()
+                    && self.weights.supports_packed_prefill()))
+    }
+
+    /// Layer-major execution across independent device states. Only the
+    /// projections and row-wise ops are shared; attention/recurrence reads
+    /// each runner's own buffers and current position.
+    pub(crate) fn advance_decode_batch(lanes: &mut [&mut Self], ids: &[u32]) -> Result<(), String> {
+        if lanes.len() < 2 || lanes.len() != ids.len() {
+            return Err("invalid GPU decode batch size".into());
+        }
+        let w = Arc::clone(&lanes[0].weights);
+        let dtype = lanes[0].activation_dtype;
+        if lanes.iter().any(|lane| {
+            !Arc::ptr_eq(&lane.weights, &w)
+                || lane.activation_dtype != dtype
+                || lane.position() >= w.cfg.context_size
+        }) {
+            return Err("GPU decode batch has incompatible lanes or exceeded context".into());
+        }
+        let table = w
+            .embedding_table()
+            .ok_or("missing embedding tensor `embed_tokens.weight`")?;
+        let vocab = table.dim(0).ce()?;
+        if ids.iter().any(|&id| id as usize >= vocab) {
+            return Err("decode batch token is outside embedding range".into());
+        }
+        let ids = Tensor::from_slice(ids, (ids.len(),), &w.device).ce()?;
+        let mut x = table.index_select(&ids, 0).ce()?.to_dtype(dtype).ce()?;
+        let project = |name: &str, x: &Tensor| w.linear_batch(name, x)?.to_dtype(x.dtype()).ce();
+        let mut full_idx = 0;
+        for layer in 0..w.cfg.num_layers {
+            let xn = w.rms_norm_with(
+                &x,
+                &w.norm1(&format!("layers.{layer}.input_layernorm.weight"))?,
+            )?;
+            let full = w.is_full(layer);
+            let mut rows = Vec::with_capacity(lanes.len());
+            let output = if full {
+                let base = format!("layers.{layer}.self_attn");
+                let q = project(&format!("{base}.q_proj"), &xn)?;
+                let k = project(&format!("{base}.k_proj"), &xn)?;
+                let v = project(&format!("{base}.v_proj"), &xn)?;
+                for (i, lane) in lanes.iter_mut().enumerate() {
+                    rows.push(lane.full_attention_row(
+                        layer,
+                        full_idx,
+                        [&q.get(i).ce()?, &k.get(i).ce()?, &v.get(i).ce()?],
+                    )?);
+                }
+                full_idx += 1;
+                format!("{base}.o_proj")
+            } else {
+                let base = format!("layers.{layer}.linear_attn");
+                let qkv = project(&format!("{base}.in_proj_qkv"), &xn)?;
+                let z = project(&format!("{base}.in_proj_z"), &xn)?;
+                let b = project(&format!("{base}.in_proj_b"), &xn)?;
+                let a = project(&format!("{base}.in_proj_a"), &xn)?;
+                for (i, lane) in lanes.iter_mut().enumerate() {
+                    rows.push(lane.linear_attention_row(
+                        layer,
+                        [
+                            &qkv.get(i).ce()?,
+                            &z.get(i).ce()?,
+                            &b.get(i).ce()?,
+                            &a.get(i).ce()?,
+                        ],
+                    )?);
+                }
+                format!("{base}.out_proj")
+            };
+            x = x
+                .add(&project(&output, &Tensor::stack(&rows, 0).ce()?)?)
+                .ce()?;
+            let xn = w.rms_norm_with(
+                &x,
+                &w.norm1(&format!("layers.{layer}.post_attention_layernorm.weight"))?,
+            )?;
+            let gate = project(&format!("layers.{layer}.mlp.gate_proj"), &xn)?;
+            let up = project(&format!("layers.{layer}.mlp.up_proj"), &xn)?;
+            let act = gate.silu().ce()?.mul(&up).ce()?;
+            x = x
+                .add(&project(&format!("layers.{layer}.mlp.down_proj"), &act)?)
+                .ce()?;
+        }
+        let xf = w.rms_norm_with(&x, &w.norm1("norm.weight")?)?;
+        let logits = w
+            .linear_batch("lm_head.weight", &xf)?
+            .to_dtype(dtype)
+            .ce()?
+            .to_dtype(DType::F32)
+            .ce()?;
+        if logits.dim(1).ce()? != w.cfg.vocab_size {
+            return Err("unexpected batched lm_head shape".into());
+        }
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            lane.state.logits = Some(logits.get(i).ce()?);
+            lane.state.position += 1;
+        }
+        Ok(())
+    }
+
     /// Run the tokens on device, keeping the resulting logits on device.
     /// Callers that sample on device use this so only a token id crosses back.
     ///
@@ -1120,10 +1229,6 @@ impl GpuRunner {
         idx: usize,
     ) -> Result<Tensor, String> {
         let w = &self.weights;
-        let cfg = &w.cfg;
-        let hd = cfg.head_dim;
-        let nh = cfg.num_attention_heads;
-        let nkv = cfg.num_key_value_heads;
         let xn = w.rms_norm_with(
             x,
             &w.norm1(&format!("layers.{}.input_layernorm.weight", layer))?,
@@ -1131,6 +1236,27 @@ impl GpuRunner {
         let qp = w.linear(&format!("layers.{}.self_attn.q_proj", layer), &xn)?;
         let kp = w.linear(&format!("layers.{}.self_attn.k_proj", layer), &xn)?;
         let vp = w.linear(&format!("layers.{}.self_attn.v_proj", layer), &xn)?;
+        let attn = self.full_attention_row(layer, idx, [&qp, &kp, &vp])?;
+        let y = self
+            .weights
+            .linear(&format!("layers.{}.self_attn.o_proj", layer), &attn)?;
+        if y.dim(0).ce()? != self.weights.cfg.hidden_size {
+            return Err(format!("layer {}: unexpected o_proj shape", layer));
+        }
+        Ok(y)
+    }
+
+    fn full_attention_row(
+        &mut self,
+        layer: usize,
+        idx: usize,
+        [qp, kp, vp]: [&Tensor; 3],
+    ) -> Result<Tensor, String> {
+        let w = &self.weights;
+        let cfg = &w.cfg;
+        let hd = cfg.head_dim;
+        let nh = cfg.num_attention_heads;
+        let nkv = cfg.num_key_value_heads;
         if qp.elem_count() != 2 * nh * hd
             || kp.elem_count() != nkv * hd
             || vp.elem_count() != nkv * hd
@@ -1205,18 +1331,11 @@ impl GpuRunner {
         crate::fused::write_kv_row(kc, &krow, pos)?;
         crate::fused::write_kv_row(vc, &vrow, pos)?;
 
-        let attn = gqa_attention(kc, vc, &q, &gate, pos + 1, nh, nkv, hd)?;
-        let y = w.linear(&format!("layers.{}.self_attn.o_proj", layer), &attn)?;
-        if y.dim(0).ce()? != cfg.hidden_size {
-            return Err(format!("layer {}: unexpected o_proj shape", layer));
-        }
-        Ok(y)
+        gqa_attention(kc, vc, &q, &gate, pos + 1, nh, nkv, hd)
     }
 
     fn forward_linear_attn(&mut self, layer: usize, x: &Tensor) -> Result<Tensor, String> {
         let w = &self.weights;
-        let cfg = &w.cfg;
-        let eps = cfg.rms_norm_eps;
         let xn = w.rms_norm_with(
             x,
             &w.norm1(&format!("layers.{}.input_layernorm.weight", layer))?,
@@ -1225,7 +1344,24 @@ impl GpuRunner {
         let z = w.linear(&format!("layers.{}.linear_attn.in_proj_z", layer), &xn)?;
         let b = w.linear(&format!("layers.{}.linear_attn.in_proj_b", layer), &xn)?;
         let a = w.linear(&format!("layers.{}.linear_attn.in_proj_a", layer), &xn)?;
+        let o_norm = self.linear_attention_row(layer, [&qkv, &z, &b, &a])?;
+        let y = self
+            .weights
+            .linear(&format!("layers.{}.linear_attn.out_proj", layer), &o_norm)?;
+        if y.dim(0).ce()? != self.weights.cfg.hidden_size {
+            return Err(format!("layer {}: unexpected out_proj shape", layer));
+        }
+        Ok(y)
+    }
 
+    fn linear_attention_row(
+        &mut self,
+        layer: usize,
+        [qkv, z, b, a]: [&Tensor; 4],
+    ) -> Result<Tensor, String> {
+        let w = &self.weights;
+        let cfg = &w.cfg;
+        let eps = cfg.rms_norm_eps;
         let kd = cfg.linear_key_head_dim;
         let vd = cfg.linear_value_head_dim;
         let nkh = cfg.linear_num_key_heads;
@@ -1319,14 +1455,9 @@ impl GpuRunner {
         let nw = norm_w2.reshape((1, vd)).ce()?;
         let z2 = z.reshape((nvh, vd)).ce()?;
         // One fused kernel: per-head RMS scale * nw * silu(z).
-        let o_norm = crate::fused::gated_norm(&o2, &nw, &z2, eps)?
+        crate::fused::gated_norm(&o2, &nw, &z2, eps)?
             .flatten_all()
-            .ce()?;
-        let y = w.linear(&format!("layers.{}.linear_attn.out_proj", layer), &o_norm)?;
-        if y.dim(0).ce()? != cfg.hidden_size {
-            return Err(format!("layer {}: unexpected out_proj shape", layer));
-        }
-        Ok(y)
+            .ce()
     }
 
     /// Partial RoPE for a batch of positions: `x` is `(k, heads, head_len)`,
@@ -3668,8 +3799,8 @@ mod tests {
         })
     }
 
-    fn check_packed_prefill(dev: &Device) {
-        let mut weights = tiny_forward_weights(dev, 128, 128, 6);
+    fn tiny_packed_weights(dev: &Device, ctx: usize) -> Arc<GpuWeights> {
+        let mut weights = tiny_forward_weights(dev, 128, 128, ctx);
         let w = Arc::get_mut(&mut weights).unwrap();
         let layout = PackedLayout {
             k: 128,
@@ -3716,6 +3847,11 @@ mod tests {
         }
         assert!(!w.all_dense());
         assert!(w.supports_packed_prefill());
+        weights
+    }
+
+    fn check_packed_prefill(dev: &Device) {
+        let weights = tiny_packed_weights(dev, 6);
         let mut batch = GpuRunner::new(weights.clone()).unwrap();
         let mut eager = GpuRunner::new(weights).unwrap();
         // Batched prefill is FP32 even with FP16 eager decode configured.
@@ -3762,6 +3898,71 @@ mod tests {
     fn cuda_packed_batched_prefill_matches_per_token() {
         if candle_core::utils::cuda_is_available() {
             check_packed_prefill(&Device::new_cuda(0).unwrap());
+        }
+    }
+
+    fn check_ragged_decode_batch(weights: Arc<GpuWeights>, tolerance: f32) {
+        let mut a = GpuRunner::new(weights.clone()).unwrap();
+        let mut b = a.spawn().unwrap();
+        let mut ref_a = a.spawn().unwrap();
+        let mut ref_b = a.spawn().unwrap();
+        for (lane, reference, prompt) in [
+            (&mut a, &mut ref_a, &[1, 0][..]),
+            (&mut b, &mut ref_b, &[2, 0, 3, 1, 2][..]),
+        ] {
+            lane.forward_chunk(prompt, true).unwrap();
+            reference.restore(&lane.snapshot().unwrap()).unwrap();
+        }
+        let spec = SampleSpec {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            logit_bias: Vec::new(),
+            top_n: 2,
+        };
+        let compare = |lane: &GpuRunner, reference: &mut GpuRunner, token| {
+            reference.forward_loop(&[token], true).unwrap();
+            assert_eq!(lane.position(), reference.position());
+            let read = |r: &GpuRunner| r.state.logits.as_ref().unwrap().to_vec1::<f32>().unwrap();
+            let (got, expected) = (read(lane), read(reference));
+            assert_eq!(got.len(), expected.len());
+            for (g, e) in got.iter().zip(expected) {
+                assert!(
+                    (g - e).abs() <= tolerance * (1.0 + e.abs()),
+                    "batched={g}, eager={e}"
+                );
+            }
+            let sampled = lane.sample(&spec, &[], 0.5).unwrap();
+            let expected = reference.sample(&spec, &[], 0.5).unwrap();
+            assert_eq!(sampled.token, expected.token);
+            assert!((sampled.logprob - expected.logprob).abs() <= tolerance * 4.0);
+        };
+        GpuRunner::advance_decode_batch(&mut [&mut a, &mut b], &[0, 3]).unwrap();
+        compare(&a, &mut ref_a, 0);
+        compare(&b, &mut ref_b, 3);
+        GpuRunner::advance_decode_batch(&mut [&mut b, &mut a], &[1, 2]).unwrap();
+        compare(&a, &mut ref_a, 2);
+        compare(&b, &mut ref_b, 1);
+        a.forward_loop(&[3], true).unwrap();
+        compare(&a, &mut ref_a, 3);
+    }
+
+    #[test]
+    fn ragged_device_decode_batch_matches_eager_on_cpu() {
+        check_ragged_decode_batch(tiny_forward_weights(&Device::Cpu, 4, 8, 8), 0.001);
+        check_ragged_decode_batch(tiny_packed_weights(&Device::Cpu, 8), 0.002);
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_ragged_decode_batch_matches_eager() {
+        if candle_core::utils::cuda_is_available() {
+            let dev = Device::new_cuda(0).unwrap();
+            check_ragged_decode_batch(tiny_forward_weights(&dev, 4, 8, 8), 0.005);
+            check_ragged_decode_batch(tiny_packed_weights(&dev, 8), 0.02);
         }
     }
 

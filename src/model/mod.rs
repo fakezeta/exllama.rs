@@ -14,7 +14,7 @@ pub(crate) type Snapshot = Box<dyn Any + Send>;
 pub(crate) type Model = Box<dyn Decoder>;
 
 /// One inference instance. Spawned instances share weights, never sequence state.
-pub(crate) trait Decoder: Send {
+pub(crate) trait Decoder: Any + Send {
     fn spawn(&self) -> Model;
     fn context_size(&self) -> usize;
     fn reset(&mut self);
@@ -47,6 +47,28 @@ pub(crate) trait Decoder: Send {
     fn eos_token_ids(&self) -> &[u32] {
         &[]
     }
+}
+
+/// The engine queues only tokens for instances of a compatible decoder.
+pub(crate) fn supports_decode_batch(model: &dyn Decoder) -> bool {
+    (model as &dyn Any)
+        .downcast_ref::<qwen35::Qwen35>()
+        .is_some_and(qwen35::Qwen35::supports_decode_batch)
+}
+
+pub(crate) fn advance_decode_batch(
+    models: &mut [&mut dyn Decoder],
+    ids: &[u32],
+) -> Result<Vec<Vec<f32>>, String> {
+    let mut lanes = models
+        .iter_mut()
+        .map(|model| {
+            (*model as &mut dyn Any)
+                .downcast_mut::<qwen35::Qwen35>()
+                .ok_or_else(|| "incompatible decode batch".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    qwen35::Qwen35::advance_decode_batch(&mut lanes, ids)
 }
 
 /// Sampling parameters shared by the engine and device decoders.
