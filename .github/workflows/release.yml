@@ -28,21 +28,25 @@ jobs:
             target: x86_64-unknown-linux-gnu
             archive: exllama-server-linux-x86_64.tar.gz
             features: hf-tokenizer,hf-chat-template
+            cache_key: hf-tokenizer-hf-chat-template
           - name: linux-arm64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             archive: exllama-server-linux-arm64.tar.gz
             features: hf-tokenizer,hf-chat-template
+            cache_key: hf-tokenizer-hf-chat-template
           - name: macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
             archive: exllama-server-macos-arm64.tar.gz
             features: gpu-metal,hf-tokenizer,hf-chat-template
+            cache_key: gpu-metal-hf-tokenizer-hf-chat-template
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: exllama-server-windows-x86_64.zip
             features: hf-tokenizer,hf-chat-template
+            cache_key: hf-tokenizer-hf-chat-template
           # GPU legs. CUDA requires pinned runners: ubuntu-latest (26.04) has no
           # CUDA 12.6 repo packages, and windows-latest ships MSVC 14.52 which
           # CUDA 12.6 rejects. Any GPU failure blocks the release so a tag never
@@ -52,12 +56,14 @@ jobs:
             target: x86_64-unknown-linux-gnu
             archive: exllama-server-linux-x86_64-gpu-cuda.tar.gz
             features: gpu-cuda,hf-tokenizer,hf-chat-template
+            cache_key: gpu-cuda-hf-tokenizer-hf-chat-template
             cuda: true
           - name: windows-x86_64-gpu-cuda
             os: windows-2022
             target: x86_64-pc-windows-msvc
             archive: exllama-server-windows-x86_64-gpu-cuda.zip
             features: gpu-cuda,hf-tokenizer,hf-chat-template
+            cache_key: gpu-cuda-hf-tokenizer-hf-chat-template
             cuda: true
 
     steps:
@@ -119,7 +125,7 @@ jobs:
       - name: Cache cargo registry and target
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}-${{ replace(matrix.features, ',', '-') }}
+          key: ${{ matrix.target }}-${{ matrix.cache_key }}
 
       - name: Build release
         run: cargo build --locked --release --target ${{ matrix.target }} --features '${{ matrix.features }}'

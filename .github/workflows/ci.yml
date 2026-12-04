@@ -21,18 +21,22 @@ jobs:
             target: x86_64-unknown-linux-gnu
             artifact: exllama-server-linux-x86_64
             features: hf-tokenizer,hf-chat-template
+            cache_key: hf-tokenizer-hf-chat-template
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             artifact: exllama-server-linux-arm64
             features: hf-tokenizer,hf-chat-template
+            cache_key: hf-tokenizer-hf-chat-template
           - os: macos-latest
             target: aarch64-apple-darwin
             artifact: exllama-server-macos-arm64
             features: gpu-metal,hf-tokenizer,hf-chat-template
+            cache_key: gpu-metal-hf-tokenizer-hf-chat-template
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: exllama-server-windows-x86_64.exe
             features: hf-tokenizer,hf-chat-template
+            cache_key: hf-tokenizer-hf-chat-template
 
     steps:
       - name: Checkout
@@ -46,7 +50,7 @@ jobs:
       - name: Cache cargo registry and target
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}-${{ replace(matrix.features, ',', '-') }}
+          key: ${{ matrix.target }}-${{ matrix.cache_key }}
 
       - name: Check formatting
         run: cargo fmt --all -- --check
