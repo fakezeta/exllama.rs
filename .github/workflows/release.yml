@@ -119,7 +119,7 @@ jobs:
       - name: Cache cargo registry and target
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}-${{ matrix.features }}
+          key: ${{ matrix.target }}-${{ replace(matrix.features, ',', '-') }}
 
       - name: Build release
         run: cargo build --locked --release --target ${{ matrix.target }} --features '${{ matrix.features }}'
