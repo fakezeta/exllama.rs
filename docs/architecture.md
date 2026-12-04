@@ -14,15 +14,18 @@ open work, see the [improvement plan](../IMPROVEMENT_PLAN.md).
 2. [`api.rs`](../src/api.rs) reserves an admission slot and parses JSON, then
    [`params.rs`](../src/params.rs) validates the request. The 16 admission slots
    cover both running and waiting inference requests; excess requests get 429.
-3. For chat, [`chat.rs`](../src/chat.rs) renders messages and tool definitions to
-   the Qwen3.5 text template. Raw completions skip the template. The
-   [`tokenizer.rs`](../src/tokenizer.rs) encoder protects added tokens before
-   applying the pre-tokenizer regex and byte-level BPE.
-4. [`engine.rs`](../src/engine.rs) leases a model instance, resets its state,
-   and prefills in chunks of up to 32 tokens. Only the last chunk needs logits.
-   For `n > 1`, the engine snapshots the prefilled state and restores it for
-   each sequential choice. The deadline covers prefill and decode, including
-   all choices in one request.
+3. For chat, the engine renders and tokenizes the prompt once before opening
+   a stream or prefilling. [`chat.rs`](../src/chat.rs) provides the Qwen3.5
+   fallback; `hf-chat-template` enables [`chat_template.rs`](../src/chat_template.rs)
+   to compile the template from the checkpoint directory at startup. Raw completions
+   skip rendering. The
+   [`tokenizer/`](../src/tokenizer/) module encodes the prompt using either
+   the default byte-level BPE implementation or the opt-in HF pipeline.
+4. [`engine.rs`](../src/engine.rs) leases a `Decoder`, resets its state, and
+   prefills in chunks of up to 32 tokens. Only the last chunk needs logits.
+   For `n > 1`, the engine restores an opaque decoder snapshot for each
+   sequential choice, including when a different instance serves a choice.
+   The deadline covers prefill and decode, including all choices in one request.
 5. The engine samples from CPU or device logits, routes UTF-8, reasoning and
    stop strings, then forwards the sampled token to advance model state.
    Reasoning delimiters must still be fed to the model even when not emitted.
@@ -36,20 +39,28 @@ sharing read-only weights. CPU matmul jobs can interleave on the persistent
 **does not batch tokens across requests**. Keep completions for each `run()`
 independent: borrowed buffers must outlive the jobs, including panicking jobs.
 
-## Model loading and CPU forward
+## Architecture dispatch and weight loading
 
-- [`exl3.rs`](../src/exl3.rs) reads and validates the safetensors shards. It
-  indexes the shard headers first, then reads tensor payloads on demand. It
-  detects the text-model prefix from original shard names and skips vision
-  tensors. Do not infer the prefix again from the loaded weight map:
-  the embedding may be stored separately. Quantized linear names may omit
-  `.weight`; some plain tensors are BF16, including real norm and conv weights.
+[`model/mod.rs`](../src/model/mod.rs) selects a decoder from the single
+`architectures` entry in `config.json`, following the upstream
+[architecture registry](https://github.com/turboderp-org/exllamav3/blob/master/exllamav3/architecture/architectures.py).
+Unknown architectures fail before any shard is opened. Both dense Qwen3.5
+entries dispatch to [`model/qwen35.rs`](../src/model/qwen35.rs); the conditional
+variant serves text only. Registry entries are native Rust implementations,
+not aliases that run arbitrary models through the Qwen decoder.
+
+- [`exl3.rs`](../src/exl3.rs) indexes safetensors headers and decodes payloads
+  on demand. The decoder supplies `WeightSelection`: which original keys to
+  read and which dense tables to read directly to FP16. Qwen selects its text
+  prefix from the raw shard names and skips vision tensors. Do not infer the
+  prefix from the loaded weight map: the embedding may be stored separately.
+  Quantized linears may omit `.weight`; plain tensors may be BF16.
 - Quantized CPU weights are cached as decoded F32 or F16 codebook values, or
   kept packed for tile-by-tile decode. Preserve 128-element Hadamard blocks
   and validate both linear dimensions; leftover elements must not bypass the
   transform. Compute half-rate detection with integer tile widths, not float
   fractional-part tests.
-- [`model.rs`](../src/model.rs) validates attention shapes and implements the
+- The Qwen3.5 module validates its own attention shapes and implements the
   CPU forward. Stored matrices are `(out, in)`; linears compute `x @ Wᵀ`.
   The tied embedding is the last fallback for `lm_head`, not a replacement
   for an untied plain or quantized head. All plain embeddings and full-attention
@@ -57,11 +68,36 @@ independent: borrowed buffers must outlive the jobs, including panicking jobs.
 - [`tensor.rs`](../src/tensor.rs) and [`compute.rs`](../src/compute.rs) implement
   CPU math and backend selection. Threaded GEMV often wins for decode;
   `matrixmultiply::sgemm` is useful for larger matrix-matrix operations. The
-  auto backend score weights GEMV more heavily than prefill. Keep `SharedPtr`
+  auto probe chooses a backend independently for GEMV and GEMM; forced
+  `scalar` and `blas` bypass that probe. CPU F32 prefill runs layer by layer
+  across the prompt chunk, batching attention and MLP projections. Causal KV
+  and DeltaNet updates remain per-token in order, and only the last token
+  uses `lm_head`. FP16 and packed quantized caches still use per-token prefill.
+  This is single-request prefill, not cross-request batching. Keep `SharedPtr`
   and `SendSlice` captures intact: raw pointers do not implement `Send` and
   the threaded writes rely on each job having a disjoint output range.
 
-## Device-resident forward
+### Porting an upstream text architecture
+
+1. Start from its upstream config and module graph. Add a module under
+   `src/model/` for the config, raw tensor names, forward, and sequence state.
+   Reuse EXL3 decoding and CPU math. Don't alias an architecture unless its
+   actual forward and layout match.
+2. Implement `Decoder` and register its exact HF architecture ID in
+   `model::load`. `spawn` shares immutable weights, and a snapshot must be
+   restorable into any instance spawned from them. Return host logits for an
+   initial CPU port; device sampling and synchronization hooks are optional.
+3. Test config/layout and multi-choice snapshot restore with synthetic tensors,
+   then compare real-model greedy output or logits against upstream. Verify
+   tokenizer compatibility independently. `hf-tokenizer` supports more
+   tokenizer pipelines than the default Qwen-style BPE backend, but does not
+   guarantee parity for custom tokenizer code or every checkpoint.
+4. A decoder without a `ChatFormat` can serve plain chat with a checkpoint
+   template, or raw completions if no template exists. Add architecture-specific
+   reasoning delimiters and tool handling separately. A prompt template does
+   not enable Qwen's XML parser for other decoders.
+
+## Device-resident Qwen3.5 forward
 
 [`gpu.rs`](../src/gpu.rs) separates shared `GpuWeights` from per-instance
 `GpuState`; [`fused.rs`](../src/fused.rs) contains Candle custom ops and CUDA
@@ -117,14 +153,18 @@ see the [vendored-kernel guide](../third_party/exllamav3/README.md).
 
 | Area | Owned by | Check when changing it |
 |---|---|---|
-| JSON and HTTP | [`json.rs`](../src/json.rs), [`http.rs`](../src/http.rs) | Preserve request bounds and error responses; seeded parser smoke tests are in [`fuzz.rs`](../src/fuzz.rs). |
-| Regex and BPE | [`regex.rs`](../src/regex.rs), `tokenizer.rs` | Preserve regex work caps and Qwen's isolated splitting. Recognize old/new tokenizer JSON spellings and protect the longest matching added token first. NFC normalization is not implemented. |
+| JSON and HTTP | [`json.rs`](../src/json.rs), [`http.rs`](../src/http.rs) | `serde_json` keeps insertion order (important for chat schemas) and its default recursion limit. Duplicate keys take the last value. Keep the 8 MiB HTTP body limit and validate integer fields without a float conversion. Seeded parser smoke tests are in [`fuzz.rs`](../src/fuzz.rs). |
+| Tokenization | [`tokenizer/`](../src/tokenizer/), [`regex.rs`](../src/regex.rs) | Preserve the default regex work caps and Qwen's isolated splitting. With `hf-tokenizer`, honor the serialized normalizer and decoder, and test incremental output (e.g. Metaspace and split UTF-8 bytes). |
 | Sampling and stops | `params.rs`, `engine.rs`, [`rng.rs`](../src/rng.rs) | Keep chat and completion validation in sync where appropriate. Logprobs are measured before temperature/top-k/top-p; stop strings and reasoning can span chunk boundaries. |
 | Chat and streaming | `chat.rs`, `api.rs`, `sse.rs` | Preserve generated prompt formatting, malformed tool-parameter tolerance, withheld incomplete calls, and disconnect handling. `json_object` is a prompt hint, not a grammar. |
 
 For an API parameter, update `Params` and its defaults, the relevant parsers,
 the engine or handler, and [`testutil.rs`](../src/testutil.rs)-backed API tests.
 For generation-quality triage, compare rendered chat with the golden fixtures,
-inspect token IDs and EOS, and reproduce with a greedy raw completion before
-changing decoder math. Config-provided `eos_token_id` overrides tokenizer
-fallbacks; do not assume one numeric EOS ID across checkpoints.
+inspect token IDs and EOS, and reproduce with a greedy raw completion before changing
+decoder math. Config-provided `eos_token_id` (scalar or list) overrides the
+default tokenizer fallback. With `hf-tokenizer`, explicit EOS IDs from sibling
+`tokenizer_config.json` and `generation_config.json` also stop generation.
+The HF backend recognizes added tokens from `tokenizer.json` and matches
+missing sidecar-only pieces literally with their original IDs. Reasoning
+delimiters are resolved against the loaded tokenizer; don't assume fixed IDs.

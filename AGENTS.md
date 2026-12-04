@@ -9,9 +9,11 @@ priorities or measured results change. Commit only when explicitly authorized.
 - This is a Rust EXL3 inference server for the **Qwen3.5 text decoder**.
   Ignore vision tensors; other architectures and vision inference are out of
   scope unless the user approves an expansion.
-- Keep JSON, HTTP, tokenizer, regex, PRNG, and dequantization std-only.
-  `matrixmultiply` is the only required crate; `candle-core` and `half` are
-  optional for GPU. Do not add general-purpose dependencies without approval.
+- Keep HTTP, the default tokenizer/regex, PRNG, and dequantization std-only
+  apart from JSON parsing through `serde_json`. The required crates are
+  `serde_json` and `matrixmultiply`; `candle-core` and `half` are optional for
+  GPU, `tokenizers` via `hf-tokenizer`, and `hf-chat-template` via its namesake
+  feature. Do not add general-purpose dependencies without approval.
 - Keep EXL3 weights in their original format; do not requantize them without
   approval. CPU is the default build; GPU features opt in to device forwards.
 - New default tests must work in a fresh clone without downloaded models.

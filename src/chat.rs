@@ -5,6 +5,64 @@
 //! detection, and the thinking-mode generation prompt).
 
 use crate::json::Json;
+use crate::tokenizer::Tokenizer;
+
+/// Chat protocol is opt-in. A new decoder can serve raw completions before
+/// its chat template and tool protocol have been implemented.
+#[derive(Clone, Copy)]
+pub(crate) enum ChatFormat {
+    Qwen35,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReasoningTokens {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl ChatFormat {
+    pub(crate) fn reasoning_tokens(self, tokenizer: &Tokenizer) -> Option<ReasoningTokens> {
+        let (start, end) = match self {
+            Self::Qwen35 => ("<think>", "</think>"),
+        };
+        Some(ReasoningTokens {
+            start: tokenizer.token_id(start)?,
+            end: tokenizer.token_id(end)?,
+        })
+    }
+
+    pub(crate) fn render(
+        self,
+        mut messages: Vec<Message>,
+        tools: Option<&Json>,
+        thinking: bool,
+    ) -> String {
+        match self {
+            Self::Qwen35 => {
+                // Merge tool definitions with the existing system message.
+                if let Some(tools) = tools {
+                    let mut sys = tools_system_prompt(tools);
+                    if messages.first().is_some_and(|m| m.role == "system") {
+                        let user_sys = messages.remove(0).content;
+                        if !user_sys.trim().is_empty() {
+                            sys.push_str("\n\n");
+                            sys.push_str(user_sys.trim());
+                        }
+                    }
+                    messages.insert(
+                        0,
+                        Message {
+                            role: "system".into(),
+                            content: sys,
+                            ..Default::default()
+                        },
+                    );
+                }
+                apply_chat_template(&messages, true, thinking)
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Message {
@@ -14,11 +72,11 @@ pub struct Message {
     pub reasoning_content: Option<String>,
     /// Assistant tool calls to render into the prompt.
     pub tool_calls: Option<Vec<ToolCall>>,
-    /// Optional speaker name from the OpenAI API. Accepted for compatibility
-    /// and preserved through parsing, but not rendered by the template (the
-    /// upstream Qwen3.5 template has no name slot).
-    #[allow(dead_code)]
+    /// Optional speaker name; the built-in Qwen template does not use it.
+    #[cfg_attr(not(feature = "hf-chat-template"), allow(dead_code))]
     pub name: Option<String>,
+    #[cfg(feature = "hf-chat-template")]
+    pub tool_call_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -32,7 +90,7 @@ pub struct ToolCall {
 /// The system preamble Qwen3.5 emits when `tools` are supplied.
 pub fn tools_system_prompt(tools: &Json) -> String {
     let mut out = String::from("# Tools\n\nYou have access to the following functions:\n\n<tools>");
-    if let Some(arr) = tools.as_arr() {
+    if let Some(arr) = tools.as_array() {
         for tool in arr {
             out.push('\n');
             out.push_str(&tool.to_string());
@@ -113,7 +171,7 @@ pub(crate) fn parse_one_tool_call(block: &str, index: usize) -> Option<ToolCall>
         };
         let raw = value_region[..close].trim();
         if !key.is_empty() && !key.contains('<') {
-            let value = crate::json::parse(raw).unwrap_or_else(|_| Json::Str(raw.to_string()));
+            let value = crate::json::parse(raw).unwrap_or_else(|_| Json::String(raw.to_string()));
             pairs.push((key.to_string(), value));
         }
         rest = &value_region[close + "</parameter>".len()..];
@@ -121,7 +179,7 @@ pub(crate) fn parse_one_tool_call(block: &str, index: usize) -> Option<ToolCall>
     Some(ToolCall {
         id: format!("call_{}", index),
         name,
-        arguments: Json::Obj(pairs).to_string(),
+        arguments: crate::json::object(pairs).to_string(),
     })
 }
 
@@ -218,11 +276,11 @@ pub fn apply_chat_template(
                             out.push_str("\n<tool_call>\n");
                         }
                         out.push_str(&format!("<function={}>\n", call.name));
-                        if let Ok(Json::Obj(args)) = crate::json::parse(&call.arguments) {
+                        if let Ok(Json::Object(args)) = crate::json::parse(&call.arguments) {
                             for (key, value) in args {
                                 out.push_str(&format!("<parameter={}>\n", key));
                                 match value {
-                                    Json::Str(s) => out.push_str(&s),
+                                    Json::String(s) => out.push_str(&s),
                                     other => out.push_str(&other.to_string()),
                                 }
                                 out.push_str("\n</parameter>\n");
@@ -460,7 +518,7 @@ mod prompt_debug {
         }];
         let prompt = apply_chat_template(&m, true, false);
         eprintln!("PROMPT {:?}", prompt);
-        let ids = t.encode(&prompt);
+        let ids = t.encode(&prompt).unwrap();
         eprintln!("TOKENS {:?}", ids);
         eprintln!("DECODED {:?}", t.decode(&ids, false));
     }

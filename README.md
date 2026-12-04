@@ -2,11 +2,11 @@
 
 A minimal Rust inference server for [ExLlamaV3 (EXL3)](https://github.com/turboderp-org/exllamav3) quantized models, focused on the `Qwen3_5ForConditionalGeneration` text decoder (text-only). It serves an OpenAI-compatible HTTP API with streaming SSE support.
 
-The JSON parser, HTTP server, tokenizer, regex engine, PRNG and EXL3 dequantizer are hand-written with the standard library only. Linear algebra uses the pure-Rust `matrixmultiply` crate (optionally `candle` for GPU); there is no CUDA toolchain or Python dependency at runtime.
+The server uses `serde_json` for JSON and `matrixmultiply` for linear algebra (optionally `candle` for GPU). The HTTP server, default tokenizer, regex engine, PRNG, and EXL3 dequantizer remain handwritten. A [Hugging Face tokenizer backend](#tokenizer-backends) is opt-in and needs no Python runtime.
 
 ## Features
 
-- **Hand-written core** — JSON parser/serializer, HTTP server, BPE tokenizer, regex engine, PRNG, and EXL3 dequantizer need no crates. Linear algebra uses `matrixmultiply` (SIMD BLAS kernel) and optionally `candle` for GPU; see [Compute backends](#compute-backends).
+- **Small default build** — `serde_json` handles API and checkpoint JSON; `matrixmultiply` provides SIMD matrix multiplication. See [Compute backends](#compute-backends) for optional GPU features.
 - **OpenAI-compatible API** — `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, with streaming SSE (`stream: true`).
 - **Qwen3.5 text decoder** — full attention (GQA + partial RoPE) and linear attention (Gated DeltaNet), SwiGLU MLP, zero-centered RMSNorm.
 - **Configurable context size** and thread count from the CLI.
@@ -23,7 +23,7 @@ The JSON parser, HTTP server, tokenizer, regex engine, PRNG and EXL3 dequantizer
   - `tokenizer.json`
 
 > [!IMPORTANT]
-> This server is **focused on Qwen3.5** (`qwen3_5` / `Qwen3_5ForConditionalGeneration` and `Qwen3_5ForCausalLM`). Other architectures are not supported. The vision tower of the multimodal checkpoint is ignored; text-only inference works.
+> The shipped decoder supports **dense Qwen3.5** (`Qwen3_5ForConditionalGeneration` and `Qwen3_5ForCausalLM`). The vision tower is ignored. The loader rejects other architectures; see [porting an upstream text architecture](docs/architecture.md#porting-an-upstream-text-architecture) for how to add one.
 
 ## Quick start
 
@@ -51,6 +51,32 @@ The server does not provide API authentication or TLS. It binds to `0.0.0.0`
 by default; use `--host 127.0.0.1` for local use, and put an authenticated
 reverse proxy in front if you expose it to other users.
 
+## Tokenizer backends
+
+The default build uses the handwritten Qwen-style byte-level BPE tokenizer.
+Build with `cargo build --locked --release --features hf-tokenizer` to use
+Hugging Face's Rust `tokenizers` crate instead. This feature can be combined
+with a GPU feature and reads local tokenizer files; it does not fetch models.
+
+The HF backend runs the configured normalization, pre-tokenization, model,
+and decoding stages. The server still owns prompt formatting and context
+limits: tokenizer-file post-processing, padding, and truncation are disabled.
+The tokenizer feature does not enable new model decoders or change prompt formatting.
+
+## Checkpoint chat templates
+
+Build with `cargo build --locked --release --features hf-chat-template` to use
+local checkpoint templates. The server checks the model directory for
+`chat_template.jinja` first, then `chat_template` in `tokenizer_config.json`.
+Without either, Qwen3.5 still uses its built-in template. A present but invalid
+or unsupported template reports an error instead of silently changing the prompt.
+
+Rendering is provided by [`hf-chat-template`](https://github.com/GregoryBolshakov/hf-chat-template),
+created by **Gregory Bolshakov**. It runs in Rust without Python or Hub access
+and can be combined with `hf-tokenizer`. Only load templates from checkpoints
+you trust. Templates format the model input; generated tool-call parsing is
+still Qwen-specific, and template support alone does not add model architectures.
+
 ## Compute backends
 
 Linear algebra (`y = W @ x`) runs through one of three backends, selected at
@@ -75,9 +101,10 @@ Then select at runtime: `--compute auto` (default) or force one with
 [compute] backend=cpu-blas (matrixmultiply sgemm)  (available: cpu-blas )
 ```
 
-For this CPU-only decode workload, the auto probe usually chooses `scalar`
-because GEMV is memory-bound and the hand-written threaded dot beats sgemm;
-prefill batches and GPU-backed runs benefit most from the BLAS/GPU paths.
+On CPU, `auto` probes single-row and multi-row projections separately.
+The threaded `scalar` path can win for single-token decode, while `blas`
+(`sgemm`) can win for prompt batches. CPU prefill batches F32 projections
+up to 32 tokens at a time; packed and FP16 quantized caches stay per-token.
 
 With `--compute gpu` (or `auto` when it selects a GPU), the loader uploads
 weights one at a time and releases each host staging buffer before reading
@@ -163,9 +190,8 @@ remains the default for folded-FP16 models too.
 
 ## CLI options and memory
 
-Run `--help` for the binary's option list. For models supplied as a directory,
-pass `--tokenizer` explicitly as in the quick start: without it, the current
-CLI looks for `tokenizer.json` in the parent of the `--model` path.
+Run `--help` for the binary's option list. `--tokenizer` defaults to
+`tokenizer.json` inside the model directory (or beside the model shard).
 
 ```
 -m, --model <PATH>        Path to the model directory (required)
@@ -206,6 +232,7 @@ into folded weights on CUDA, or [see the other CLI options](#cli-options-and-mem
 | Runtime setting | Effect |
 |---|---|
 | `EXLLAMA_BATCHED_PREFILL=0` | Disable all GPU prefill batching. |
+| `EXLLAMA_CPU_BATCHED_PREFILL=0` | Use per-token CPU prefill even for F32 weights. |
 | `EXLLAMA_PACKED_BATCHED_PREFILL=0` | Disable only packed CUDA prefill batching; folded FP16 still batches unless the global override is set. |
 | `EXLLAMA_PACKED_FP16_ACTIVATIONS=0` or `=1` | Select FP32 or FP16 for packed CUDA eager single-token forwards. Standard packed kernels default to FP16; batched prefill is unaffected by this override. |
 | `EXLLAMA_CUDA_GRAPH=1` | Try experimental CUDA graph decode instead of eager. On packed models this selects FP32 unless FP16 activations are explicitly enabled, which prevents capture. See the [replay limitations](#cuda-graph-decode). |
@@ -358,9 +385,13 @@ served name (`--name`); unknown fields are ignored.
 
 ## Continuous integration
 
+Every CI build and future release archive enables `hf-tokenizer` and
+`hf-chat-template`. Local Cargo builds without those features remain supported
+and are tested separately in CI. The tables list additional GPU features.
+
 GitHub Actions builds and tests on every push and pull request for:
 
-| OS / Arch | Runner | Target | Features |
+| OS / Arch | Runner | Target | Additional features |
 |-----------|--------|--------|----------|
 | Linux x86_64 | `ubuntu-latest` | `x86_64-unknown-linux-gnu` | — |
 | Linux ARM64 | `ubuntu-24.04-arm` | `aarch64-unknown-linux-gnu` | — |
@@ -371,7 +402,7 @@ The macOS build enables `gpu-metal` (Metal ships with macOS, so no extra setup).
 
 On tagged releases (`v*`), the **Release** workflow (`.github/workflows/release.yml`) builds and attaches **all six** binaries to the GitHub Release:
 
-| Archive | Runner | Features |
+| Archive | Runner | Additional features |
 |---------|--------|----------|
 | `exllama-server-linux-x86_64.tar.gz` | `ubuntu-latest` | — |
 | `exllama-server-linux-arm64.tar.gz` | `ubuntu-24.04-arm` | — |
@@ -381,6 +412,12 @@ On tagged releases (`v*`), the **Release** workflow (`.github/workflows/release.
 | `exllama-server-windows-x86_64-gpu-cuda.zip` | `windows-2022` | `gpu-cuda` |
 
 The CUDA legs install the toolkit (nvcc, CUDA 12.6) on pinned runners — `ubuntu-latest` (26.04) has no CUDA 12.6 packages, and `windows-latest` ships an MSVC version CUDA 12.6 rejects. A CUDA build failure blocks the release, so the workflow only publishes a release after all six builds succeed. The old manually triggered `release-gpu.yml` workflow was removed; its binaries are now built automatically on every tag.
+
+After GitHub confirms the new stable `vMAJOR.MINOR.PATCH` release is latest and
+contains all six uploaded archives, the workflow deletes older stable versioned
+release entries and their downloadable assets. Git tags, drafts, prereleases,
+and temporary Actions artifacts are not deleted. Reruns of older version tags
+cannot replace a newer published stable release.
 
 ## License
 

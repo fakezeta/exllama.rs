@@ -85,7 +85,7 @@ mod tests {
 
         assert!(out.alive());
 
-        assert!(!out.emit(Json::Obj(vec![("x".into(), Json::Num(1.0))])));
+        assert!(!out.emit(crate::json::object([("x".into(), Json::from(1.0))])));
 
         assert!(!out.alive());
 

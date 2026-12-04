@@ -20,19 +20,19 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact: exllama-server-linux-x86_64
-            features: ""
+            features: hf-tokenizer,hf-chat-template
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             artifact: exllama-server-linux-arm64
-            features: ""
+            features: hf-tokenizer,hf-chat-template
           - os: macos-latest
             target: aarch64-apple-darwin
             artifact: exllama-server-macos-arm64
-            features: "gpu-metal"
+            features: gpu-metal,hf-tokenizer,hf-chat-template
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: exllama-server-windows-x86_64.exe
-            features: ""
+            features: hf-tokenizer,hf-chat-template
 
     steps:
       - name: Checkout
@@ -52,13 +52,13 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Build (debug)
-        run: cargo build --verbose ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
+        run: cargo build --locked --verbose --features '${{ matrix.features }}'
 
       - name: Test
-        run: cargo test --verbose ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
+        run: cargo test --locked --verbose --features '${{ matrix.features }}'
 
       - name: Build release
-        run: cargo build --release --target ${{ matrix.target }} ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
+        run: cargo build --locked --release --target ${{ matrix.target }} --features '${{ matrix.features }}'
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
@@ -78,4 +78,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --features hf-tokenizer,hf-chat-template -- -D warnings
+      - run: cargo test --locked
+      - name: Test release retention without GitHub API writes
+        run: python3 -B .github/scripts/test_release_retention.py

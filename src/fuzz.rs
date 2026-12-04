@@ -6,7 +6,6 @@
 //! is a bug; parse errors are expected and ignored. No new crate is needed.
 
 use crate::chat::{apply_chat_template, Message};
-use crate::model::Model;
 use crate::tokenizer::Tokenizer;
 use std::io::Write;
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -89,8 +88,13 @@ fn fuzz_regex_compile_and_match() {
 
 #[test]
 fn fuzz_api_params_chat_and_tokenizer() {
-    let engine =
-        crate::engine::Engine::new(Model::tiny(), Tokenizer::tiny(), "tiny".into(), 8, true);
+    let engine = crate::engine::Engine::new(
+        crate::model::tiny(),
+        Tokenizer::tiny(),
+        "tiny".into(),
+        8,
+        true,
+    );
     let mut rng = Lcg(0x0123_4567_89ab_cdef);
     for _ in 0..800 {
         let len = rng.pick(120);
@@ -114,7 +118,7 @@ fn fuzz_api_params_chat_and_tokenizer() {
         let s: String = (0..rng.pick(40))
             .map(|_| char::from_u32(rng.pick(0x2fff) as u32).unwrap_or('\u{fffd}'))
             .collect();
-        let ids = tok.encode(&s);
+        let ids = tok.encode(&s).unwrap();
         let _ = tok.decode(&ids, false);
         for id in ids {
             let _ = tok.decode(&[id], false);

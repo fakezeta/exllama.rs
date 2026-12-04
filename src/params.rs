@@ -127,8 +127,8 @@ pub(crate) fn apply_response_format_chat(
 pub(crate) fn parse_stop(v: Option<&Json>) -> Vec<String> {
     let mut out = Vec::new();
     match v {
-        Some(Json::Str(s)) => out.push(s.clone()),
-        Some(Json::Arr(a)) => {
+        Some(Json::String(s)) => out.push(s.clone()),
+        Some(Json::Array(a)) => {
             for x in a {
                 if let Some(s) = x.as_str() {
                     out.push(s.to_string());
@@ -141,12 +141,12 @@ pub(crate) fn parse_stop(v: Option<&Json>) -> Vec<String> {
 }
 
 pub fn json_error(status: u16, message: &str, etype: &str) -> (u16, String) {
-    let body = Json::Obj(vec![(
+    let body = crate::json::object([(
         "error".to_string(),
-        Json::Obj(vec![
-            ("message".to_string(), Json::Str(message.to_string())),
-            ("type".to_string(), Json::Str(etype.to_string())),
-            ("code".to_string(), Json::Num(status as f64)),
+        crate::json::object([
+            ("message".to_string(), Json::String(message.to_string())),
+            ("type".to_string(), Json::String(etype.to_string())),
+            ("code".to_string(), Json::from(status)),
         ]),
     )]);
     (status, body.to_string())
@@ -159,19 +159,13 @@ const MAX_TOKENS_LIMIT: i64 = 1_000_000;
 fn json_int(body: &Json, key: &str) -> Result<Option<i64>, (u16, String)> {
     match body.get(key) {
         None | Some(Json::Null) => Ok(None),
-        Some(Json::Num(n))
-            if n.is_finite()
-                && n.fract() == 0.0
-                && *n >= i64::MIN as f64
-                && *n <= i64::MAX as f64 =>
-        {
-            Ok(Some(*n as i64))
-        }
-        Some(_) => Err(json_error(
-            400,
-            &format!("{} must be an integer", key),
-            "invalid_request_error",
-        )),
+        Some(value) => value.as_i64().map(Some).ok_or_else(|| {
+            json_error(
+                400,
+                &format!("{key} must be an integer"),
+                "invalid_request_error",
+            )
+        }),
     }
 }
 
@@ -181,32 +175,32 @@ fn json_f32(body: &Json, key: &str) -> Result<Option<f32>, (u16, String)> {
         // A finite f64 can still narrow to infinity (e.g. 1e300). Reject that
         // here: otherwise `temperature: 1e300` silently becomes uniform
         // sampling, and penalties bypass their own is_finite() re-checks.
-        Some(Json::Num(n)) if n.is_finite() && (*n as f32).is_finite() => Ok(Some(*n as f32)),
-        Some(_) => Err(json_error(
-            400,
-            &format!("{} must be a finite number", key),
-            "invalid_request_error",
-        )),
+        Some(value) => value
+            .as_f64()
+            .map(|n| n as f32)
+            .filter(|n| n.is_finite())
+            .map(Some)
+            .ok_or_else(|| {
+                json_error(
+                    400,
+                    &format!("{key} must be a finite number"),
+                    "invalid_request_error",
+                )
+            }),
     }
 }
 
 fn parse_stop_tokens(v: Option<&Json>) -> Vec<u32> {
-    let mut out = Vec::new();
-    if let Some(Json::Arr(a)) = v {
-        for x in a {
-            if let Json::Num(n) = x {
-                if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= u32::MAX as f64 {
-                    out.push(*n as u32);
-                }
-            }
-        }
-    }
-    out
+    v.and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|value| u32::try_from(value.as_u64()?).ok())
+        .collect()
 }
 
 fn parse_logit_bias(body: &Json) -> Result<Vec<(u32, f32)>, (u16, String)> {
     let mut out = Vec::new();
-    let Some(obj) = body.get("logit_bias").and_then(|v| v.as_obj()) else {
+    let Some(obj) = body.get("logit_bias").and_then(|v| v.as_object()) else {
         return Ok(out);
     };
     let bad = |msg: String| json_error(400, &msg, "invalid_request_error");
@@ -318,11 +312,12 @@ fn parse_params_inner(body: &Json, engine: &Engine, chat: bool) -> Result<Params
     if let Some(v) = limit {
         p.max_tokens = v as usize;
     }
-    if let Some(v) = json_int(body, "seed")? {
-        if v < 0 {
-            return Err(bad("seed must be a non-negative integer"));
-        }
-        p.seed = Some(v as u64);
+    if let Some(value) = body.get("seed").filter(|value| !value.is_null()) {
+        p.seed = Some(
+            value
+                .as_u64()
+                .ok_or_else(|| bad("seed must be a non-negative integer"))?,
+        );
     }
     if let Some(v) = json_f32(body, "repetition_penalty")? {
         // Zero used to silently disable the penalty; reject it so a typo
@@ -347,18 +342,16 @@ fn parse_params_inner(body: &Json, engine: &Engine, chat: bool) -> Result<Params
     p.logit_bias = parse_logit_bias(body)?;
     p.stop = parse_stop(body.get("stop"));
     p.stop_tokens = parse_stop_tokens(body.get("stop"));
-    if let Some(Json::Arr(a)) = body.get("stop_token_ids") {
-        p.stop_tokens
-            .extend(parse_stop_tokens(Some(&Json::Arr(a.clone()))));
-    }
+    p.stop_tokens
+        .extend(parse_stop_tokens(body.get("stop_token_ids")));
     p.include_usage = want_usage(body);
     if let Some(Json::Bool(v)) = body.get("enable_thinking") {
         p.enable_thinking = *v;
     }
     p.tools = body
         .get("tools")
-        .and_then(|v| v.as_arr())
-        .map(|a| Json::Arr(a.to_vec()));
+        .and_then(|v| v.as_array())
+        .map(|a| Json::Array(a.to_vec()));
 
     if let Some(v) = json_int(body, "n")? {
         if !(1..=MAX_N as i64).contains(&v) {
@@ -368,7 +361,7 @@ fn parse_params_inner(body: &Json, engine: &Engine, chat: bool) -> Result<Params
     }
     match body.get("user") {
         None | Some(Json::Null) => {}
-        Some(Json::Str(s)) => p.user = Some(s.clone()),
+        Some(Json::String(s)) => p.user = Some(s.clone()),
         Some(_) => return Err(bad("user must be a string")),
     }
     if let Some(v) = body.get("response_format") {
@@ -433,7 +426,7 @@ pub(crate) fn want_stream(body: &Json) -> bool {
 pub(crate) fn parse_messages(body: &Json) -> Result<Vec<Message>, (u16, String)> {
     let arr = body
         .get("messages")
-        .and_then(|v| v.as_arr())
+        .and_then(|v| v.as_array())
         .ok_or_else(|| json_error(400, "messages is required", "invalid_request_error"))?;
     if arr.is_empty() {
         return Err(json_error(
@@ -450,9 +443,9 @@ pub(crate) fn parse_messages(body: &Json) -> Result<Vec<Message>, (u16, String)>
             .ok_or_else(|| json_error(400, "message.role is required", "invalid_request_error"))?
             .to_string();
         let content = match m.get("content") {
-            Some(Json::Str(s)) => s.clone(),
+            Some(Json::String(s)) => s.clone(),
             // Text-only content parts are accepted; vision parts are ignored.
-            Some(Json::Arr(a)) => a
+            Some(Json::Array(a)) => a
                 .iter()
                 .filter_map(|p| p.get("text").and_then(|v| v.as_str()))
                 .collect::<Vec<_>>()
@@ -464,14 +457,14 @@ pub(crate) fn parse_messages(body: &Json) -> Result<Vec<Message>, (u16, String)>
             .and_then(|v| v.as_str())
             .map(str::to_string);
         let name = m.get("name").and_then(|v| v.as_str()).map(str::to_string);
-        let tool_calls = m.get("tool_calls").and_then(|v| v.as_arr()).map(|arr| {
+        let tool_calls = m.get("tool_calls").and_then(|v| v.as_array()).map(|arr| {
             arr.iter()
                 .filter_map(|tc| {
                     let func = tc.get("function").unwrap_or(tc);
                     let name = func.get("name")?.as_str()?.to_string();
                     let arguments = match func.get("arguments") {
-                        Some(Json::Str(s)) => s.clone(),
-                        Some(v @ Json::Obj(_)) => v.to_string(),
+                        Some(Json::String(s)) => s.clone(),
+                        Some(v @ Json::Object(_)) => v.to_string(),
                         _ => "{}".into(),
                     };
                     let id = tc
@@ -493,6 +486,11 @@ pub(crate) fn parse_messages(body: &Json) -> Result<Vec<Message>, (u16, String)>
             reasoning_content,
             tool_calls,
             name,
+            #[cfg(feature = "hf-chat-template")]
+            tool_call_id: m
+                .get("tool_call_id")
+                .and_then(Json::as_str)
+                .map(str::to_owned),
         });
     }
     Ok(out)
@@ -548,6 +546,31 @@ mod tests {
 
     #[test]
 
+    fn api_integer_fields_do_not_pass_through_floats() {
+        let engine = tiny_engine();
+        let input = crate::json::parse(
+            r#"{"seed":18446744073709551615,"stop_token_ids":[1,2.1,4294967295,4294967296,true]}"#,
+        )
+        .unwrap();
+        let params = parse_params(&input, &engine).unwrap();
+        assert_eq!(params.seed, Some(u64::MAX));
+        assert_eq!(params.stop_tokens, [1, u32::MAX]);
+        for input in [
+            r#"{"seed":18446744073709551616}"#,
+            r#"{"max_tokens":1.0}"#,
+            r#"{"max_tokens":true}"#,
+        ] {
+            assert_eq!(
+                parse_params(&crate::json::parse(input).unwrap(), &engine)
+                    .err()
+                    .unwrap()
+                    .0,
+                400
+            );
+        }
+    }
+
+    #[test]
     fn parse_new_api_fields() {
         let engine = tiny_engine();
 
@@ -659,7 +682,7 @@ mod tests {
 
     fn parse_params_respects_model_thinking_default() {
         let small = Engine::new(
-            crate::model::Model::tiny(),
+            crate::model::tiny(),
             Tokenizer::tiny(),
             "small".into(),
             64,

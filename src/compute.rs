@@ -8,9 +8,10 @@ use std::{collections::HashMap, sync::Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
-    Scalar, // hand-written dot loops
-    Blas,   // matrixmultiply sgemm (SIMD; the kernel ndarray uses)
-    Gpu,    // candle (CUDA / Metal) when compiled with a gpu feature
+    Scalar,  // hand-written dot loops
+    Blas,    // matrixmultiply sgemm (SIMD; the kernel ndarray uses)
+    AutoCpu, // shape-specific CPU dispatch
+    Gpu,     // candle (CUDA / Metal) when compiled with a gpu feature
 }
 
 impl Backend {
@@ -18,6 +19,7 @@ impl Backend {
         match self {
             Backend::Scalar => "scalar",
             Backend::Blas => "cpu-blas (matrixmultiply sgemm)",
+            Backend::AutoCpu => "cpu-auto (shape dispatch)",
             Backend::Gpu => "gpu (candle)",
         }
     }
@@ -26,6 +28,7 @@ impl Backend {
 /// Global compute state: chosen backend + optional GPU device.
 struct Compute {
     backend: Backend,
+    cpu: CpuDispatch,
     #[cfg(feature = "gpu")]
     device: Option<candle_core::Device>,
 }
@@ -63,11 +66,12 @@ pub fn init(preference: &str, nthreads: usize) -> Backend {
                         Backend::Gpu
                     } else {
                         // No GPU: benchmark both CPU paths once for this machine.
-                        pick_fastest_cpu(nthreads)
+                        Backend::AutoCpu
                     }
                 }
                 _ => Backend::Blas,
             };
+            let cpu = if backend == Backend::AutoCpu { probe_cpu(nthreads) } else { CpuDispatch::default() };
             eprintln!(
                 "[compute] backend={}  (available: cpu-blas{} )",
                 backend.name(),
@@ -80,6 +84,7 @@ pub fn init(preference: &str, nthreads: usize) -> Backend {
             }
             Compute {
                 backend,
+                cpu,
                 #[cfg(feature = "gpu")]
                 device: gpu,
             }
@@ -87,6 +92,7 @@ pub fn init(preference: &str, nthreads: usize) -> Backend {
         .backend
 }
 
+#[cfg(feature = "gpu")]
 pub fn backend() -> Backend {
     COMPUTE.get().map(|c| c.backend).unwrap_or(Backend::Blas)
 }
@@ -97,85 +103,74 @@ pub fn device() -> Option<candle_core::Device> {
     COMPUTE.get().and_then(|c| c.device.clone())
 }
 
-/// Score the two CPU backends from the probe timings. Decode runs once per
-/// generated token while prefill runs once per request, so the GEMV timing is
-/// weighted 4x: a 4x GEMV win (observed on 12th-gen cores) must not be masked
-/// by a 2x prefill win, especially since f16/packed decode does not even use
-/// this backend — only f32 quantized linears and plain matrices do.
-fn pick_by_score(
-    gemv_scalar: f64,
-    gemv_blas: f64,
-    prefill_scalar: f64,
-    prefill_blas: f64,
-) -> Backend {
-    const DECODE_WEIGHT: f64 = 4.0;
-    let scalar = DECODE_WEIGHT * gemv_scalar + prefill_scalar;
-    let blas = DECODE_WEIGHT * gemv_blas + prefill_blas;
-    if blas < scalar {
-        Backend::Blas
-    } else {
-        Backend::Scalar
+/// Keep GEMV and GEMM decisions independent so neither workload masks a
+/// win for the other. The batched probe uses the engine's full prompt chunk.
+#[derive(Default)]
+struct CpuDispatch {
+    scalar_gemv: bool,
+    scalar_gemm: bool,
+}
+
+impl CpuDispatch {
+    fn backend(&self, rows: usize) -> Backend {
+        if if rows == 1 {
+            self.scalar_gemv
+        } else {
+            self.scalar_gemm
+        } {
+            Backend::Scalar
+        } else {
+            Backend::Blas
+        }
     }
 }
 
-/// Micro-benchmark a decode GEMV and a prefill-shaped matrix-matrix multiply
-/// to pick the faster CPU path on this machine. `nthreads` comes from the CLI
-/// so the probe measures the same configuration used for inference.
-fn pick_fastest_cpu(nthreads: usize) -> Backend {
-    let n = nthreads.max(1);
-    let reps = 3u32;
-
-    // Decode shape: one input row, large weight matrix (memory-bound GEMV).
-    let (m, k) = (4096usize, 1024usize);
-    let w: Vec<f32> = (0..m * k).map(|i| ((i % 97) as f32) * 0.01 - 0.5).collect();
-    let x: Vec<f32> = (0..k).map(|i| ((i % 13) as f32) * 0.1).collect();
-    let mut y = vec![0.0f32; m];
-    crate::tensor::matmul_t_scalar(&x, 1, k, &w, m, &mut y, n);
-    blas_matmul(&x, 1, k, &w, m, &mut y);
-
-    let t0 = std::time::Instant::now();
-    for _ in 0..reps {
-        crate::tensor::matmul_t_scalar(&x, 1, k, &w, m, &mut y, n);
-    }
-    let gemv_scalar = t0.elapsed().as_secs_f64() / reps as f64;
-    let t0 = std::time::Instant::now();
-    for _ in 0..reps {
-        blas_matmul(&x, 1, k, &w, m, &mut y);
-    }
-    let gemv_blas = t0.elapsed().as_secs_f64() / reps as f64;
-
-    // Prefill shape: a batch of input rows (compute-bound matrix-matrix).
-    let (rows, k2, out) = (32usize, 1024usize, 4096usize);
-    let wx: Vec<f32> = (0..out * k2)
-        .map(|i| ((i % 89) as f32) * 0.01 - 0.4)
+fn probe_cpu(nthreads: usize) -> CpuDispatch {
+    let (out, cols) = (4096, 1024);
+    let w: Vec<f32> = (0..out * cols)
+        .map(|i| (i % 97) as f32 * 0.01 - 0.5)
         .collect();
-    let xx: Vec<f32> = (0..rows * k2).map(|i| ((i % 19) as f32) * 0.05).collect();
-    let mut yy = vec![0.0f32; rows * out];
-    crate::tensor::matmul_t_scalar(&xx, rows, k2, &wx, out, &mut yy, n);
-    blas_matmul(&xx, rows, k2, &wx, out, &mut yy);
-
-    let t0 = std::time::Instant::now();
-    for _ in 0..reps {
-        crate::tensor::matmul_t_scalar(&xx, rows, k2, &wx, out, &mut yy, n);
+    let prefer_scalar = |rows| {
+        let x: Vec<f32> = (0..rows * cols).map(|i| (i % 19) as f32 * 0.05).collect();
+        let mut y = vec![0.0; rows * out];
+        let mut run = |scalar| {
+            let start = std::time::Instant::now();
+            if scalar {
+                scalar_matmul(&x, rows, cols, &w, out, &mut y, nthreads);
+            } else {
+                blas_matmul(&x, rows, cols, &w, out, &mut y);
+            }
+            std::hint::black_box(&y);
+            start.elapsed()
+        };
+        run(true);
+        run(false);
+        let mut scalar = [std::time::Duration::ZERO; 5];
+        let mut blas = scalar;
+        for i in 0..scalar.len() {
+            if i % 2 == 0 {
+                scalar[i] = run(true);
+                blas[i] = run(false);
+            } else {
+                blas[i] = run(false);
+                scalar[i] = run(true);
+            }
+        }
+        scalar.sort_unstable();
+        blas.sort_unstable();
+        let (s, b) = (scalar[2], blas[2]);
+        eprintln!(
+            "[compute] CPU probe rows={rows}: scalar={:.2}ms blas={:.2}ms -> {}",
+            s.as_secs_f64() * 1e3,
+            b.as_secs_f64() * 1e3,
+            if s <= b { "scalar" } else { "blas" }
+        );
+        s <= b
+    };
+    CpuDispatch {
+        scalar_gemv: prefer_scalar(1),
+        scalar_gemm: prefer_scalar(32),
     }
-    let prefill_scalar = t0.elapsed().as_secs_f64() / reps as f64;
-    let t0 = std::time::Instant::now();
-    for _ in 0..reps {
-        blas_matmul(&xx, rows, k2, &wx, out, &mut yy);
-    }
-    let prefill_blas = t0.elapsed().as_secs_f64() / reps as f64;
-
-    let chosen = pick_by_score(gemv_scalar, gemv_blas, prefill_scalar, prefill_blas);
-    eprintln!(
-        "[compute] CPU probe ({} threads): GEMV scalar={:.2}ms blas={:.2}ms | prefill scalar={:.2}ms blas={:.2}ms -> using {}",
-        n,
-        gemv_scalar * 1e3,
-        gemv_blas * 1e3,
-        prefill_scalar * 1e3,
-        prefill_blas * 1e3,
-        chosen.name()
-    );
-    chosen
 }
 
 #[cfg(not(feature = "gpu"))]
@@ -212,8 +207,13 @@ pub fn matmul_t(
     y: &mut [f32],
     nthreads: usize,
 ) {
-    let be = backend();
+    let be = match COMPUTE.get() {
+        Some(c) if c.backend == Backend::AutoCpu => c.cpu.backend(x_rows),
+        Some(c) => c.backend,
+        None => Backend::Blas,
+    };
     match be {
+        Backend::AutoCpu => unreachable!("resolved CPU backend"),
         Backend::Scalar => scalar_matmul(x, x_rows, x_cols, w, w_rows, y, nthreads),
         Backend::Blas => blas_matmul(x, x_rows, x_cols, w, w_rows, y),
         Backend::Gpu => {
@@ -236,8 +236,7 @@ fn scalar_matmul(
     y: &mut [f32],
     nthreads: usize,
 ) {
-    // Delegate to the existing implementation in tensor.rs via a helper that
-    // uses its own scoped-thread writer.
+    // The existing scalar implementation uses the shared worker pool.
     crate::tensor::matmul_t_scalar(x, x_rows, x_cols, w, w_rows, y, nthreads);
 }
 
@@ -380,19 +379,20 @@ mod tests {
     }
 
     #[test]
-    fn decode_is_weighted_more_than_prefill_when_picking_backend() {
-        // Measured on a 12th-gen Windows host (ms): scalar wins GEMV by ~4x,
-        // BLAS wins prefill by ~2.3x. Decode must win this trade-off.
-        assert_eq!(
-            pick_by_score(0.53e-3, 2.17e-3, 8.76e-3, 3.86e-3),
-            Backend::Scalar
-        );
-        // If one backend wins both shapes there is no trade-off.
-        assert_eq!(
-            pick_by_score(1.0e-3, 3.0e-3, 2.0e-3, 5.0e-3),
-            Backend::Scalar
-        );
-        assert_eq!(pick_by_score(3.0e-3, 1.0e-3, 9.0e-3, 2.0e-3), Backend::Blas);
+    fn cpu_dispatch_selects_each_shape_independently() {
+        let hybrid = CpuDispatch {
+            scalar_gemv: true,
+            scalar_gemm: false,
+        };
+        assert_eq!(hybrid.backend(1), Backend::Scalar);
+        assert_eq!(hybrid.backend(2), Backend::Blas);
+        assert_eq!(hybrid.backend(32), Backend::Blas);
+        let inverse = CpuDispatch {
+            scalar_gemv: false,
+            scalar_gemm: true,
+        };
+        assert_eq!(inverse.backend(1), Backend::Blas);
+        assert_eq!(inverse.backend(32), Backend::Scalar);
     }
 
     #[test]

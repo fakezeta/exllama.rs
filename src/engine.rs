@@ -3,10 +3,10 @@
 //! exclusive leases; `api.rs` dispatches requests, `gpu.rs` mirrors the
 //! sampler for device-resident decoding.
 
-use crate::chat::{apply_chat_template, tools_system_prompt, Message};
+use crate::chat::{ChatFormat, Message, ReasoningTokens};
 #[cfg(feature = "gpu")]
-use crate::gpu::SampleSpec;
-use crate::model::Model;
+use crate::model::SampleSpec;
+use crate::model::{Decoder, Model, Snapshot};
 use crate::params::{apply_response_format_chat, apply_response_format_text, Params};
 use crate::rng::Rng;
 use crate::tokenizer::Tokenizer;
@@ -57,15 +57,16 @@ pub struct GenResult {
 /// Post-prefill state that can be restored for every choice when `n > 1`,
 /// avoiding an O(n) repetition of the prompt forward pass.
 pub(crate) struct PrefillState {
-    model: crate::model::ModelState,
+    model: Snapshot,
     logits: Vec<f32>,
     prompt_tokens: usize,
 }
 
-/// Qwen3.5 added-token ids used as reasoning delimiters.
-const TOK_THINK_START: u32 = 248068;
-
-const TOK_THINK_END: u32 = 248069;
+/// Render and tokenize chat once, before prefill or opening an SSE stream.
+pub(crate) struct PreparedChat {
+    pub(crate) ids: Vec<u32>,
+    start_in_reasoning: bool,
+}
 
 /// Emit the longest valid UTF-8 prefix of `pending`, buffering the rest.
 fn flush_utf8(pending: &mut Vec<u8>, target: &mut String) -> String {
@@ -95,7 +96,7 @@ static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 ///   3. Track `<think>` / `</think>` and flush buffered text to the stream
 ///      that was active when that text was generated.
 struct OutputRouter {
-    split_reasoning: bool,
+    delimiters: Option<ReasoningTokens>,
     in_reasoning: bool,
     stops: Vec<String>,
     max_stop_len: usize,
@@ -110,7 +111,11 @@ struct OutputRouter {
 }
 
 impl OutputRouter {
-    fn new(split_reasoning: bool, start_in_reasoning: bool, stops: Vec<String>) -> Self {
+    fn new(
+        delimiters: Option<ReasoningTokens>,
+        start_in_reasoning: bool,
+        stops: Vec<String>,
+    ) -> Self {
         // Longest first: `stop: ["OP", "STOP"]` must strip the whole "STOP",
         // not leave "ST" because the shorter suffix happened to be listed
         // first. Tie order does not matter.
@@ -118,8 +123,8 @@ impl OutputRouter {
         stops.sort_by_key(|s| std::cmp::Reverse(s.len()));
         let max_stop_len = stops.iter().map(|s| s.len()).max().unwrap_or(0);
         OutputRouter {
-            split_reasoning,
-            in_reasoning: split_reasoning && start_in_reasoning,
+            delimiters,
+            in_reasoning: delimiters.is_some() && start_in_reasoning,
             stops,
             max_stop_len,
             bytes: Vec::new(),
@@ -131,7 +136,8 @@ impl OutputRouter {
     }
 
     fn is_delimiter(&self, tok: u32) -> bool {
-        self.split_reasoning && (tok == TOK_THINK_START || tok == TOK_THINK_END)
+        self.delimiters
+            .is_some_and(|d| tok == d.start || tok == d.end)
     }
 
     /// Switch stream after a reasoning delimiter. Text buffered for the old
@@ -160,7 +166,7 @@ impl OutputRouter {
                 stopped = true;
             }
         }
-        self.in_reasoning = tok == TOK_THINK_START;
+        self.in_reasoning = self.delimiters.is_some_and(|d| tok == d.start);
         stopped
     }
 
@@ -352,6 +358,11 @@ pub struct Engine {
     available: Mutex<Vec<usize>>,
     ready: Condvar,
     tokenizer: Tokenizer,
+    eos_token_ids: Vec<u32>,
+    chat_format: Option<ChatFormat>,
+    #[cfg(feature = "hf-chat-template")]
+    checkpoint_template: Option<crate::chat_template::CheckpointTemplate>,
+    reasoning_tokens: Option<ReasoningTokens>,
     pub model_name: String,
     pub default_max_tokens: usize,
     /// Model-size-aware default for chat requests that omit `enable_thinking`.
@@ -390,6 +401,15 @@ impl Engine {
         instances: usize,
     ) -> Self {
         let instances = instances.max(1);
+        let chat_format = model.chat_format();
+        let reasoning_tokens = chat_format.and_then(|format| format.reasoning_tokens(&tokenizer));
+        let mut eos_token_ids = model.eos_token_ids().to_vec();
+        if eos_token_ids.is_empty() {
+            eos_token_ids.extend_from_slice(tokenizer.eos_ids());
+        }
+        eos_token_ids.extend_from_slice(tokenizer.extra_eos_ids());
+        eos_token_ids.sort_unstable();
+        eos_token_ids.dedup();
         let mut models = Vec::with_capacity(instances);
         models.push(Mutex::new(model));
         for _ in 1..instances {
@@ -401,6 +421,11 @@ impl Engine {
             available: Mutex::new((0..instances).collect()),
             ready: Condvar::new(),
             tokenizer,
+            eos_token_ids,
+            chat_format,
+            #[cfg(feature = "hf-chat-template")]
+            checkpoint_template: None,
+            reasoning_tokens,
             model_name,
             default_max_tokens,
             default_enable_thinking,
@@ -445,15 +470,27 @@ impl Engine {
         prompt_ids: &[u32],
         deadline: Option<Instant>,
     ) -> Result<PrefillState, String> {
+        let mut model = self.acquire_model();
+        let (logits, _) = Self::prefill(&mut **model, prompt_ids, deadline)?;
+        Ok(PrefillState {
+            model: model.snapshot(),
+            logits,
+            prompt_tokens: prompt_ids.len(),
+        })
+    }
+
+    fn prefill(
+        model: &mut dyn Decoder,
+        prompt_ids: &[u32],
+        deadline: Option<Instant>,
+    ) -> Result<(Vec<f32>, f64), String> {
         if prompt_ids.is_empty() {
             return Err("empty prompt: no tokens to generate from".into());
         }
-        let mut model = self.acquire_model();
         model.reset();
         const PROMPT_BATCH: usize = 32;
         let prompt_start = std::time::Instant::now();
         let mut logits = Vec::new();
-        let device = model.device_sampling_available();
         let mut processed = 0usize;
         let total_chunks = prompt_ids.len().div_ceil(PROMPT_BATCH);
         for (ci, chunk) in prompt_ids.chunks(PROMPT_BATCH).enumerate() {
@@ -463,15 +500,9 @@ impl Engine {
                 return Err("deadline exceeded during prefill".into());
             }
             let is_last = ci + 1 == total_chunks;
-            // On the device path the logits stay on device for sampling; the
-            // post-prefill GpuSnapshot carries them into each `n` choice.
-            if device {
-                model.forward_device(chunk, is_last)?;
-                if is_last {
-                    model.synchronize_device()?;
-                }
-            } else {
-                logits = model.forward_prefill(chunk, is_last)?;
+            logits = model.advance(chunk, is_last)?;
+            if is_last {
+                model.synchronize()?;
             }
             processed += chunk.len();
             let secs = prompt_start.elapsed().as_secs_f64().max(1e-6);
@@ -482,16 +513,11 @@ impl Engine {
                 processed as f64 / secs
             );
         }
-        Ok(PrefillState {
-            model: model.snapshot(),
-            logits,
-            prompt_tokens: prompt_ids.len(),
-        })
+        Ok((logits, prompt_start.elapsed().as_secs_f64().max(1e-6)))
     }
 
     /// Shared generation core. `prompt_ids` is the already-tokenized prompt.
-    /// `split_reasoning` enables Qwen3.5 `<think>`/`</think>` splitting; when
-    /// false all decoded text is treated as content (raw completions).
+    /// With no reasoning delimiters all decoded text is treated as content.
     /// `on_token` receives (chunk, is_reasoning) and returns false when the
     /// client has gone away, which aborts generation promptly.
     #[cfg(test)]
@@ -507,9 +533,13 @@ impl Engine {
         F: FnMut(&str, bool) -> bool,
     {
         self.generate_inner(
-            prompt_ids,
+            &prompt_ids,
             params,
-            split_reasoning,
+            if split_reasoning {
+                self.reasoning_tokens
+            } else {
+                None
+            },
             start_in_reasoning,
             None,
             on_token,
@@ -520,9 +550,9 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn generate_inner<F, G>(
         &self,
-        prompt_ids: Vec<u32>,
+        prompt_ids: &[u32],
         params: &Params,
-        split_reasoning: bool,
+        delimiters: Option<ReasoningTokens>,
         start_in_reasoning: bool,
         prefill: Option<&PrefillState>,
         mut on_token: F,
@@ -545,7 +575,10 @@ impl Engine {
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(MAX_GENERATION_SECONDS));
 
         let mut model = self.acquire_model();
-        let device_sampling = model.device_sampling_available();
+        #[cfg(feature = "gpu")]
+        let device_sampling = model.samples_on_device();
+        #[cfg(not(feature = "gpu"))]
+        let device_sampling = false;
         // A supplied PrefillState lets `n > 1` choices share one prompt pass:
         // restore the post-prefill KV/DeltaNet state and the final logits.
         // Track prefill and decode time separately so callers (and benchmarks)
@@ -553,47 +586,12 @@ impl Engine {
         // tokens by the total request time, which includes the prompt pass.
         let (prompt_tokens, prefill_secs, mut logits) = match prefill {
             Some(ps) => {
-                model.restore(&ps.model);
+                model.restore(&ps.model)?;
                 (ps.prompt_tokens, 0.0, ps.logits.clone())
             }
             None => {
-                if prompt_ids.is_empty() {
-                    return Err("empty prompt: no tokens to generate from".into());
-                }
-                model.reset();
-                // Prompt prefill in batches so we can report progress + tok/s.
-                const PROMPT_BATCH: usize = 32;
-                let prompt_start = std::time::Instant::now();
-                let mut logits = Vec::new();
-                let mut processed = 0usize;
-                let total_chunks = prompt_ids.len().div_ceil(PROMPT_BATCH);
-                for (ci, chunk) in prompt_ids.chunks(PROMPT_BATCH).enumerate() {
-                    if Instant::now() >= deadline {
-                        return Err("deadline exceeded during prefill".into());
-                    }
-                    let is_last = ci + 1 == total_chunks;
-                    if device_sampling {
-                        model.forward_device(chunk, is_last)?;
-                        if is_last {
-                            model.synchronize_device()?;
-                        }
-                    } else {
-                        logits = model.forward_prefill(chunk, is_last)?;
-                    }
-                    processed += chunk.len();
-                    let secs = prompt_start.elapsed().as_secs_f64().max(1e-6);
-                    eprintln!(
-                        "[prompt] {}/{} tokens  ({:.1} tok/s)",
-                        processed,
-                        prompt_ids.len(),
-                        processed as f64 / secs
-                    );
-                }
-                (
-                    prompt_ids.len(),
-                    prompt_start.elapsed().as_secs_f64().max(1e-6),
-                    logits,
-                )
+                let (logits, seconds) = Self::prefill(&mut **model, prompt_ids, Some(deadline))?;
+                (prompt_ids.len(), seconds, logits)
             }
         };
         // Clamp the generation budget to the room left in the KV cache.
@@ -622,8 +620,9 @@ impl Engine {
         let mut rng = Rng::new(params.seed.unwrap_or_else(default_seed));
         let mut completion: Vec<u32> = Vec::with_capacity(max_tokens);
         let mut logprobs: Vec<TokenLogprob> = Vec::new();
-        let mut router =
-            OutputRouter::new(split_reasoning, start_in_reasoning, params.stop.clone());
+        let mut router = OutputRouter::new(delimiters, start_in_reasoning, params.stop.clone());
+        let mut decoder = self.tokenizer.stream();
+        let mut output_stopped = false;
         let mut finish = String::from("length");
 
         #[cfg(feature = "gpu")]
@@ -732,7 +731,7 @@ impl Engine {
                     }),
                 )
             };
-            if is_stop_token(tok, &self.tokenizer) || params.stop_tokens.contains(&tok) {
+            if self.eos_token_ids.contains(&tok) || params.stop_tokens.contains(&tok) {
                 finish = "stop".into();
                 break;
             }
@@ -742,12 +741,11 @@ impl Engine {
             // forward() would desync the KV cache / recurrent state / position
             // from the token sequence the model itself generated.
             if router.is_delimiter(tok) {
-                if device_sampling {
-                    model.forward_device(&[tok], true)?;
-                } else {
-                    logits = model.forward(&[tok])?;
-                }
-                if router.toggle(tok, &mut on_token) {
+                logits = model.advance(&[tok], true)?;
+                if router.push(&decoder.flush()?, &mut on_token)
+                    || router.toggle(tok, &mut on_token)
+                {
+                    output_stopped = true;
                     finish = "stop".into();
                     break;
                 }
@@ -760,11 +758,7 @@ impl Engine {
 
             // Decode bytes are assembled into complete UTF-8 characters, then
             // routed through the stop-string tail buffer before streaming.
-            let stopped = if !self.tokenizer.is_special(tok) {
-                router.push(&self.tokenizer.decode_token_bytes(tok), &mut on_token)
-            } else {
-                false
-            };
+            let stopped = router.push(&decoder.push(tok)?, &mut on_token);
             // Emit the logprob delta *after* this token's content delta. The
             // old order put logprobs before content, which is not how OpenAI
             // chunks a token's output position.
@@ -774,14 +768,11 @@ impl Engine {
                 }
             }
             if stopped {
+                output_stopped = true;
                 finish = "stop".into();
                 break;
             }
-            if device_sampling {
-                model.forward_device(&[tok], true)?;
-            } else {
-                logits = model.forward(&[tok])?;
-            }
+            logits = model.advance(&[tok], true)?;
 
             // Report decode progress every DECODE_BATCH generated tokens.
             let generated = step + 1;
@@ -796,7 +787,10 @@ impl Engine {
         }
         let decode_secs = decode_start.elapsed().as_secs_f64().max(1e-6);
 
-        // Emit the withheld tail and any trailing UTF-8 bytes.
+        // Emit the withheld tail and any trailing decoder bytes.
+        if !output_stopped && router.push(&decoder.flush()?, &mut on_token) {
+            finish = "stop".into();
+        }
         router.finish(&mut on_token);
 
         let result = GenResult {
@@ -850,45 +844,76 @@ impl Engine {
         self.run_chat_inner_with_prefill(messages, params, None, on_token, on_logprob)
     }
 
-    /// Prefill once for a chat request so several choices can share it.
-    pub fn prepare_chat_prefill(
+    #[cfg(test)]
+    fn prepare_chat_prefill(
         &self,
         messages: &[Message],
         params: &Params,
     ) -> Result<PrefillState, String> {
-        let prompt = self.render_chat_prompt(messages, params);
-        let ids = self.tokenizer.encode(&prompt);
-        self.prepare_prefill(&ids, params.deadline)
+        let prompt = self.prepare_chat_prompt(messages, params)?;
+        self.prepare_prefill(&prompt.ids, params.deadline)
     }
 
-    fn render_chat_prompt(&self, messages: &[Message], params: &Params) -> String {
-        // With `tools`, Qwen3.5 injects a tool-definition preamble into the
-        // system turn (merged with any user-supplied system message).
-        let mut rendered: Vec<Message> =
-            apply_response_format_chat(messages, params.response_format);
-        if let Some(tools) = &params.tools {
-            let mut sys = tools_system_prompt(tools);
-            if rendered.first().is_some_and(|m| m.role == "system") {
-                let user_sys = rendered[0].content.trim();
-                if !user_sys.is_empty() {
-                    sys.push_str("\n\n");
-                    sys.push_str(user_sys);
-                }
-                rendered.remove(0);
-            }
-            rendered.insert(
-                0,
-                Message {
-                    role: "system".into(),
-                    content: sys,
-                    ..Default::default()
-                },
-            );
+    #[cfg(feature = "hf-chat-template")]
+    pub(crate) fn with_chat_template(
+        mut self,
+        template: crate::chat_template::CheckpointTemplate,
+    ) -> Self {
+        self.checkpoint_template = Some(template);
+        self
+    }
+
+    pub(crate) fn supports_chat(&self) -> bool {
+        #[cfg(feature = "hf-chat-template")]
+        if self.checkpoint_template.is_some() {
+            return true;
         }
-        apply_chat_template(&rendered, true, params.enable_thinking)
+        self.chat_format.is_some()
     }
 
-    pub fn run_chat_inner_with_prefill<F, G>(
+    pub(crate) fn supports_tools(&self) -> bool {
+        // A prompt template does not implement a generated tool-call protocol.
+        matches!(self.chat_format, Some(ChatFormat::Qwen35))
+    }
+
+    pub(crate) fn prepare_chat_prompt(
+        &self,
+        messages: &[Message],
+        params: &Params,
+    ) -> Result<PreparedChat, String> {
+        if !self.supports_tools()
+            && (params.tools.is_some()
+                || messages.iter().any(|m| {
+                    m.role == "tool" || m.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty())
+                }))
+        {
+            return Err("model does not support tool calls".into());
+        }
+        let messages = apply_response_format_chat(messages, params.response_format);
+        #[cfg(feature = "hf-chat-template")]
+        if let Some(template) = &self.checkpoint_template {
+            let prompt =
+                template.render(messages, params.tools.as_ref(), params.enable_thinking)?;
+            return Ok(PreparedChat {
+                // The checkpoint template, not enable_thinking alone, decides
+                // whether the generation prefix opened a reasoning segment.
+                start_in_reasoning: self.reasoning_tokens.is_some()
+                    && prompt.trim_end().ends_with("<think>"),
+                ids: self.tokenizer.encode(&prompt)?,
+            });
+        }
+        let format = self
+            .chat_format
+            .ok_or("model does not support chat completions")?;
+        let prompt = format.render(messages, params.tools.as_ref(), params.enable_thinking);
+        Ok(PreparedChat {
+            ids: self.tokenizer.encode(&prompt)?,
+            start_in_reasoning: params.enable_thinking,
+        })
+    }
+
+    #[cfg(test)]
+    fn run_chat_inner_with_prefill<F, G>(
         &self,
         messages: &[Message],
         params: &Params,
@@ -900,13 +925,27 @@ impl Engine {
         F: FnMut(&str, bool) -> bool,
         G: FnMut(&TokenLogprob),
     {
-        let prompt = self.render_chat_prompt(messages, params);
-        let prompt_ids = self.tokenizer.encode(&prompt);
+        let prompt = self.prepare_chat_prompt(messages, params)?;
+        self.run_prepared_chat(&prompt, params, prefill, on_token, on_logprob)
+    }
+
+    pub(crate) fn run_prepared_chat<F, G>(
+        &self,
+        prompt: &PreparedChat,
+        params: &Params,
+        prefill: Option<&PrefillState>,
+        on_token: F,
+        on_logprob: G,
+    ) -> Result<GenResult, String>
+    where
+        F: FnMut(&str, bool) -> bool,
+        G: FnMut(&TokenLogprob),
+    {
         self.generate_inner(
-            prompt_ids,
+            &prompt.ids,
             params,
-            true,
-            params.enable_thinking,
+            self.reasoning_tokens,
+            prompt.start_in_reasoning,
             prefill,
             on_token,
             on_logprob,
@@ -920,7 +959,7 @@ impl Engine {
         params: &Params,
     ) -> Result<PrefillState, String> {
         let prompt = apply_response_format_text(prompt, params.response_format);
-        let ids = self.tokenizer.encode(&prompt);
+        let ids = self.tokenizer.encode(&prompt)?;
         self.prepare_prefill(&ids, params.deadline)
     }
 
@@ -937,15 +976,17 @@ impl Engine {
         G: FnMut(&TokenLogprob),
     {
         let prompt = apply_response_format_text(prompt, params.response_format);
-        let prompt_ids = self.tokenizer.encode(&prompt);
+        let prompt_ids = self.tokenizer.encode(&prompt)?;
         self.generate_inner(
-            prompt_ids, params, false, false, prefill, on_token, on_logprob,
+            &prompt_ids,
+            params,
+            None,
+            false,
+            prefill,
+            on_token,
+            on_logprob,
         )
     }
-}
-
-fn is_stop_token(tok: u32, tokz: &Tokenizer) -> bool {
-    tokz.eos_id().map(|e| tok == e).unwrap_or(false)
 }
 
 /// Repetition penalty + temperature + top-k + top-p sampling.
@@ -1196,10 +1237,86 @@ pub(crate) fn gen_id(prefix: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    const TOK_THINK_START: u32 = 248068;
+    const TOK_THINK_END: u32 = 248069;
+    const TEST_REASONING: ReasoningTokens = ReasoningTokens {
+        start: TOK_THINK_START,
+        end: TOK_THINK_END,
+    };
     use super::*;
     use crate::params::ResponseFormat;
     use crate::testutil::tiny_engine;
     use std::sync::Arc;
+
+    #[test]
+    fn completion_only_decoder_restores_prefill_in_another_instance() {
+        #[derive(Default)]
+        struct Scripted(usize);
+
+        impl crate::model::Decoder for Scripted {
+            fn spawn(&self) -> Model {
+                Box::new(Self::default())
+            }
+            fn context_size(&self) -> usize {
+                64
+            }
+            fn reset(&mut self) {
+                self.0 = 0;
+            }
+            fn snapshot(&self) -> Snapshot {
+                Box::new(self.0)
+            }
+            fn restore(&mut self, snapshot: &Snapshot) -> Result<(), String> {
+                self.0 = *snapshot.downcast_ref::<usize>().ok_or("invalid snapshot")?;
+                Ok(())
+            }
+            fn advance(&mut self, ids: &[u32], need_logits: bool) -> Result<Vec<f32>, String> {
+                self.0 += ids.len();
+                if !need_logits {
+                    return Ok(Vec::new());
+                }
+                let mut logits = vec![0.0; 261];
+                logits[if self.0 == 33 { b'x' } else { b'y' } as usize] = 1.0;
+                Ok(logits)
+            }
+            fn eos_token_ids(&self) -> &[u32] {
+                &[b'z' as u32, b'y' as u32]
+            }
+        }
+
+        let engine = Engine::new_with_instances(
+            Box::new(Scripted::default()),
+            Tokenizer::tiny(),
+            "scripted".into(),
+            8,
+            false,
+            2,
+        );
+        let params = Params {
+            temperature: 0.0,
+            ..Default::default()
+        };
+        assert!(!engine.supports_chat());
+        assert!(engine.prepare_chat_prefill(&[], &params).is_err());
+        let prompt = "a".repeat(33);
+        let prefill = engine.prepare_completion_prefill(&prompt, &params).unwrap();
+        // Hold the most recently returned instance (the one that ran prefill).
+        let _held = engine.acquire_model();
+        for _ in 0..2 {
+            let result = engine
+                .run_completion_inner_with_prefill(
+                    &prompt,
+                    &params,
+                    Some(&prefill),
+                    |_, _| true,
+                    |_| {},
+                )
+                .unwrap();
+            assert_eq!(result.text, "x");
+            assert_eq!(result.prompt_tokens, 33);
+            assert_eq!(result.finish_reason, "stop");
+        }
+    }
 
     #[test]
 
@@ -1233,7 +1350,7 @@ mod tests {
 
     fn generation_is_clamped_to_remaining_context() {
         let engine = Engine::new(
-            crate::model::Model::tiny(),
+            crate::model::tiny(),
             Tokenizer::tiny(),
             "tiny-model".into(),
             64,
@@ -1420,7 +1537,7 @@ mod tests {
 
     fn multiple_instances_serve_concurrent_requests() {
         let engine = Arc::new(Engine::new_with_instances(
-            crate::model::Model::tiny(),
+            crate::model::tiny(),
             Tokenizer::tiny(),
             "tiny-model".into(),
             8,
@@ -1494,7 +1611,7 @@ mod tests {
     fn prefill_honours_request_deadline() {
         let engine = tiny_engine();
 
-        let ids = engine.tokenizer.encode("hello");
+        let ids = engine.tokenizer.encode("hello").unwrap();
 
         let err = engine
             .prepare_prefill(&ids, Some(Instant::now()))
@@ -1626,7 +1743,7 @@ mod tests {
     #[test]
 
     fn router_delimiters_toggle_streams_and_flush_before_switch() {
-        let mut r = OutputRouter::new(true, true, vec![]);
+        let mut r = OutputRouter::new(Some(TEST_REASONING), true, vec![]);
 
         let mut emitted: Vec<(String, bool)> = Vec::new();
 
@@ -1680,7 +1797,7 @@ mod tests {
     #[test]
 
     fn router_multibyte_char_does_not_cross_stream_switch() {
-        let mut r = OutputRouter::new(true, false, vec![]);
+        let mut r = OutputRouter::new(Some(TEST_REASONING), false, vec![]);
 
         let mut emitted: Vec<(String, bool)> = Vec::new();
 
@@ -1722,7 +1839,7 @@ mod tests {
     #[test]
 
     fn router_strips_stop_string_before_streaming() {
-        let mut r = OutputRouter::new(false, false, vec!["STOP".into()]);
+        let mut r = OutputRouter::new(None, false, vec!["STOP".into()]);
 
         let mut emitted: Vec<String> = Vec::new();
 
@@ -1754,7 +1871,7 @@ mod tests {
     #[test]
 
     fn router_strips_overlapping_stop_strings() {
-        let mut r = OutputRouter::new(false, false, vec!["STOP".into(), "OP".into()]);
+        let mut r = OutputRouter::new(None, false, vec!["STOP".into(), "OP".into()]);
 
         let mut emitted = String::new();
 
@@ -1780,7 +1897,7 @@ mod tests {
 
         // order used to leave "ST" in the answer.
 
-        let mut r = OutputRouter::new(false, false, vec!["OP".into(), "STOP".into()]);
+        let mut r = OutputRouter::new(None, false, vec!["OP".into(), "STOP".into()]);
 
         let mut emitted = String::new();
 
@@ -1802,7 +1919,7 @@ mod tests {
     #[test]
 
     fn router_applies_stop_strings_inside_reasoning() {
-        let mut r = OutputRouter::new(true, true, vec!["HALT".into()]);
+        let mut r = OutputRouter::new(Some(TEST_REASONING), true, vec!["HALT".into()]);
 
         let mut emitted: Vec<(String, bool)> = Vec::new();
 
@@ -2187,7 +2304,7 @@ mod tests {
             backend.name()
         );
 
-        let model = crate::model::Model::load(
+        let model = crate::model::load(
             &dir,
             4096,
             threads,
@@ -2200,7 +2317,7 @@ mod tests {
 
         let tokenizer = Tokenizer::load(&tok_path.to_string_lossy()).unwrap();
 
-        let engine = Engine::new(model, tokenizer, "bench".into(), 32, true);
+        let engine = Engine::new(model.decoder, tokenizer, "bench".into(), 32, true);
 
         let params = Params {
             temperature: 0.0,
@@ -2296,7 +2413,7 @@ mod tests {
             backend.name()
         );
 
-        let model = crate::model::Model::load(
+        let model = crate::model::load(
             &dir,
             4096,
             threads,
@@ -2309,7 +2426,7 @@ mod tests {
 
         let tokenizer = Tokenizer::load(&tok_path.to_string_lossy()).unwrap();
 
-        let engine = Engine::new(model, tokenizer, "bench".into(), 32, false);
+        let engine = Engine::new(model.decoder, tokenizer, "bench".into(), 32, false);
 
         let params = Params {
             temperature: 0.0,
@@ -2398,7 +2515,7 @@ mod tests {
             backend.name()
         );
 
-        let model = crate::model::Model::load(
+        let model = crate::model::load(
             &dir,
             4096,
             threads,
@@ -2410,7 +2527,7 @@ mod tests {
         let tokenizer = Tokenizer::load(&tok_path.to_string_lossy()).unwrap();
 
         let engine = std::sync::Arc::new(Engine::new_with_instances(
-            model,
+            model.decoder,
             tokenizer,
             "bench".into(),
             32,

@@ -29,7 +29,7 @@ fn extract_pre_tokenizer(json: &Json) -> Result<PreTokenizerSpec, String> {
         let subs = pt
             .get("pre_tokenizers")
             .or_else(|| pt.get("pretokenizers"))
-            .and_then(|v| v.as_arr())
+            .and_then(|v| v.as_array())
             .ok_or("pre_tokenizer Sequence has no sub-pre-tokenizers")?;
         subs.iter()
             .find(|s| s.get("type").and_then(|v| v.as_str()) == Some("Split"))
@@ -141,10 +141,10 @@ impl Tokenizer {
 
         // Vocab.
         let mut vocab: HashMap<String, u32> = HashMap::new();
-        if let Some(v) = model.get("vocab").and_then(|v| v.as_obj()) {
+        if let Some(v) = model.get("vocab").and_then(|v| v.as_object()) {
             for (k, val) in v {
-                if let Some(id) = val.as_i64() {
-                    vocab.insert(k.clone(), id as u32);
+                if let Some(id) = val.as_u64().and_then(|id| u32::try_from(id).ok()) {
+                    vocab.insert(k.clone(), id);
                 }
             }
         }
@@ -154,9 +154,9 @@ impl Tokenizer {
         // (["Ġ", "Ġ"]). Handle both. Byte-level tokens never contain a literal
         // ASCII space (byte 0x20 maps to U+0120), so split_once is unambiguous.
         let mut merge_rank: HashMap<String, usize> = HashMap::new();
-        if let Some(m) = model.get("merges").and_then(|v| v.as_arr()) {
+        if let Some(m) = model.get("merges").and_then(|v| v.as_array()) {
             for (rank, pair) in m.iter().enumerate() {
-                let parsed = if let Some(arr) = pair.as_arr() {
+                let parsed = if let Some(arr) = pair.as_array() {
                     match (
                         arr.first().and_then(|v| v.as_str()),
                         arr.get(1).and_then(|v| v.as_str()),
@@ -180,7 +180,7 @@ impl Tokenizer {
         // explicit `byte_encoder` field (it is derivable), so fall back to
         // the standard GPT-2 byte-level mapping.
         let (mut byte_encoder, mut byte_decoder) = build_byte_level_map();
-        if let Some(be) = model.get("byte_encoder").and_then(|v| v.as_obj()) {
+        if let Some(be) = model.get("byte_encoder").and_then(|v| v.as_object()) {
             let mut enc: HashMap<u8, char> = HashMap::new();
             for (k, val) in be {
                 if let Ok(byte) = k.parse::<u8>() {
@@ -200,11 +200,14 @@ impl Tokenizer {
         // Added (special) tokens.
         let mut special_ids: HashSet<u32> = HashSet::new();
         let mut added_tokens: Vec<(String, u32)> = Vec::new();
-        if let Some(arr) = json.get("added_tokens").and_then(|v| v.as_arr()) {
+        if let Some(arr) = json.get("added_tokens").and_then(|v| v.as_array()) {
             for t in arr {
-                let id = match t.get("id").and_then(|v| v.as_i64()) {
-                    Some(i) => i as u32,
-                    None => continue,
+                let Some(id) = t
+                    .get("id")
+                    .and_then(Json::as_u64)
+                    .and_then(|id| u32::try_from(id).ok())
+                else {
+                    continue;
                 };
                 let content = match t.get("content").and_then(|v| v.as_str()) {
                     Some(s) => s.to_string(),
@@ -224,7 +227,8 @@ impl Tokenizer {
             let cfg_path = parent.join("tokenizer_config.json");
             if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
                 if let Ok(cfg) = crate::json::parse(&raw) {
-                    if let Some(decoder) = cfg.get("added_tokens_decoder").and_then(|v| v.as_obj())
+                    if let Some(decoder) =
+                        cfg.get("added_tokens_decoder").and_then(|v| v.as_object())
                     {
                         for (id_str, entry) in decoder {
                             let Ok(id) = id_str.parse::<u32>() else {
@@ -312,14 +316,12 @@ impl Tokenizer {
         self.vocab_size
     }
 
-    pub fn eos_id(&self) -> Option<u32> {
-        self.eos_id
+    pub(super) fn eos_ids(&self) -> &[u32] {
+        self.eos_id.as_slice()
     }
 
-    /// Override the EOS id from `config.json` (`eos_token_id`), which is more
-    /// authoritative than the tokenizer's fallback for raw completions.
-    pub fn set_eos_id(&mut self, id: u32) {
-        self.eos_id = Some(id);
+    pub(crate) fn token_id(&self, token: &str) -> Option<u32> {
+        self.vocab.get(token).copied()
     }
 
     pub fn is_special(&self, id: u32) -> bool {

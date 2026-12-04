@@ -1,6 +1,6 @@
 //! Device-resident Qwen3.5 decoder (built only with a `gpu` feature).
 //!
-//! This is a *separate* forward path from the CPU one in `model.rs`. All
+//! This is a separate forward path from the CPU one in `model/qwen35.rs`. All
 //! weights, activations and recurrent state stay on the device for the whole
 //! request; the only host transfers are the input token ids (at load time the
 //! weights are uploaded once) and the final logits, copied back once per
@@ -17,8 +17,8 @@ use candle_core::scalar::Scalar;
 use candle_core::{DType, Device, Tensor};
 use half::{f16, slice::HalfBitsSliceExt};
 
-use crate::exl3::{Checkpoint, Codebook, LoadMode, LoadedWeight, PackedLayout};
-use crate::model::ModelConfig;
+use crate::exl3::{Checkpoint, Codebook, LoadMode, LoadedWeight, PackedLayout, WeightSelection};
+use crate::model::{qwen35::Qwen35Config, DeviceSample, SampleSpec};
 
 trait CandleExt<T> {
     fn ce(self) -> Result<T, String>;
@@ -123,7 +123,9 @@ impl GpuWeights {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build(
         checkpoint: &Checkpoint,
-        config: &ModelConfig,
+        selection: &WeightSelection<'_>,
+        prefix: &str,
+        config: &Qwen35Config,
         context_size: usize,
         rope_cos: &[f32],
         rope_sin: &[f32],
@@ -146,7 +148,7 @@ impl GpuWeights {
         } else {
             LoadMode::Packed
         };
-        checkpoint.stream_weights(mode, |name, weight| {
+        checkpoint.stream_weights(selection, mode, |name, weight| {
             match weight {
                 LoadedWeight::Matrix(m) => {
                     let vals: Vec<f16> = m.data.iter().map(|&v| f16::from_f32(v)).collect();
@@ -250,7 +252,7 @@ impl GpuWeights {
         );
         Ok(Arc::new(Self {
             device: device.clone(),
-            prefix: checkpoint.prefix.to_string(),
+            prefix: prefix.to_owned(),
             cfg: GpuCfg {
                 num_layers: config.num_layers,
                 hidden_size: config.hidden_size,
@@ -1767,31 +1769,6 @@ impl GpuRunner {
         }
         Ok(Some(logits))
     }
-}
-
-/// Sampling parameters mirrored from `params::Params` for the device path.
-#[derive(Clone, Debug)]
-pub(crate) struct SampleSpec {
-    pub temperature: f32,
-    pub top_p: f32,
-    pub top_k: usize,
-    pub repetition_penalty: f32,
-    pub presence_penalty: f32,
-    pub frequency_penalty: f32,
-    pub logit_bias: Vec<(u32, f32)>,
-    /// How many top logprobs to return (0 = none).
-    pub top_n: usize,
-}
-
-/// Compact result of one device sampling step. Only a token id, its logprob
-/// and a handful of top alternatives cross back to the host — never the full
-/// vocabulary of logits.
-#[derive(Clone, Debug)]
-pub(crate) struct DeviceSample {
-    pub token: u32,
-    pub logprob: f32,
-    /// Descending (token id, logprob) pairs, empty unless `top_n > 0`.
-    pub top: Vec<(u32, f32)>,
 }
 
 /// Host-side inverse-CDF draw over an already top-k/top-p-filtered weight
@@ -3947,8 +3924,7 @@ mod tests {
             .flatten()
             .collect();
         let factor = (2 * cfg.rope_half) as f32 / cfg.head_dim as f32;
-        let model_cfg = crate::model::ModelConfig {
-            architecture: "Qwen3_5ForCausalLM".into(),
+        let model_cfg = Qwen35Config {
             num_layers: cfg.num_layers,
             hidden_size: cfg.hidden_size,
             vocab_size: cfg.vocab_size,
@@ -3965,10 +3941,10 @@ mod tests {
             rms_norm_eps: cfg.rms_norm_eps,
             rope_theta: 1e4,
             partial_rotary_factor: factor,
-            eos_token_id: None,
+            eos_token_ids: Vec::new(),
             enable_thinking: None,
         };
-        let mut cpu = crate::model::Model::from_plain_parts(
+        let mut cpu = crate::model::qwen35::Qwen35::from_plain_parts(
             model_cfg,
             weights,
             vectors,

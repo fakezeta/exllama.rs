@@ -17,7 +17,6 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use crate::json::Json;
 use crate::tensor::{F16Matrix, Matrix, SharedPtr};
 use crate::threadpool::SendSlice;
 
@@ -799,7 +798,7 @@ fn read_safetensors(path: &Path) -> Result<SafeFile, String> {
 
     let data_start = 8 + hlen;
     let mut tensors = HashMap::new();
-    if let Some(obj) = header.as_obj() {
+    if let Some(obj) = header.as_object() {
         for (name, val) in obj {
             if name == "__metadata__" {
                 continue;
@@ -817,18 +816,18 @@ fn read_safetensors(path: &Path) -> Result<SafeFile, String> {
             }
             let shape_json = val
                 .get("shape")
-                .and_then(|v| v.as_arr())
+                .and_then(|v| v.as_array())
                 .ok_or_else(|| format!("{}: tensor {} has no shape", display, name))?;
             let shape = shape_json
                 .iter()
                 .map(|x| {
-                    x.as_usize()
+                    crate::json::as_usize(x)
                         .ok_or_else(|| format!("{}: tensor {} has invalid shape", display, name))
                 })
                 .collect::<Result<Vec<usize>, String>>()?;
             let offsets = val
                 .get("data_offsets")
-                .and_then(|v| v.as_arr())
+                .and_then(|v| v.as_array())
                 .ok_or_else(|| format!("{}: tensor {} has no data_offsets", display, name))?;
             if offsets.len() != 2 {
                 return Err(format!(
@@ -836,11 +835,9 @@ fn read_safetensors(path: &Path) -> Result<SafeFile, String> {
                     display, name
                 ));
             }
-            let off0 = offsets[0]
-                .as_usize()
+            let off0 = crate::json::as_usize(&offsets[0])
                 .ok_or_else(|| format!("{}: tensor {} has invalid data_offsets", display, name))?;
-            let off1 = offsets[1]
-                .as_usize()
+            let off1 = crate::json::as_usize(&offsets[1])
                 .ok_or_else(|| format!("{}: tensor {} has invalid data_offsets", display, name))?;
             if off1 < off0 {
                 return Err(format!(
@@ -911,7 +908,7 @@ fn index_shards(dir: &Path) -> Result<Shards, String> {
             crate::json::parse(&s).map_err(|e| format!("parse {}: {}", index_path.display(), e))?;
         let wm = j
             .get("weight_map")
-            .and_then(|v| v.as_obj())
+            .and_then(|v| v.as_object())
             .ok_or("index missing weight_map")?;
         let mut names: Vec<String> = wm
             .iter()
@@ -1524,6 +1521,42 @@ impl QuantLinear {
         self.matmul_with_scratch(x, &mut xr, threads)
     }
 
+    pub(crate) fn has_f32_cache(&self) -> bool {
+        self.what_f32.is_some()
+    }
+
+    /// Dense F32 projection across prompt rows, without expanding packed or
+    /// FP16 caches. The same EXL3 transforms apply independently to each row.
+    pub(crate) fn matmul_batch_f32(
+        &self,
+        x: &[f32],
+        rows: usize,
+        threads: usize,
+    ) -> Option<Vec<f32>> {
+        let weight = self.what_f32.as_ref()?;
+        assert_eq!(x.len(), rows * self.k, "batched linear input shape");
+        let mut xr = vec![0.0; x.len()];
+        for (src, dst) in x.chunks_exact(self.k).zip(xr.chunks_exact_mut(self.k)) {
+            self.transform_input(src, dst);
+        }
+        let mut y = vec![0.0; rows * self.n];
+        crate::compute::matmul_t(&xr, rows, self.k, weight, self.n, &mut y, threads);
+        for row in y.chunks_exact_mut(self.n) {
+            self.transform_output(row);
+        }
+        Some(y)
+    }
+
+    fn transform_input(&self, src: &[f32], dst: &mut [f32]) {
+        let scale = 1.0 / (128.0f32).sqrt();
+        for (dst, (&x, &s)) in dst.iter_mut().zip(src.iter().zip(&self.suh)) {
+            *dst = x * s;
+        }
+        for blk in 0..self.k / 128 {
+            hadamard128(dst, blk * 128, 1, scale);
+        }
+    }
+
     /// Same as `matmul`, but reuses `xr` (at least `k` elements) for the
     /// input-side Hadamard scratch. Per-token callers keep one buffer and
     /// avoid a k-float allocation for every quantized linear.
@@ -1543,16 +1576,8 @@ impl QuantLinear {
         );
         debug_assert!(xr.len() >= k, "matmul scratch shorter than k");
         debug_assert_eq!(x.len(), k, "matmul input length mismatch");
-        let scale = 1.0 / (128.0f32).sqrt();
-
         // 1. xr = H_k @ (x ⊙ suh), per 128-row block.
-        let xrw = &mut xr[..k];
-        for (i, (&xi, &s)) in x.iter().zip(self.suh.iter()).enumerate() {
-            xrw[i] = xi * s;
-        }
-        for blk in 0..(k / 128) {
-            hadamard128(xrw, blk * 128, 1, scale);
-        }
+        self.transform_input(x, &mut xr[..k]);
 
         // 2. t = W_hat^T @ xr.
         let mut t = vec![0.0f32; n];
@@ -1639,16 +1664,18 @@ impl QuantLinear {
             }
         } // end packed path
 
-        // 3. t = H_n @ t, per 128-col block.
-        for blk in 0..(n / 128) {
-            hadamard128(&mut t, blk * 128, 1, scale);
-        }
-
-        // 4. y[j] = svh[j] * t[j].
-        for (j, v) in t.iter_mut().enumerate() {
-            *v *= self.svh[j];
-        }
+        self.transform_output(&mut t);
         t
+    }
+
+    fn transform_output(&self, row: &mut [f32]) {
+        let scale = 1.0 / (128.0f32).sqrt();
+        for blk in 0..self.n / 128 {
+            hadamard128(row, blk * 128, 1, scale);
+        }
+        for (v, s) in row.iter_mut().zip(&self.svh) {
+            *v *= s;
+        }
     }
 }
 
@@ -1741,49 +1768,33 @@ pub(crate) enum LoadMode {
     GpuPacked,
 }
 
+/// Architecture-supplied payload selection. Named dense embeddings must be
+/// present and are read directly to FP16. Names are original shard keys.
+pub(crate) struct WeightSelection<'a> {
+    pub include: &'a dyn Fn(&str) -> bool,
+    pub embeddings: &'a [&'a str],
+}
+
 pub(crate) struct Checkpoint {
-    pub config: Json,
-    pub prefix: &'static str,
     shards: Shards,
 }
 
 impl Checkpoint {
-    /// Accept a checkpoint directory or a path to one of its shards.
-    pub(crate) fn open(path: &str) -> Result<Self, String> {
-        let p = Path::new(path);
-        let dir = if p.is_dir() {
-            p.to_path_buf()
-        } else {
-            p.parent().unwrap_or(Path::new(".")).to_path_buf()
-        };
-
-        // Config.
-        let config_path = dir.join("config.json");
-        let config_str = fs::read_to_string(&config_path)
-            .map_err(|e| format!("read {}: {}", config_path.display(), e))?;
-        let config = crate::json::parse(&config_str)
-            .map_err(|e| format!("parse {}: {}", config_path.display(), e))?;
-
-        let shards = index_shards(&dir)?;
-
-        // Detect tensor prefix: multimodal checkpoints nest the text model
-        // under `model.language_model.`, text-only ones use `model.`.
-        let has_language = shards.has("model.language_model.embed_tokens.weight.trellis")
-            || shards.has("model.language_model.embed_tokens.weight");
-        let prefix = if has_language {
-            "model.language_model."
-        } else {
-            "model."
-        };
-
+    pub(crate) fn open(dir: &Path) -> Result<Self, String> {
         Ok(Self {
-            config,
-            prefix,
-            shards,
+            shards: index_shards(dir)?,
         })
     }
 
-    pub(crate) fn load_host(&self, weight_mode: &str) -> Result<HostWeights, String> {
+    pub(crate) fn has_tensor(&self, name: &str) -> bool {
+        self.shards.has(name)
+    }
+
+    pub(crate) fn load_host(
+        &self,
+        selection: &WeightSelection<'_>,
+        weight_mode: &str,
+    ) -> Result<HostWeights, String> {
         let mode = match weight_mode {
             "f32" => LoadMode::F32,
             "f16" => LoadMode::F16,
@@ -1791,7 +1802,7 @@ impl Checkpoint {
             other => return Err(format!("unknown weight mode '{other}'")),
         };
         let mut host = HostWeights::default();
-        self.stream_weights(mode, |name, weight| {
+        self.stream_weights(selection, mode, |name, weight| {
             match weight {
                 LoadedWeight::Matrix(m) => {
                     host.weights.insert(name, m);
@@ -1831,18 +1842,17 @@ impl Checkpoint {
     /// read, so the GPU sink can upload and release each host buffer promptly.
     pub(crate) fn stream_weights(
         &self,
+        selection: &WeightSelection<'_>,
         mode: LoadMode,
         mut sink: impl FnMut(String, LoadedWeight) -> Result<(), String>,
     ) -> Result<(), String> {
         let start = std::time::Instant::now();
         let shards = &self.shards;
-        let preferred = format!("{}embed_tokens.weight", self.prefix);
-        let embed_name = if shards.has(&preferred) {
-            &preferred
-        } else {
-            "model.embed_tokens.weight"
-        };
-        let mut has_embedding = false;
+        for &name in selection.embeddings {
+            if !(selection.include)(name) || !shards.has(name) {
+                return Err(format!("missing embedding tensor {name}"));
+            }
+        }
 
         // Read tensors in physical order (a linear's scales can live elsewhere).
         let mut names: Vec<_> = shards.map.iter().collect();
@@ -1853,7 +1863,7 @@ impl Checkpoint {
         );
         let mut loaded = 0usize;
         for (name, _) in names {
-            if name.starts_with("model.visual.") {
+            if !(selection.include)(name) {
                 continue;
             }
             let (key, weight) = if let Some(base) = name.strip_suffix(".trellis") {
@@ -1863,11 +1873,9 @@ impl Checkpoint {
                 .any(|suffix| name.ends_with(suffix))
             {
                 continue;
-            } else if name == embed_name {
-                let Some(emb) = read_f16_matrix(shards, name)? else {
-                    continue;
-                };
-                has_embedding = true;
+            } else if selection.embeddings.contains(&name.as_str()) {
+                let emb = read_f16_matrix(shards, name)?
+                    .ok_or_else(|| format!("invalid dense embedding tensor {name}"))?;
                 (name.clone(), LoadedWeight::Embedding(emb))
             } else {
                 let Some(v) = shards.f32(name)? else { continue };
@@ -1875,7 +1883,6 @@ impl Checkpoint {
                     Some(&[rows, cols])
                         if !name.ends_with(".bias") && rows.checked_mul(cols) == Some(v.len()) =>
                     {
-                        has_embedding |= name == "model.embed_tokens.weight";
                         LoadedWeight::Matrix(Matrix::from_vec(rows, cols, v))
                     }
                     _ => LoadedWeight::Vector(v),
@@ -1890,9 +1897,6 @@ impl Checkpoint {
                     start.elapsed().as_secs_f64()
                 );
             }
-        }
-        if !has_embedding {
-            return Err(format!("missing embedding tensor {preferred}"));
         }
         eprintln!(
             "[load] Model loaded in {:.1}s ({} weights{})",
@@ -1914,12 +1918,6 @@ mod tests {
     fn streams_split_shard_weights_before_reading_later_payloads() {
         use std::io::Write;
 
-        struct TempDir(PathBuf);
-        impl Drop for TempDir {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
         fn write_shard(path: &Path, header: &str, data: &[u8]) {
             let mut file = File::create(path).unwrap();
             file.write_all(&(header.len() as u64).to_le_bytes())
@@ -1927,15 +1925,7 @@ mod tests {
             file.write_all(header.as_bytes()).unwrap();
             file.write_all(data).unwrap();
         }
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = TempDir(
-            std::env::temp_dir().join(format!("exllama-shards-{}-{nonce}", std::process::id())),
-        );
-        fs::create_dir(&dir.0).unwrap();
-        fs::write(dir.0.join("config.json"), "{}").unwrap();
+        let dir = crate::testutil::TempDir::new();
 
         let first = dir.0.join("model-00001-of-00002.safetensors");
         let second = dir.0.join("model-00002-of-00002.safetensors");
@@ -1968,9 +1958,12 @@ mod tests {
         plain.extend(0.5f32.to_le_bytes());
         write_shard(&second, header, &plain);
 
-        let checkpoint = Checkpoint::open(dir.0.to_str().unwrap()).unwrap();
-        assert_eq!(checkpoint.prefix, "model.language_model.");
-        let host = checkpoint.load_host("packed").unwrap();
+        let checkpoint = Checkpoint::open(&dir.0).unwrap();
+        let selection = WeightSelection {
+            include: &|name| !name.starts_with("model.visual."),
+            embeddings: &["model.language_model.embed_tokens.weight"],
+        };
+        let host = checkpoint.load_host(&selection, "packed").unwrap();
         let head = &host.linears["lm_head"];
         assert_eq!((head.k, head.n), (128, 640));
         assert_eq!(head.svh, vec![1.0; 640]);
@@ -1985,7 +1978,7 @@ mod tests {
         {
             let mut packed = 0;
             checkpoint
-                .stream_weights(LoadMode::GpuPacked, |name, weight| {
+                .stream_weights(&selection, LoadMode::GpuPacked, |name, weight| {
                     if let LoadedWeight::Packed(up) = weight {
                         assert_eq!(name, "lm_head");
                         assert_eq!(up.words.len(), len / 4);
@@ -2010,7 +2003,7 @@ mod tests {
             .unwrap();
         let mut loaded = Vec::new();
         let err = checkpoint
-            .stream_weights(LoadMode::Packed, |name, _| {
+            .stream_weights(&selection, LoadMode::Packed, |name, _| {
                 loaded.push(name);
                 Ok(())
             })
@@ -2262,18 +2255,18 @@ mod real_model_tests {
         for suffix in ["suh", "svh", "trellis", "mcg"] {
             let name = format!("{}.{}", pre, suffix);
             let entry = header.get(&name)?;
-            let offs = entry.get("data_offsets")?.as_arr()?;
-            let s = data_start + offs[0].as_usize()? - base;
-            let e = data_start + offs[1].as_usize()? - base;
+            let offs = entry.get("data_offsets")?.as_array()?;
+            let s = data_start + crate::json::as_usize(&offs[0])? - base;
+            let e = data_start + crate::json::as_usize(&offs[1])? - base;
             tensors.insert(
                 name.clone(),
                 RawTensor {
                     dtype: entry.get("dtype")?.as_str()?.to_string(),
                     shape: entry
                         .get("shape")?
-                        .as_arr()?
+                        .as_array()?
                         .iter()
-                        .filter_map(|x| x.as_usize())
+                        .filter_map(crate::json::as_usize)
                         .collect(),
                     offset: s,
                     len: e - s,
@@ -2686,6 +2679,21 @@ mod synthetic_tests {
         let mut scratch = vec![1234.5f32; ql.in_features() + 16];
         let got = ql.matmul_with_scratch(&x, &mut scratch, 1);
         assert_eq!(got, expect);
+    }
+
+    #[test]
+    fn batched_f32_cache_matches_token_projections() {
+        let shards = synthetic_shards(Codebook::Mul1, true);
+        let mut ql = QuantLinear::from_shards(&shards, "synthetic").unwrap();
+        let x: Vec<f32> = (0..3 * ql.k)
+            .map(|i| (i % 31) as f32 * 0.02 - 0.3)
+            .collect();
+        assert!(ql.matmul_batch_f32(&x, 3, 1).is_none());
+        ql.build_decode_cache_f32().unwrap();
+        let got = ql.matmul_batch_f32(&x, 3, 1).unwrap();
+        for (src, dst) in x.chunks_exact(ql.k).zip(got.chunks_exact(ql.n)) {
+            assert_close("batched F32", dst, &ql.matmul(src, 1));
+        }
     }
 
     #[test]

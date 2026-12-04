@@ -9,6 +9,9 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --locked
 cargo test --locked --features gpu
+cargo test --locked --features hf-tokenizer
+cargo test --locked --features gpu,hf-tokenizer
+cargo test --locked --features hf-chat-template
 ```
 
 The default suite needs no model download. It covers synthetic EXL3 tiles,
@@ -35,6 +38,45 @@ include `/tmp/qwen35/tokenizer.json`, `/tmp/unstable_tok.json`, and
 `/tmp/unstable_prefix.bin` plus `/tmp/unstable_layer0.bin`. API smoke scripts
 against a running server are [documented separately](../tests/README.md).
 
+### Hugging Face tokenizer parity
+
+The opt-in test `real_tokenizer_parity` checks fixed token IDs and incremental
+vs. whole-output decoding without downloading any model weights. The Qwen3.5
+cases were generated using upstream ExLlamaV3's special-enabled encoder; the
+XLM-R cases exercise Unigram against Hugging Face `tokenizers` 0.23.2 directly
+(XLM-R is a tokenizer fixture, not a supported EXL3 decoder).
+
+```sh
+root=/tmp/exllama-tokenizer-fixtures
+mkdir -p "$root/qwen" "$root/xlmr"
+qwen=https://huggingface.co/Qwen/Qwen3.5-2B/resolve/15852e8c16360a2fea060d615a32b45270f8a8fc
+xlmr=https://huggingface.co/FacebookAI/xlm-roberta-base/resolve/e73636d4f797dec63c3081bb6ed5c7b0bb3f2089
+curl -fLsS "$qwen/tokenizer.json" -o "$root/qwen/tokenizer.json"
+curl -fLsS "$qwen/tokenizer_config.json" -o "$root/qwen/tokenizer_config.json"
+curl -fLsS "$xlmr/tokenizer.json" -o "$root/xlmr/tokenizer.json"
+EXLLAMA_TOKENIZER_FIXTURES="$root" cargo test --locked --features hf-tokenizer \
+  real_tokenizer_parity -- --ignored --nocapture
+```
+
+### Checkpoint chat template parity
+
+The optional parity test compares local template renders byte-for-byte to
+Transformers 5.26.0 (`render_jinja_template`, `add_generation_prompt=True`).
+It tests standalone Qwen3.5-2B (thinking on and off) and inline Llama 3.1
+style templates. Neither tokenizer weights nor model weights are needed.
+
+```sh
+root=/tmp/exllama-chat-template-fixtures
+mkdir -p "$root/qwen" "$root/llama"
+qwen=https://huggingface.co/Qwen/Qwen3.5-2B/resolve/15852e8c16360a2fea060d615a32b45270f8a8fc
+llama=https://huggingface.co/NousResearch/Meta-Llama-3.1-8B-Instruct/resolve/d10aef7999a2b5ba950ab3974312feeedbfe0b77
+curl -fLsS "$qwen/chat_template.jinja" -o "$root/qwen/chat_template.jinja"
+curl -fLsS "$qwen/tokenizer_config.json" -o "$root/qwen/tokenizer_config.json"
+curl -fLsS "$llama/tokenizer_config.json" -o "$root/llama/tokenizer_config.json"
+EXLLAMA_CHAT_TEMPLATE_FIXTURES="$root" cargo test --locked --features hf-chat-template \
+  real_chat_template_parity -- --ignored --nocapture
+```
+
 ## Real-model benchmarks
 
 For a CPU throughput check, run the ignored Rust benchmark with the profile
@@ -51,6 +93,17 @@ EXLLAMA_BENCH_MODEL=/path/to/model EXLLAMA_BENCH_COMPUTE=scalar \
 benchmarks initialize compute and the worker pool like the server does. Use
 the server harness for packed CUDA; the Rust generation benchmark chooses
 folded FP16 GPU weights if a GPU backend is selected.
+
+### CPU prefill A/B
+
+Use release builds on the same checkpoint with `--compute auto --threads 4
+--weight-mode f32`. Check that the CPU probe logs its GEMV and GEMM picks.
+To isolate batching without changing the new dispatch policy, restart with
+`EXLLAMA_CPU_BATCHED_PREFILL=0`. Send the same raw completion (`temperature: 0`,
+`seed: 42`) after a warmup. Compare a long prompt with a small decode budget
+and a short prompt with a larger decode budget. Record the separate `[done]`
+prefill/decode times and a hash of the response text for each workload. Use
+matched release binaries for before/after changes to dispatch itself.
 
 ### Windows CUDA harnesses
 

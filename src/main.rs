@@ -1,10 +1,12 @@
-//! exllama-server: minimal, dependency-free OpenAI-compatible inference server
+//! exllama-server: minimal Rust OpenAI-compatible inference server
 //! for ExLlamaV3 (EXL3) quantized models.
 //!
-//! Focus: the `Qwen3_5ForConditionalGeneration` architecture (text decoder).
+//! Currently supports the Qwen3.5 dense text decoder.
 
 mod api;
 mod chat;
+#[cfg(feature = "hf-chat-template")]
+mod chat_template;
 mod compute;
 mod engine;
 mod exl3;
@@ -18,6 +20,7 @@ mod http;
 mod json;
 mod model;
 mod params;
+#[cfg(any(not(feature = "hf-tokenizer"), test))]
 mod regex;
 mod rng;
 mod sse;
@@ -191,9 +194,20 @@ fn main() -> ExitCode {
     threadpool::init(cli.threads);
     compute::init(&cli.compute, cli.threads);
 
+    #[cfg(feature = "hf-chat-template")]
+    let checkpoint_template = match chat_template::CheckpointTemplate::load(model::checkpoint_dir(
+        std::path::Path::new(&cli.model),
+    )) {
+        Ok(template) => template,
+        Err(e) => {
+            eprintln!("error: failed to load checkpoint chat template: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     // Load model.
     eprintln!("[init] loading model: {}", cli.model);
-    let model = match model::Model::load(
+    let model = match model::load(
         &cli.model,
         cli.context_size,
         cli.threads,
@@ -208,33 +222,27 @@ fn main() -> ExitCode {
     };
     eprintln!(
         "[init] architecture={} layers={} hidden={} vocab={} ctx={}",
-        model.config().architecture,
-        model.config().num_layers,
-        model.config().hidden_size,
-        model.config().vocab_size,
-        cli.context_size
+        model.architecture, model.num_layers, model.hidden_size, model.vocab_size, cli.context_size
     );
 
     // Load tokenizer.
     let tok_path = cli.tokenizer.clone().unwrap_or_else(|| {
         // Default: tokenizer.json next to the model/shard.
-        let parent = std::path::Path::new(&cli.model)
-            .parent()
-            .unwrap_or(std::path::Path::new("."));
-        parent.join("tokenizer.json").to_string_lossy().into_owned()
+        model::checkpoint_dir(std::path::Path::new(&cli.model))
+            .join("tokenizer.json")
+            .to_string_lossy()
+            .into_owned()
     });
-    let mut tokenizer = match tokenizer::Tokenizer::load(&tok_path) {
+    let tokenizer = match tokenizer::Tokenizer::load(&tok_path) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("error: failed to load tokenizer from {}: {}", tok_path, e);
             return ExitCode::FAILURE;
         }
     };
-    // config.json's eos_token_id is authoritative when present (the
-    // tokenizer.json fallback is chat-specific).
-    if let Some(id) = model.config().eos_token_id {
-        eprintln!("[init] eos_token_id from config: {}", id);
-        tokenizer.set_eos_id(id);
+    let eos = model.decoder.eos_token_ids();
+    if !eos.is_empty() {
+        eprintln!("[init] eos_token_id from config: {eos:?}");
     }
     eprintln!("[init] tokenizer loaded (vocab={})", tokenizer.vocab_size());
 
@@ -245,16 +253,22 @@ fn main() -> ExitCode {
             .unwrap_or_else(|| "model".into())
     });
 
-    let default_enable_thinking = model.config().default_enable_thinking();
     eprintln!("[init] decoding instances: {}", cli.instances);
     let engine = Engine::new_with_instances(
-        model,
+        model.decoder,
         tokenizer,
         name.clone(),
         cli.max_tokens,
-        default_enable_thinking,
+        model.default_enable_thinking,
         cli.instances,
     );
+    #[cfg(feature = "hf-chat-template")]
+    let engine = if let Some(template) = checkpoint_template {
+        eprintln!("[init] using checkpoint chat template");
+        engine.with_chat_template(template)
+    } else {
+        engine
+    };
 
     let addr = format!("{}:{}", cli.host, cli.port);
     let listener = match addr
@@ -324,15 +338,15 @@ fn models_json(engine: &Engine) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as f64)
         .unwrap_or(0.0);
-    json::Json::Obj(vec![
-        ("object".into(), json::Json::Str("list".into())),
+    json::object([
+        ("object".into(), json::Json::String("list".into())),
         (
             "data".into(),
-            json::Json::Arr(vec![json::Json::Obj(vec![
-                ("id".into(), json::Json::Str(engine.model_name.clone())),
-                ("object".into(), json::Json::Str("model".into())),
-                ("created".into(), json::Json::Num(created)),
-                ("owned_by".into(), json::Json::Str("exllama.rs".into())),
+            json::Json::Array(vec![json::object([
+                ("id".into(), json::Json::String(engine.model_name.clone())),
+                ("object".into(), json::Json::String("model".into())),
+                ("created".into(), json::Json::from(created)),
+                ("owned_by".into(), json::Json::String("exllama.rs".into())),
             ])]),
         ),
     ])

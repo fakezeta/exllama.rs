@@ -4,11 +4,32 @@ use crate::json::Json;
 use crate::tokenizer::Tokenizer;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::Arc;
+
+pub(crate) struct TempDir(pub PathBuf);
+
+impl TempDir {
+    pub(crate) fn new() -> Self {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("exllama-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 pub(crate) fn tiny_engine() -> Engine {
     Engine::new(
-        crate::model::Model::tiny(),
+        crate::model::tiny(),
         Tokenizer::tiny(),
         "tiny-model".into(),
         64,
@@ -17,7 +38,11 @@ pub(crate) fn tiny_engine() -> Engine {
 }
 
 pub(crate) fn start_server() -> SocketAddr {
-    let engine = Arc::new(tiny_engine());
+    start_server_with_engine(tiny_engine())
+}
+
+pub(crate) fn start_server_with_engine(engine: Engine) -> SocketAddr {
+    let engine = Arc::new(engine);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {

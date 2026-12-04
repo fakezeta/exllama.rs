@@ -1,0 +1,158 @@
+//! Architecture dispatch and the serving contract for text decoders.
+
+pub(crate) mod qwen35;
+
+use std::any::Any;
+use std::path::Path;
+
+use crate::chat::ChatFormat;
+use crate::json::Json;
+
+/// A decoder's opaque state (including retained logits for on-device sampling).
+/// It must be restorable into any instance spawned from the same model.
+pub(crate) type Snapshot = Box<dyn Any + Send>;
+pub(crate) type Model = Box<dyn Decoder>;
+
+/// One inference instance. Spawned instances share weights, never sequence state.
+pub(crate) trait Decoder: Send {
+    fn spawn(&self) -> Model;
+    fn context_size(&self) -> usize;
+    fn reset(&mut self);
+    fn snapshot(&self) -> Snapshot;
+    fn restore(&mut self, snapshot: &Snapshot) -> Result<(), String>;
+
+    /// Advance over a nonempty chunk. Return last-token host logits only when
+    /// requested and sampling on the host. Otherwise return an empty vector.
+    fn advance(&mut self, ids: &[u32], need_logits: bool) -> Result<Vec<f32>, String>;
+
+    fn synchronize(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    #[cfg(feature = "gpu")]
+    fn samples_on_device(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "gpu")]
+    fn sample_device(&self, _: &SampleSpec, _: &[u32], _: f32) -> Result<DeviceSample, String> {
+        Err("decoder does not support device sampling".into())
+    }
+
+    fn chat_format(&self) -> Option<ChatFormat> {
+        None
+    }
+
+    /// An empty list delegates EOS detection to the tokenizer.
+    fn eos_token_ids(&self) -> &[u32] {
+        &[]
+    }
+}
+
+/// Sampling parameters shared by the engine and device decoders.
+#[cfg(feature = "gpu")]
+#[derive(Clone, Debug)]
+pub(crate) struct SampleSpec {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: usize,
+    pub repetition_penalty: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    pub logit_bias: Vec<(u32, f32)>,
+    pub top_n: usize,
+}
+
+#[cfg(feature = "gpu")]
+#[derive(Clone, Debug)]
+pub(crate) struct DeviceSample {
+    pub token: u32,
+    pub logprob: f32,
+    /// Descending (token ID, logprob) pairs.
+    pub top: Vec<(u32, f32)>,
+}
+
+/// The implicit device weight mode follows the actual device, not the build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GpuWeightMode {
+    Default,
+    FoldedF16,
+    Packed,
+}
+
+impl GpuWeightMode {
+    #[cfg(any(feature = "gpu", test))]
+    pub(crate) fn packed(self, cuda: bool) -> bool {
+        match self {
+            Self::Default => cuda,
+            Self::FoldedF16 => false,
+            Self::Packed => true,
+        }
+    }
+}
+
+pub(crate) struct LoadedModel {
+    pub decoder: Model,
+    pub architecture: String,
+    pub num_layers: usize,
+    pub hidden_size: usize,
+    pub vocab_size: usize,
+    pub default_enable_thinking: bool,
+}
+
+pub(crate) fn checkpoint_dir(path: &Path) -> &Path {
+    if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or_else(|| Path::new("."))
+    }
+}
+
+fn architecture(config: &Json) -> Result<&str, String> {
+    if let Some([arch]) = config
+        .get("architectures")
+        .and_then(Json::as_array)
+        .map(Vec::as_slice)
+    {
+        if let Some(name) = arch.as_str().filter(|s| !s.is_empty()) {
+            return Ok(name);
+        }
+    }
+    Err("config.json must declare exactly one architecture in `architectures`".into())
+}
+
+pub(crate) fn load(
+    path: &str,
+    context_size: usize,
+    threads: usize,
+    weight_mode: &str,
+    gpu_weight_mode: GpuWeightMode,
+) -> Result<LoadedModel, String> {
+    if context_size == 0 {
+        return Err("context_size must be > 0".into());
+    }
+    let dir = checkpoint_dir(Path::new(path));
+    let config_path = dir.join("config.json");
+    let raw = std::fs::read_to_string(&config_path)
+        .map_err(|e| format!("read {}: {e}", config_path.display()))?;
+    let cfg =
+        crate::json::parse(&raw).map_err(|e| format!("parse {}: {e}", config_path.display()))?;
+    let arch = architecture(&cfg)?;
+    match arch {
+        "Qwen3_5ForCausalLM" | "Qwen3_5ForConditionalGeneration" => qwen35::Qwen35::load(
+            dir,
+            &cfg,
+            arch,
+            context_size,
+            threads,
+            weight_mode,
+            gpu_weight_mode,
+        ),
+        _ => Err(format!("unsupported model architecture `{arch}`")),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn tiny() -> Model {
+    Box::new(qwen35::Qwen35::tiny())
+}

@@ -4,21 +4,24 @@ This is the source of truth for open priorities and acceptance criteria.
 For implementation details, see the [architecture guide](docs/architecture.md);
 for the historical checklist, see the [archive](docs/archive/todo.md).
 
-> **Status (v0.10.2):** CUDA defaults to packed weights with batched prefill
-> and eager FP16 activations for standard packed kernels. Packed 27B
-> prefill was 4.9× faster with matching greedy output in the prefill-only
-> A/B on the RTX 5060 Ti (0c). Graphs remain experimental.
-> Dense batched prefill and concurrent threadpool dispatch shipped in v0.9.1;
-> true cross-request batching remains open.
+> **Status (v0.11.0):** Official builds enable Hugging Face tokenization and
+> checkpoint chat templates. Native decoder dispatch is extensible, but only
+> dense Qwen3.5 text inference is supported. CPU F32 prefill batches projections;
+> true cross-request batching remains open. CUDA packed batched prefill and eager
+> FP16 remain the defaults; graph replay is experimental.
 
 ## Current state
 
-- Branch `main`, latest tag `v0.10.2`, `Cargo.toml` version `0.10.2`.
-- Tests: `cargo test` **132 passed / 12 ignored**;
-  `cargo test --features gpu` **169 passed / 12 ignored**. The 0c CUDA A/B
+- Branch `main`, release version `0.11.0`.
+- Tests: `cargo test` **138 passed / 12 ignored**;
+  `cargo test --features gpu` **175 passed / 12 ignored**. The 0c CUDA A/B
   passed on both 2B checkpoints and the packed 27B. The serial `cuda_` suite
   passed **15/15** on the RTX 5060 Ti (14 device tests and the decode-policy
-  test), including both 0c parity tests.
+  test), including both 0c parity tests. The current Windows release build
+  with `gpu-cuda,hf-tokenizer,hf-chat-template` also passed **15/15** serial
+  CUDA tests and one packed chat smoke on each 2B checkpoint (25 prompt /
+  16 generated tokens, checkpoint templates loaded). These smoke runs are
+  not throughput benchmarks or upstream output comparisons.
 - **CUDA-graph decode is opt-in** (`EXLLAMA_CUDA_GRAPH=1`). The single-token
   forward is captured with a persistent `GraphCtx` + kept
   intermediates + default-pool `RELEASE_THRESHOLD=u64::MAX`
@@ -94,14 +97,72 @@ repeatability before adding a GPU regression gate.
 ### Priority 3 — Feature exploration (optional, only after 1–2)
 
 - Vision tower inference for `Qwen3_5ForConditionalGeneration`.
-- Other EXL3 architectures behind a generic config/weight abstraction.
-- Unicode NFC normalization; read `chat_template` from `tokenizer.json`.
+- Port more upstream text architectures. Dispatch, decoder state and weight
+  selection are now separated from Qwen3.5; only dense Qwen3.5 is registered.
+  Start by porting one dense full-attention architecture and checking its
+  logits against upstream. MoE, other state layouts and tokenizer/chat
+  protocols need their own tests. See [the porting guide](docs/architecture.md#porting-an-upstream-text-architecture).
+- Extend checkpoint chat coverage as each decoder is ported. The opt-in
+  Jinja renderer formats prompts; non-Qwen reasoning and tool output
+  protocols still need implementations and fixtures.
 - Dockerfile, crates.io publish, Anthropic `/v1/messages` endpoint.
 - Structured logging (`EXLLAMA_LOG`). (Dead-code cleanup was done in v0.9.0 — see Priority A.)
 
 ---
 
 ## Completed work
+
+### Shape-aware CPU dispatch and batched F32 prefill
+
+CPU `auto` now selects GEMV and GEMM independently. Prompt chunks batch F32
+projections through GEMM, but KV/DeltaNet state still advances in token order.
+This does not batch separate requests or change GPU, FP16-cache or packed
+quantized prefill. Synthetic tests compare logits and decode after restoring
+hybrid-model state, and compare batched and per-token EXL3 projections.
+
+**Measured (2026-12-04):** release builds on an i7-6700K, four threads,
+`--compute auto --weight-mode f32`, context 384, one instance, [Qwen3.5-0.8B
+EXL3 4 bpw](https://huggingface.co/UnstableLlama/Qwen3.5-0.8B-exl3-4.00bpw/tree/806331cb3d2d428865ceffb7c1dc989c88c788fb).
+Greedy raw completions used seed 42. Startup and warmup were excluded.
+Old `auto` chose BLAS for everything; new `auto` chose threaded scalar GEMV
+and BLAS GEMM. One baseline sample and two new samples per workload:
+
+| Workload | Before (tok/s) | After (tok/s) | Speedup (after median) |
+|---|---:|---:|---:|
+| Prefill, 155 prompt / 8 generated | 1.84 | 20.45–20.89 | 11.2× |
+| Decode, 17 prompt / 24 generated | 1.28 | 2.74–2.76 | 2.15× |
+
+Greedy output hashes matched for each workload. These are local results on
+one CPU/checkpoint, not a comparison against forced scalar or a claim about
+GPU performance. See [CPU A/B instructions](docs/testing.md#cpu-prefill-ab).
+
+### Shared JSON via serde_json
+
+`serde_json` is required on all builds. API and checkpoint values retain exact
+integers and insertion order, with duplicate keys taking the last value. The
+HTTP body cap and JSON recursion guard remain in place. Both HF parity tests
+passed after the migration; 142 tests passed with both HF features and 179
+with both HF features plus `gpu` (Candle CPU device).
+
+### Opt-in checkpoint chat templates
+
+`hf-chat-template` compiles local checkpoint Jinja at startup, with the
+standalone file taking precedence over inline tokenizer config. The built-in
+Qwen renderer remains the fallback if no checkpoint template exists.
+137 tests passed / 13 ignored with the template feature; 140 / 14 with both
+HF features; 177 / 14 including `gpu` (Candle CPU device). Standalone Qwen3.5
+and inline Llama 3.1 prompts matched Transformers 5.26.0 byte-for-byte in the
+separate [real-file parity test](docs/testing.md#checkpoint-chat-template-parity).
+
+### Opt-in Hugging Face tokenizer
+
+`hf-tokenizer` loads local HF tokenizer pipelines while keeping the default
+Qwen byte-level tokenizer dependency-free. Feature tests cover Unigram/NFC,
+sidecar IDs and EOS, and streaming decode with incomplete UTF-8. Local suites:
+137 passed / 13 ignored with `hf-tokenizer`, 174 / 13 with `gpu,hf-tokenizer`
+(Candle CPU device). The separate real-file parity test passed for Qwen3.5-2B
+against upstream ExLlamaV3 and XLM-R Unigram against HF `tokenizers` directly.
+See [reproduction instructions](docs/testing.md#hugging-face-tokenizer-parity).
 
 ### Streaming GPU weight loading
 
@@ -374,6 +435,43 @@ FP16 and reached 86.3 prefill / 17.84 decode tok/s. The two folded-FP16 2B
 checkpoints reached 199.9 / 61.28 and 198.7 / 64.23 tok/s, respectively. All
 six smoke requests (including warmups) matched their prefill A/B hashes.
 These single samples verify dispatch and output, not a new speedup estimate.
+
+#### v0.10.2 packed 27B flag sweep
+
+**Measured 2026-12-04:** release tag `v0.10.2` on the RTX 5060 Ti (driver
+621.14), `qwen3.8_27B_3bpw`, packed weights, 2,048-token context, one instance,
+greedy, seed 42, thinking off. Each configuration used a fresh server and a
+warmup excluded from timing. The screen used a 45-token prompt with two runs
+of 32 generated tokens per decode configuration. Batched candidates also ran
+one 1,401-token prompt. Confirmation used three repeats per shortlisted mode:
+45 prompt / 64 generated tokens for decode, and 1,401 prompt / 32 generated
+for prefill. Rates below are server tok/s medians; the eager prefill control
+was sampled once. Startup and warmup were excluded from the rankings.
+
+| Confirmed configuration | Long prefill | Short decode |
+|---|---:|---:|
+| Default: batched prefill, eager FP16, automatic GEMV geometry | **86.5** (84.1–87.0) | 18.30 (18.28–18.33) |
+| FP16 with `EXLLAMA_PACKED_GEMV_CFG=0` (narrow) | 86.2 (83.5–87.2) | **18.33** (18.26–18.35) |
+| `EXLLAMA_PACKED_FP16_ACTIVATIONS=0` (FP32, auto geometry) | 86.4 (82.7–86.5) | 17.61 (17.60–17.63) |
+| `EXLLAMA_PACKED_INT8=1` + `EXLLAMA_PACKED_FP16_ACTIVATIONS=1` (INT8 `sq`) | Batching disabled | 17.89 (17.87–17.90) |
+| `EXLLAMA_PACKED_BATCHED_PREFILL=0`, eager FP16 | 18.5 (single run) | — |
+
+All confirmed outputs matched the default hash for the same workload. The
+batched default was **4.7×** the eager prefill control. Forced-narrow decode
+had the highest confirmation median by 0.03 tok/s (0.16%), but its range
+covered the auto configuration's range, and auto led the screen. **Keep the
+stock packed CUDA settings for both phases.** In this workload the standard
+batched candidates use the same prefill path regardless of eager activation
+precision; their small prefill differences do not establish an opt-in win.
+
+In the wider screen, forced-wide GEMV decoded at 17.77 / 17.05 tok/s
+(FP16 / FP32 eager activations), and GEMM FP16 output alone reached 17.68 tok/s
+with batching off. INT8 `sq` with FP32 reached 17.81 tok/s; cooperative INT8
+reached about 5.3 tok/s in either precision. Exact and exact+DP4A were about
+1.09 tok/s; exact FP16 and both DP4A variants changed the greedy hash, and
+DP4A hashes differed between repeats. The graph probe completed four tokens
+at 0.11 tok/s; the fused-disabled probe timed out at 110 seconds. Neither
+probe is ranked against the full decode runs.
 
 ### CUDA-graph decode path — IMPLEMENTED (2026-12-03)
 

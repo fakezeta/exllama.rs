@@ -22,24 +22,21 @@ use std::time::{Duration, Instant};
 fn usage_from(results: &[GenResult]) -> Json {
     let prompt: usize = results.first().map(|r| r.prompt_tokens).unwrap_or(0);
     let completion: usize = results.iter().map(|r| r.completion_tokens).sum();
-    Json::Obj(vec![
-        ("prompt_tokens".into(), Json::Num(prompt as f64)),
-        ("completion_tokens".into(), Json::Num(completion as f64)),
-        (
-            "total_tokens".into(),
-            Json::Num((prompt + completion) as f64),
-        ),
+    crate::json::object([
+        ("prompt_tokens".into(), Json::from(prompt)),
+        ("completion_tokens".into(), Json::from(completion)),
+        ("total_tokens".into(), Json::from(prompt + completion)),
     ])
 }
 
 fn logprob_json(l: &Logprob) -> Json {
-    Json::Obj(vec![
-        ("token".into(), Json::Str(l.token.clone())),
-        ("token_id".into(), Json::Num(l.token_id as f64)),
+    crate::json::object([
+        ("token".into(), Json::String(l.token.clone())),
+        ("token_id".into(), Json::from(l.token_id)),
         (
             "logprob".into(),
             if l.logprob.is_finite() {
-                Json::Num(l.logprob as f64)
+                Json::from(l.logprob as f64)
             } else {
                 Json::Null
             },
@@ -48,29 +45,29 @@ fn logprob_json(l: &Logprob) -> Json {
 }
 
 fn token_logprob_json(t: &TokenLogprob) -> Json {
-    Json::Obj(vec![
-        ("token".into(), Json::Str(t.token.clone())),
-        ("token_id".into(), Json::Num(t.token_id as f64)),
+    crate::json::object([
+        ("token".into(), Json::String(t.token.clone())),
+        ("token_id".into(), Json::from(t.token_id)),
         (
             "logprob".into(),
             if t.logprob.is_finite() {
-                Json::Num(t.logprob as f64)
+                Json::from(t.logprob as f64)
             } else {
                 Json::Null
             },
         ),
         (
             "top_logprobs".into(),
-            Json::Arr(t.top.iter().map(logprob_json).collect()),
+            Json::Array(t.top.iter().map(logprob_json).collect()),
         ),
     ])
 }
 
 /// Chat choices carry `logprobs.content`, an array aligned with the output tokens.
 fn chat_logprobs_json(tokens: &[TokenLogprob]) -> Json {
-    Json::Obj(vec![(
+    crate::json::object([(
         "content".into(),
-        Json::Arr(tokens.iter().map(token_logprob_json).collect()),
+        Json::Array(tokens.iter().map(token_logprob_json).collect()),
     )])
 }
 
@@ -82,22 +79,22 @@ fn completion_logprobs_json(tokens: &[TokenLogprob]) -> Json {
     let mut offsets = Vec::new();
     let mut offset = 0usize;
     for t in tokens {
-        texts.push(Json::Str(t.token.clone()));
+        texts.push(Json::String(t.token.clone()));
         logps.push(if t.logprob.is_finite() {
-            Json::Num(t.logprob as f64)
+            Json::from(t.logprob as f64)
         } else {
             Json::Null
         });
         // OpenAI's completions shape is an array of {token: logprob} maps,
         // not an array of bare numbers.
-        tops.push(Json::Arr(
+        tops.push(Json::Array(
             t.top
                 .iter()
                 .map(|x| {
-                    Json::Obj(vec![(
+                    crate::json::object([(
                         x.token.clone(),
                         if x.logprob.is_finite() {
-                            Json::Num(x.logprob as f64)
+                            Json::from(x.logprob as f64)
                         } else {
                             Json::Null
                         },
@@ -105,14 +102,14 @@ fn completion_logprobs_json(tokens: &[TokenLogprob]) -> Json {
                 })
                 .collect(),
         ));
-        offsets.push(Json::Num(offset as f64));
+        offsets.push(Json::from(offset));
         offset += t.token.len();
     }
-    Json::Obj(vec![
-        ("tokens".into(), Json::Arr(texts)),
-        ("token_logprobs".into(), Json::Arr(logps)),
-        ("top_logprobs".into(), Json::Arr(tops)),
-        ("text_offset".into(), Json::Arr(offsets)),
+    crate::json::object([
+        ("tokens".into(), Json::Array(texts)),
+        ("token_logprobs".into(), Json::Array(logps)),
+        ("top_logprobs".into(), Json::Array(tops)),
+        ("text_offset".into(), Json::Array(offsets)),
     ])
 }
 
@@ -199,18 +196,18 @@ fn tool_call_delta(
 ) -> Json {
     let mut function: Vec<(String, Json)> = Vec::new();
     if let Some(n) = name {
-        function.push(("name".into(), Json::Str(n.into())));
+        function.push(("name".into(), Json::String(n.into())));
     }
     if let Some(a) = arguments {
-        function.push(("arguments".into(), Json::Str(a.into())));
+        function.push(("arguments".into(), Json::String(a.into())));
     }
-    let mut call: Vec<(String, Json)> = vec![("index".into(), Json::Num(index as f64))];
+    let mut call: Vec<(String, Json)> = vec![("index".into(), Json::from(index))];
     if let Some(id) = id {
-        call.push(("id".into(), Json::Str(id.into())));
+        call.push(("id".into(), Json::String(id.into())));
     }
-    call.push(("type".into(), Json::Str("function".into())));
-    call.push(("function".into(), Json::Obj(function)));
-    Json::Arr(vec![Json::Obj(call)])
+    call.push(("type".into(), Json::String("function".into())));
+    call.push(("function".into(), crate::json::object(function)));
+    Json::Array(vec![crate::json::object(call)])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -228,24 +225,24 @@ fn chat_chunk_json(
 ) -> Json {
     let mut delta: Vec<(String, Json)> = Vec::new();
     if let Some(r) = delta_role {
-        delta.push(("role".into(), Json::Str(r.into())));
+        delta.push(("role".into(), Json::String(r.into())));
     }
     if let Some(c) = content {
-        delta.push(("content".into(), Json::Str(c.into())));
+        delta.push(("content".into(), Json::String(c.into())));
     }
     if let Some(r) = reasoning {
-        delta.push(("reasoning_content".into(), Json::Str(r.into())));
+        delta.push(("reasoning_content".into(), Json::String(r.into())));
     }
     if let Some(tc) = tool_calls {
         delta.push(("tool_calls".into(), tc));
     }
     let mut choice: Vec<(String, Json)> = vec![
-        ("index".into(), Json::Num(index as f64)),
-        ("delta".into(), Json::Obj(delta)),
+        ("index".into(), Json::from(index)),
+        ("delta".into(), crate::json::object(delta)),
         (
             "finish_reason".into(),
             match finish {
-                Some(f) => Json::Str(f.into()),
+                Some(f) => Json::String(f.into()),
                 None => Json::Null,
             },
         ),
@@ -254,16 +251,22 @@ fn chat_chunk_json(
         choice.push(("logprobs".into(), lp));
     }
     let mut obj = vec![
-        ("id".into(), Json::Str(id.into())),
-        ("object".into(), Json::Str("chat.completion.chunk".into())),
-        ("created".into(), Json::Num(now())),
-        ("model".into(), Json::Str(model.into())),
-        ("choices".into(), Json::Arr(vec![Json::Obj(choice)])),
+        ("id".into(), Json::String(id.into())),
+        (
+            "object".into(),
+            Json::String("chat.completion.chunk".into()),
+        ),
+        ("created".into(), Json::from(now())),
+        ("model".into(), Json::String(model.into())),
+        (
+            "choices".into(),
+            Json::Array(vec![crate::json::object(choice)]),
+        ),
     ];
     if let Some(u) = usage {
         obj.push(("usage".into(), u));
     }
-    Json::Obj(obj)
+    crate::json::object(obj)
 }
 
 #[cfg(test)]
@@ -282,46 +285,50 @@ fn chat_chunk(
 }
 
 /// Non-streaming chat choice, including optional tool calls and logprobs.
-fn chat_choice(r: &GenResult, index: usize, logprobs: bool) -> Json {
-    let (clean_text, calls) = parse_tool_calls(&r.text);
+fn chat_choice(r: &GenResult, index: usize, logprobs: bool, tools_supported: bool) -> Json {
+    let (clean_text, calls) = if tools_supported {
+        parse_tool_calls(&r.text)
+    } else {
+        (r.text.clone(), Vec::new())
+    };
     let finish = if calls.is_empty() {
         r.finish_reason.clone()
     } else {
         "tool_calls".to_string()
     };
     let mut message: Vec<(String, Json)> = vec![
-        ("role".into(), Json::Str("assistant".into())),
-        ("content".into(), Json::Str(clean_text)),
+        ("role".into(), Json::String("assistant".into())),
+        ("content".into(), Json::String(clean_text)),
     ];
     if !r.reasoning_content.is_empty() {
         message.push((
             "reasoning_content".into(),
-            Json::Str(r.reasoning_content.clone()),
+            Json::String(r.reasoning_content.clone()),
         ));
     }
     if !calls.is_empty() {
         let arr: Vec<Json> = calls
             .iter()
             .map(|c| {
-                Json::Obj(vec![
-                    ("id".into(), Json::Str(c.id.clone())),
-                    ("type".into(), Json::Str("function".into())),
+                crate::json::object([
+                    ("id".into(), Json::String(c.id.clone())),
+                    ("type".into(), Json::String("function".into())),
                     (
                         "function".into(),
-                        Json::Obj(vec![
-                            ("name".into(), Json::Str(c.name.clone())),
-                            ("arguments".into(), Json::Str(c.arguments.clone())),
+                        crate::json::object([
+                            ("name".into(), Json::String(c.name.clone())),
+                            ("arguments".into(), Json::String(c.arguments.clone())),
                         ]),
                     ),
                 ])
             })
             .collect();
-        message.push(("tool_calls".into(), Json::Arr(arr)));
+        message.push(("tool_calls".into(), Json::Array(arr)));
     }
-    Json::Obj(vec![
-        ("index".into(), Json::Num(index as f64)),
-        ("message".into(), Json::Obj(message)),
-        ("finish_reason".into(), Json::Str(finish)),
+    crate::json::object([
+        ("index".into(), Json::from(index)),
+        ("message".into(), crate::json::object(message)),
+        ("finish_reason".into(), Json::String(finish)),
         (
             "logprobs".into(),
             if logprobs {
@@ -334,9 +341,9 @@ fn chat_choice(r: &GenResult, index: usize, logprobs: bool) -> Json {
 }
 
 fn completion_choice(r: &GenResult, index: usize, logprobs: bool) -> Json {
-    Json::Obj(vec![
-        ("text".into(), Json::Str(r.text.clone())),
-        ("index".into(), Json::Num(index as f64)),
+    crate::json::object([
+        ("text".into(), Json::String(r.text.clone())),
+        ("index".into(), Json::from(index)),
         (
             "logprobs".into(),
             if logprobs {
@@ -345,7 +352,10 @@ fn completion_choice(r: &GenResult, index: usize, logprobs: bool) -> Json {
                 Json::Null
             },
         ),
-        ("finish_reason".into(), Json::Str(r.finish_reason.clone())),
+        (
+            "finish_reason".into(),
+            Json::String(r.finish_reason.clone()),
+        ),
     ])
 }
 
@@ -359,40 +369,52 @@ fn completion_chunk_json(
     usage: Option<Json>,
 ) -> Json {
     let mut choice: Vec<(String, Json)> = vec![
-        ("text".into(), Json::Str(text.into())),
-        ("index".into(), Json::Num(index as f64)),
+        ("text".into(), Json::String(text.into())),
+        ("index".into(), Json::from(index)),
         ("logprobs".into(), logprobs.unwrap_or(Json::Null)),
     ];
     if let Some(f) = finish {
-        choice.push(("finish_reason".into(), Json::Str(f.into())));
+        choice.push(("finish_reason".into(), Json::String(f.into())));
     }
     let mut obj = vec![
-        ("id".into(), Json::Str(id.into())),
-        ("object".into(), Json::Str("text_completion".into())),
-        ("created".into(), Json::Num(now())),
-        ("model".into(), Json::Str(model.into())),
-        ("choices".into(), Json::Arr(vec![Json::Obj(choice)])),
+        ("id".into(), Json::String(id.into())),
+        ("object".into(), Json::String("text_completion".into())),
+        ("created".into(), Json::from(now())),
+        ("model".into(), Json::String(model.into())),
+        (
+            "choices".into(),
+            Json::Array(vec![crate::json::object(choice)]),
+        ),
     ];
     if let Some(u) = usage {
         obj.push(("usage".into(), u));
     }
-    Json::Obj(obj)
+    crate::json::object(obj)
 }
 
 /// Final SSE chunk with `choices: []` and aggregate usage, matching the
 /// OpenAI convention also used by the chat endpoint.
 fn completion_usage_chunk(id: &str, model: &str, usage: Json) -> Json {
-    Json::Obj(vec![
-        ("id".into(), Json::Str(id.into())),
-        ("object".into(), Json::Str("text_completion".into())),
-        ("created".into(), Json::Num(now())),
-        ("model".into(), Json::Str(model.into())),
-        ("choices".into(), Json::Arr(Vec::new())),
+    crate::json::object([
+        ("id".into(), Json::String(id.into())),
+        ("object".into(), Json::String("text_completion".into())),
+        ("created".into(), Json::from(now())),
+        ("model".into(), Json::String(model.into())),
+        ("choices".into(), Json::Array(Vec::new())),
         ("usage".into(), usage),
     ])
 }
 
 pub fn handle_chat(mut stream: TcpStream, req: Request, engine: &Arc<Engine>) {
+    if !engine.supports_chat() {
+        let (s, b) = json_error(
+            400,
+            "model does not support chat completions",
+            "invalid_request_error",
+        );
+        respond(&mut stream, s, "application/json", &b);
+        return;
+    }
     let _admit = match engine.try_admit() {
         Some(g) => g,
         None => {
@@ -438,10 +460,19 @@ pub fn handle_chat(mut stream: TcpStream, req: Request, engine: &Arc<Engine>) {
     let id = gen_id("chatcmpl");
     let model_name = engine.model_name.clone();
     let seeds = choice_seeds(&params, params.n);
+    let tools_supported = engine.supports_tools();
+    let prompt = match engine.prepare_chat_prompt(&messages, &params) {
+        Ok(prompt) => prompt,
+        Err(e) => {
+            let (s, b) = json_error(400, &e, "invalid_request_error");
+            respond(&mut stream, s, "application/json", &b);
+            return;
+        }
+    };
     // For n > 1, run the prompt forward pass once and restore its state for
     // each choice instead of re-prefilling n times.
     let prefill = if params.n > 1 {
-        match engine.prepare_chat_prefill(&messages, &params) {
+        match engine.prepare_prefill(&prompt.ids, params.deadline) {
             Ok(p) => Some(p),
             Err(e) => {
                 let (s, b) = json_error(500, &e, "server_error");
@@ -484,8 +515,8 @@ pub fn handle_chat(mut stream: TcpStream, req: Request, engine: &Arc<Engine>) {
                 None,
                 None,
             ));
-            let res = engine.run_chat_inner_with_prefill(
-                &messages,
+            let res = engine.run_prepared_chat(
+                &prompt,
                 &p,
                 prefill.as_ref(),
                 |chunk, is_reasoning| {
@@ -511,7 +542,11 @@ pub fn handle_chat(mut stream: TcpStream, req: Request, engine: &Arc<Engine>) {
                     }
                     // Strip `<tool_call>` XML from the content stream and
                     // report the parsed calls as OpenAI tool-call deltas.
-                    let (content, calls) = tool_stream.push(chunk);
+                    let (content, calls) = if tools_supported {
+                        tool_stream.push(chunk)
+                    } else {
+                        (chunk.to_owned(), Vec::new())
+                    };
                     let mut ok = true;
                     if !content.is_empty() {
                         ok &= emit(chat_chunk_json(
@@ -601,12 +636,13 @@ pub fn handle_chat(mut stream: TcpStream, req: Request, engine: &Arc<Engine>) {
                             None,
                         ));
                     }
-                    let finish =
-                        if tool_stream.any_calls() || !parse_tool_calls(&r.text).1.is_empty() {
-                            "tool_calls"
-                        } else {
-                            r.finish_reason.as_str()
-                        };
+                    let finish = if tools_supported
+                        && (tool_stream.any_calls() || !parse_tool_calls(&r.text).1.is_empty())
+                    {
+                        "tool_calls"
+                    } else {
+                        r.finish_reason.as_str()
+                    };
                     emit(chat_chunk_json(
                         &id,
                         &model_name,
@@ -640,16 +676,19 @@ pub fn handle_chat(mut stream: TcpStream, req: Request, engine: &Arc<Engine>) {
         }
         // Final chunk carries aggregate usage (OpenAI uses choices: []).
         let mut final_chunk: Vec<(String, Json)> = vec![
-            ("id".into(), Json::Str(id.clone())),
-            ("object".into(), Json::Str("chat.completion.chunk".into())),
-            ("created".into(), Json::Num(now())),
-            ("model".into(), Json::Str(model_name.clone())),
-            ("choices".into(), Json::Arr(Vec::new())),
+            ("id".into(), Json::String(id.clone())),
+            (
+                "object".into(),
+                Json::String("chat.completion.chunk".into()),
+            ),
+            ("created".into(), Json::from(now())),
+            ("model".into(), Json::String(model_name.clone())),
+            ("choices".into(), Json::Array(Vec::new())),
         ];
         if params.include_usage {
             final_chunk.push(("usage".into(), usage_from(&results)));
         }
-        sse.write_chunk(&format!("data: {}\n\n", Json::Obj(final_chunk)));
+        sse.write_chunk(&format!("data: {}\n\n", crate::json::object(final_chunk)));
         sse.write_chunk("data: [DONE]\n\n");
         sse.end();
     } else {
@@ -657,13 +696,7 @@ pub fn handle_chat(mut stream: TcpStream, req: Request, engine: &Arc<Engine>) {
         for seed in &seeds {
             let mut p = params.clone();
             p.seed = *seed;
-            match engine.run_chat_inner_with_prefill(
-                &messages,
-                &p,
-                prefill.as_ref(),
-                |_, _| true,
-                |_| {},
-            ) {
+            match engine.run_prepared_chat(&prompt, &p, prefill.as_ref(), |_, _| true, |_| {}) {
                 Ok(r) => results.push(r),
                 Err(e) => {
                     let (s, b) = json_error(500, &e, "server_error");
@@ -675,14 +708,14 @@ pub fn handle_chat(mut stream: TcpStream, req: Request, engine: &Arc<Engine>) {
         let choices: Vec<Json> = results
             .iter()
             .enumerate()
-            .map(|(i, r)| chat_choice(r, i, params.logprobs))
+            .map(|(i, r)| chat_choice(r, i, params.logprobs, tools_supported))
             .collect();
-        let resp = Json::Obj(vec![
-            ("id".into(), Json::Str(id)),
-            ("object".into(), Json::Str("chat.completion".into())),
-            ("created".into(), Json::Num(now())),
-            ("model".into(), Json::Str(model_name)),
-            ("choices".into(), Json::Arr(choices)),
+        let resp = crate::json::object([
+            ("id".into(), Json::String(id)),
+            ("object".into(), Json::String("chat.completion".into())),
+            ("created".into(), Json::from(now())),
+            ("model".into(), Json::String(model_name)),
+            ("choices".into(), Json::Array(choices)),
             ("usage".into(), usage_from(&results)),
         ]);
         respond(&mut stream, 200, "application/json", &resp.to_string());
@@ -713,8 +746,8 @@ pub fn handle_completions(mut stream: TcpStream, req: Request, engine: &Arc<Engi
     }
     // prompt may be a string or an array of strings.
     let prompt = match body.get("prompt") {
-        Some(Json::Str(s)) => s.clone(),
-        Some(Json::Arr(a)) => a
+        Some(Json::String(s)) => s.clone(),
+        Some(Json::Array(a)) => a
             .iter()
             .filter_map(|x| x.as_str())
             .collect::<Vec<_>>()
@@ -856,12 +889,12 @@ pub fn handle_completions(mut stream: TcpStream, req: Request, engine: &Arc<Engi
             .enumerate()
             .map(|(i, r)| completion_choice(r, i, params.logprobs))
             .collect();
-        let resp = Json::Obj(vec![
-            ("id".into(), Json::Str(id)),
-            ("object".into(), Json::Str("text_completion".into())),
-            ("created".into(), Json::Num(now())),
-            ("model".into(), Json::Str(model_name)),
-            ("choices".into(), Json::Arr(choices)),
+        let resp = crate::json::object([
+            ("id".into(), Json::String(id)),
+            ("object".into(), Json::String("text_completion".into())),
+            ("created".into(), Json::from(now())),
+            ("model".into(), Json::String(model_name)),
+            ("choices".into(), Json::Array(choices)),
             ("usage".into(), usage_from(&results)),
         ]);
         respond(&mut stream, 200, "application/json", &resp.to_string());
@@ -951,7 +984,7 @@ mod tests {
 
         let j = crate::json::parse(body(&r)).unwrap();
 
-        let choices = j.get("choices").unwrap().as_arr().unwrap();
+        let choices = j.get("choices").unwrap().as_array().unwrap();
 
         assert_eq!(choices.len(), 2);
 
@@ -971,13 +1004,13 @@ mod tests {
                 .unwrap()
                 .get("content")
                 .unwrap()
-                .as_arr()
+                .as_array()
                 .unwrap();
 
             assert!(!lp.is_empty());
 
             assert_eq!(
-                lp[0].get("top_logprobs").unwrap().as_arr().unwrap().len(),
+                lp[0].get("top_logprobs").unwrap().as_array().unwrap().len(),
                 1
             );
 
@@ -1005,31 +1038,31 @@ mod tests {
 
         let j = crate::json::parse(body(&r)).unwrap();
 
-        let choices = j.get("choices").unwrap().as_arr().unwrap();
+        let choices = j.get("choices").unwrap().as_array().unwrap();
 
         assert_eq!(choices.len(), 2);
 
         let lp = choices[0].get("logprobs").unwrap();
 
-        let texts = lp.get("tokens").unwrap().as_arr().unwrap();
+        let texts = lp.get("tokens").unwrap().as_array().unwrap();
 
-        let values = lp.get("token_logprobs").unwrap().as_arr().unwrap();
+        let values = lp.get("token_logprobs").unwrap().as_array().unwrap();
 
-        let offsets = lp.get("text_offset").unwrap().as_arr().unwrap();
+        let offsets = lp.get("text_offset").unwrap().as_array().unwrap();
 
         assert_eq!(texts.len(), values.len());
 
         assert_eq!(texts.len(), offsets.len());
 
-        let tops = lp.get("top_logprobs").unwrap().as_arr().unwrap();
+        let tops = lp.get("top_logprobs").unwrap().as_array().unwrap();
 
-        let first = tops[0].as_arr().unwrap();
+        let first = tops[0].as_array().unwrap();
 
         assert_eq!(first.len(), 2);
 
         // OpenAI shape: an array of {token: logprob} maps, not bare numbers.
 
-        assert!(first[0].as_obj().is_some(), "entry={:?}", first[0]);
+        assert!(first[0].as_object().is_some(), "entry={:?}", first[0]);
     }
 
     #[test]
@@ -1070,7 +1103,7 @@ mod tests {
         for (i, chunk) in sse_chunks(body(&r)).iter().enumerate() {
             let Some(choice) = chunk
                 .get("choices")
-                .and_then(|v| v.as_arr())
+                .and_then(|v| v.as_array())
                 .and_then(|a| a.first())
             else {
                 continue;
@@ -1123,7 +1156,7 @@ mod tests {
 
         assert!(last
             .get("choices")
-            .and_then(|v| v.as_arr())
+            .and_then(|v| v.as_array())
             .is_some_and(|a| a.is_empty()));
 
         assert!(last
@@ -1221,7 +1254,7 @@ mod tests {
     fn tool_call_delta_has_openai_shape() {
         let first = tool_call_delta(2, Some("call_2"), Some("f"), None);
 
-        let arr = first.as_arr().unwrap();
+        let arr = first.as_array().unwrap();
 
         assert_eq!(arr.len(), 1);
 
@@ -1241,7 +1274,7 @@ mod tests {
 
         let second = tool_call_delta(2, None, None, Some("{\"x\":1}"));
 
-        let call = &second.as_arr().unwrap()[0];
+        let call = &second.as_array().unwrap()[0];
 
         assert!(call.get("id").is_none());
 
@@ -1271,7 +1304,7 @@ mod tests {
 
         assert!(chunk
             .get("choices")
-            .and_then(|v| v.as_arr())
+            .and_then(|v| v.as_array())
             .and_then(|a| a.first())
             .and_then(|c| c.get("delta"))
             .and_then(|d| d.get("tool_calls"))
