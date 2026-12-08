@@ -245,7 +245,14 @@ fn scalar_matmul(
 /// sgemm computes C = alpha*A*B + beta*C. Let A = X (m=x_rows, k=x_cols),
 /// B = W^T (k=x_cols, n=w_rows). W is row-major (w_rows, x_cols) so W^T has
 /// row stride 1 and col stride x_cols. C = Y (m=x_rows, n=w_rows) row-major.
-fn blas_matmul(x: &[f32], x_rows: usize, x_cols: usize, w: &[f32], w_rows: usize, y: &mut [f32]) {
+pub(crate) fn blas_matmul(
+    x: &[f32],
+    x_rows: usize,
+    x_cols: usize,
+    w: &[f32],
+    w_rows: usize,
+    y: &mut [f32],
+) {
     if x_rows == 0 || w_rows == 0 || x_cols == 0 {
         return;
     }

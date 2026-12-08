@@ -329,7 +329,12 @@ struct ModelLease<'a> {
 impl ModelLease<'_> {
     fn decode(&mut self, token: u32, deadline: Instant) -> Result<Vec<f32>, String> {
         let engine = self.engine;
-        let Some(batch) = engine.decode_batch.as_ref() else {
+        // MTP draft state and image rows only advance on the per-token path.
+        let Some(batch) = engine
+            .decode_batch
+            .as_ref()
+            .filter(|_| crate::model::supports_decode_batch(&***self))
+        else {
             return self.advance(&[token], true);
         };
         if deadline.saturating_duration_since(Instant::now()) <= batch.wait
@@ -772,6 +777,11 @@ impl Engine {
         let mut decoder = self.tokenizer.stream();
         let mut output_stopped = false;
         let mut finish = String::from("length");
+        // MTP draft queue: proposals are accepted only when they match the
+        // target sample, so seeded sampling and logprobs stay exact.
+        let mut draft = std::collections::VecDeque::new();
+        let mut proposed_count = 0usize;
+        let mut accepted_count = 0usize;
 
         #[cfg(feature = "gpu")]
         let device_spec = SampleSpec {
@@ -884,6 +894,19 @@ impl Engine {
                 break;
             }
 
+            // Accept proposals only when they match the target sample. This
+            // also preserves seeded sampling, penalties and target logprobs.
+            let tok = match draft.pop_front() {
+                Some(proposed) if proposed == tok => {
+                    accepted_count += 1;
+                    proposed
+                }
+                _ => {
+                    draft.clear();
+                    tok
+                }
+            };
+
             // Reasoning delimiters toggle the output stream but are never
             // emitted. They must still be fed through the model: skipping
             // forward() would desync the KV cache / recurrent state / position
@@ -920,6 +943,10 @@ impl Engine {
                 finish = "stop".into();
                 break;
             }
+            if !device_sampling && draft.is_empty() {
+                draft = model.draft_mtp(tok, max_tokens - step - 1, deadline)?;
+                proposed_count += draft.len();
+            }
             logits = model.decode(tok, deadline)?;
 
             // Report decode progress every DECODE_BATCH generated tokens.
@@ -932,6 +959,9 @@ impl Engine {
                     generated as f64 / secs
                 );
             }
+        }
+        if debug && proposed_count != 0 {
+            eprintln!("[mtp] accepted {accepted_count}/{proposed_count} draft tokens");
         }
         let decode_secs = decode_start.elapsed().as_secs_f64().max(1e-6);
 
@@ -1029,6 +1059,30 @@ impl Engine {
         messages: &[Message],
         params: &Params,
     ) -> Result<PreparedChat, String> {
+        let prompt = self.render_chat_prompt(messages, params)?;
+        #[cfg(feature = "hf-chat-template")]
+        if self.checkpoint_template.is_some() {
+            // The checkpoint template, not enable_thinking alone, decides
+            // whether the generation prefix opened a reasoning segment.
+            return Ok(PreparedChat {
+                start_in_reasoning: self.reasoning_tokens.is_some()
+                    && prompt.trim_end().ends_with("<think>"),
+                ids: self.tokenizer.encode(&prompt)?,
+            });
+        }
+        Ok(PreparedChat {
+            ids: self.tokenizer.encode(&prompt)?,
+            start_in_reasoning: params.enable_thinking,
+        })
+    }
+
+    /// Render the chat prompt text without tokenizing it. Multimodal
+    /// requests split it on the image marker before encoding each section.
+    pub(crate) fn render_chat_prompt(
+        &self,
+        messages: &[Message],
+        params: &Params,
+    ) -> Result<String, String> {
         if !self.supports_tools()
             && (params.tools.is_some()
                 || messages.iter().any(|m| {
@@ -1040,23 +1094,40 @@ impl Engine {
         let messages = apply_response_format_chat(messages, params.response_format);
         #[cfg(feature = "hf-chat-template")]
         if let Some(template) = &self.checkpoint_template {
-            let prompt =
-                template.render(messages, params.tools.as_ref(), params.enable_thinking)?;
-            return Ok(PreparedChat {
-                // The checkpoint template, not enable_thinking alone, decides
-                // whether the generation prefix opened a reasoning segment.
-                start_in_reasoning: self.reasoning_tokens.is_some()
-                    && prompt.trim_end().ends_with("<think>"),
-                ids: self.tokenizer.encode(&prompt)?,
-            });
+            return template.render(messages, params.tools.as_ref(), params.enable_thinking);
         }
         let format = self
             .chat_format
             .ok_or("model does not support chat completions")?;
-        let prompt = format.render(messages, params.tools.as_ref(), params.enable_thinking);
-        Ok(PreparedChat {
-            ids: self.tokenizer.encode(&prompt)?,
-            start_in_reasoning: params.enable_thinking,
+        Ok(format.render(messages, params.tools.as_ref(), params.enable_thinking))
+    }
+
+    /// Prefill a multimodal prompt: encode each text section around the image
+    /// markers, run the vision tower per image, and capture the state.
+    pub(crate) fn prepare_image_chat_prefill(
+        &self,
+        messages: &[Message],
+        images: &[String],
+        params: &Params,
+    ) -> Result<PrefillState, String> {
+        let prompt = self.render_chat_prompt(messages, params)?;
+        let marker = crate::vision::IMAGE_MARKER;
+        let mut sections = Vec::new();
+        for section in prompt.split(marker) {
+            sections.push(self.tokenizer.encode(section)?);
+        }
+        if sections.len() != images.len() + 1 {
+            return Err("image markers in the prompt do not match the image inputs".into());
+        }
+        let markers = self.tokenizer.encode(marker)?;
+        let mut model = self.acquire_model();
+        model.reset();
+        let ids = model.prepare_visual_prompt(sections, images, &markers, params.deadline)?;
+        let (logits, _) = Self::prefill(&mut **model, &ids, params.deadline)?;
+        Ok(PrefillState {
+            model: model.snapshot(),
+            logits,
+            prompt_tokens: ids.len(),
         })
     }
 
@@ -1273,7 +1344,7 @@ fn sample_softmax(logits: &[f32], temp: f32, rng: &mut Rng) -> u32 {
     (logits.len() - 1) as u32
 }
 
-fn argmax(v: &[f32]) -> u32 {
+pub(crate) fn argmax(v: &[f32]) -> u32 {
     let mut best = 0usize;
     let mut bv = f32::NEG_INFINITY;
     for (i, &x) in v.iter().enumerate() {
@@ -2501,6 +2572,8 @@ mod tests {
             threads,
             &weight_mode,
             crate::model::GpuWeightMode::FoldedF16,
+            None,
+            crate::vision::Mode::Off,
         )
         .unwrap();
 
@@ -2610,6 +2683,8 @@ mod tests {
             threads,
             &weight_mode,
             crate::model::GpuWeightMode::FoldedF16,
+            None,
+            crate::vision::Mode::Off,
         )
         .unwrap();
 
@@ -2705,7 +2780,16 @@ mod tests {
             backend.name()
         );
 
-        let model = crate::model::load(&dir, 4096, threads, &weight_mode, gpu_weights).unwrap();
+        let model = crate::model::load(
+            &dir,
+            4096,
+            threads,
+            &weight_mode,
+            gpu_weights,
+            None,
+            crate::vision::Mode::Off,
+        )
+        .unwrap();
         let tok_path = std::path::Path::new(&dir).join("tokenizer.json");
         let tokenizer = Tokenizer::load(&tok_path.to_string_lossy()).unwrap();
 

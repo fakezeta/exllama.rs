@@ -29,6 +29,7 @@ mod tensor;
 mod testutil;
 mod threadpool;
 mod tokenizer;
+mod vision;
 
 use std::env;
 use std::net::{TcpListener, ToSocketAddrs};
@@ -60,6 +61,12 @@ struct Cli {
     /// Number of decoding instances sharing the loaded weights.
     instances: usize,
     independent_concurrency: bool,
+    /// Enable the Qwen3.5 MTP draft head (CPU backend only).
+    mtp: bool,
+    /// Maximum MTP draft tokens per round.
+    draft_tokens: usize,
+    /// Vision tower placement for multimodal checkpoints.
+    vision: vision::Mode,
 }
 
 fn print_usage() {
@@ -83,6 +90,9 @@ fn print_usage() {
                --compute <BACKEND>   auto (best, default) | blas | gpu | scalar\n\
                --instances <N>       Concurrent decoding instances (default 1)\n\
                --independent-concurrency  Run each instance independently instead of batching decode\n\
+               -mtp, --mtp              Enable Qwen3.5 MTP drafting on CPU\n\
+               --draft-tokens <N>   Maximum MTP draft tokens per round (default 3)\n\
+               --vision <MODE>     Enable the vision tower on cpu or gpu\n\
            -h, --help                Show this help"
     );
 }
@@ -104,6 +114,9 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         compute: "auto".into(),
         instances: 1,
         independent_concurrency: false,
+        mtp: false,
+        draft_tokens: 3,
+        vision: vision::Mode::Off,
     };
     // A single iterator owns argument advancement. The old code incremented
     // `i` both inside a value closure and after each match arm — easy to
@@ -158,6 +171,20 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                 cli.instances = value()?.parse().map_err(|_| "invalid --instances")?;
             }
             "--independent-concurrency" => cli.independent_concurrency = true,
+            "--vision" => {
+                cli.vision = match value()?.as_str() {
+                    "cpu" => vision::Mode::Cpu,
+                    "gpu" => vision::Mode::Gpu,
+                    _ => return Err("--vision must be cpu or gpu".into()),
+                };
+            }
+            "-mtp" | "--mtp" => cli.mtp = true,
+            "--draft-tokens" => {
+                cli.draft_tokens = value()?.parse().map_err(|_| "invalid --draft-tokens")?;
+                if cli.draft_tokens == 0 {
+                    return Err("--draft-tokens must be > 0".into());
+                }
+            }
             _ => return Err(format!("unknown argument: {}", a)),
         }
     }
@@ -179,6 +206,17 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     }
     if cli.instances == 0 || cli.instances > MAX_INSTANCES {
         return Err(format!("--instances must be in 1..={}", MAX_INSTANCES));
+    }
+    if cli.vision == vision::Mode::Gpu {
+        #[cfg(feature = "gpu")]
+        let available = compute::device().is_some();
+        #[cfg(not(feature = "gpu"))]
+        let available = false;
+        if !available {
+            return Err(
+                "--vision gpu requires a CUDA or Metal device and matching build feature".into(),
+            );
+        }
     }
     Ok(cli)
 }
@@ -217,6 +255,8 @@ fn main() -> ExitCode {
         cli.threads,
         &cli.weight_mode,
         cli.gpu_weight_mode,
+        cli.mtp.then_some(cli.draft_tokens),
+        cli.vision,
     ) {
         Ok(m) => m,
         Err(e) => {
@@ -427,5 +467,31 @@ mod tests {
         assert_eq!(cli.context_size, 1024);
         assert_eq!(cli.weight_mode, "f16");
         assert_eq!(cli.compute, "auto");
+    }
+
+    #[test]
+    fn cli_parses_vision_modes() {
+        assert_eq!(parse_cli(&args(&[])).unwrap().vision, vision::Mode::Off);
+        assert_eq!(
+            parse_cli(&args(&["--vision", "cpu"])).unwrap().vision,
+            vision::Mode::Cpu
+        );
+        // `gpu` is only accepted when the build can actually find a device;
+        // a plain CPU build must reject it.
+        #[cfg(not(feature = "gpu"))]
+        assert!(parse_cli(&args(&["--vision", "gpu"])).is_err());
+        assert!(parse_cli(&args(&["--vision", "auto"])).is_err());
+    }
+
+    #[test]
+    fn cli_configures_mtp_draft_tokens() {
+        assert!(!parse_cli(&args(&[])).unwrap().mtp);
+        let cli = parse_cli(&args(&["-mtp"])).unwrap();
+        assert!(cli.mtp);
+        assert_eq!(cli.draft_tokens, 3);
+        let cli = parse_cli(&args(&["--mtp", "--draft-tokens", "5"])).unwrap();
+        assert!(cli.mtp);
+        assert_eq!(cli.draft_tokens, 5);
+        assert!(parse_cli(&args(&["-mtp", "--draft-tokens", "0"])).is_err());
     }
 }

@@ -15,6 +15,7 @@ use crate::exl3::{
 use crate::gpu::{GpuRunner, GpuSnapshot, GpuWeights};
 use crate::json::Json;
 use crate::tensor::{dot, matmul_t, F16Matrix, Matrix};
+use crate::vision::{self, PromptToken};
 
 pub struct Qwen35Config {
     pub num_layers: usize,
@@ -140,6 +141,10 @@ struct ModelState {
     position: usize,
     full: Vec<(Vec<u16>, Vec<u16>)>,
     linear: Vec<(Vec<f32>, usize, Vec<f32>)>,
+    /// Post-final-norm hidden state of the last token, for the MTP draft head.
+    mtp_hidden: Vec<f32>,
+    /// Image prompt rows (multimodal requests), if any.
+    visual_prompt: Option<Arc<vision::Prompt>>,
     #[cfg(feature = "gpu")]
     gpu: Option<GpuSnapshot>,
 }
@@ -190,6 +195,14 @@ struct ModelCore {
     /// Zeroed templates used to allocate fresh instance state.
     full_template: Vec<FullAttnState>,
     linear_template: Vec<LinearAttnState>,
+    /// Number of MTP draft layers (0 = drafting disabled).
+    mtp_layers: usize,
+    /// Maximum proposals per draft round.
+    draft_tokens: usize,
+    /// M-RoPE section split (temporal, height, width), clamped to rope_half.
+    mrope_section: [usize; 3],
+    /// Vision tower, when the checkpoint and CLI enabled it.
+    vision: Option<vision::Vision>,
 }
 
 /// Precomputed RoPE tables and zeroed per-instance state templates. Shared by
@@ -259,6 +272,10 @@ pub struct Qwen35 {
     position: usize,
     full_states: Vec<FullAttnState>,
     linear_states: Vec<LinearAttnState>,
+    /// Post-final-norm hidden state of the last processed token (MTP draft).
+    mtp_hidden: Vec<f32>,
+    /// Image prompt rows for the current request (multimodal).
+    visual_prompt: Option<Arc<vision::Prompt>>,
     /// Reusable input-side scratch for quantized matmuls (sized to the largest
     /// in_features). Per-instance, so independent instances never contend.
     mat_scratch: Mutex<Vec<f32>>,
@@ -315,6 +332,9 @@ fn token_ids(value: &Json) -> Vec<u32> {
 }
 
 impl Qwen35 {
+    // The nine arguments are flat load-time knobs; bundling them would only
+    // add an intermediate struct used at a single call site.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn load(
         dir: &Path,
         cfg: &Json,
@@ -322,6 +342,8 @@ impl Qwen35 {
         context_size: usize,
         threads: usize,
         weight_mode: &str,
+        draft_tokens: Option<usize>,
+        vision_mode: crate::vision::Mode,
         #[cfg_attr(not(feature = "gpu"), allow(unused_variables))] gpu_weight_mode: GpuWeightMode,
     ) -> Result<LoadedModel, String> {
         let tc = cfg.get("text_config").unwrap_or(cfg);
@@ -368,7 +390,18 @@ impl Qwen35 {
         };
         validate_model_config(&config)?;
 
-        let checkpoint = Checkpoint::open(dir)?;
+        #[cfg(feature = "gpu")]
+        if draft_tokens.is_some() && crate::compute::backend() == crate::compute::Backend::Gpu {
+            return Err("MTP requires a CPU backend (--compute blas or scalar)".into());
+        }
+
+        let mtp_layers = cfg_num(tc, "mtp_num_hidden_layers", 0)?;
+        let mtp_dedicated_embeddings = tc
+            .get("mtp_use_dedicated_embeddings")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let checkpoint = Checkpoint::open(dir, draft_tokens.is_some())?;
         // Use shard names, not the config wrapper or loaded weight map. Some
         // checkpoints put text blocks under language_model but the plain
         // embedding under model (beside the quantized lm_head).
@@ -384,11 +417,41 @@ impl Qwen35 {
             "model."
         };
         let selection = WeightSelection {
-            include: &|name| !name.starts_with("model.visual."),
+            include: &|name| {
+                !name.starts_with(crate::exl3::VISION_PREFIX)
+                    && (draft_tokens.is_some() || !name.starts_with("mtp."))
+            },
             embeddings: &[if has_nested { nested } else { flat }],
         };
         let (rope_cos, rope_sin, rope_half, full_states, linear_states) =
             build_tables_and_states(&config, context_size);
+
+        let mut mrope_section = [11, 11, 10];
+        if let Some(sections) = rope.get("mrope_section").and_then(|v| v.as_array()) {
+            for (dst, src) in mrope_section.iter_mut().zip(sections) {
+                *dst = crate::json::as_usize(src).unwrap_or(*dst).min(rope_half);
+            }
+        }
+
+        let visual = checkpoint.load_vision(vision_mode)?;
+        let vision_packed = {
+            #[cfg(feature = "gpu")]
+            {
+                gpu_weight_mode.packed(crate::compute::device().is_some_and(|d| d.is_cuda()))
+            }
+            #[cfg(not(feature = "gpu"))]
+            {
+                false
+            }
+        };
+        let vision = vision::Vision::load(
+            vision_mode,
+            visual,
+            cfg,
+            dir,
+            config.hidden_size,
+            vision_packed,
+        )?;
 
         #[cfg(feature = "gpu")]
         let (gpu, host) = if crate::compute::backend() == crate::compute::Backend::Gpu {
@@ -441,23 +504,37 @@ impl Qwen35 {
             rope_half,
             full_template: full_states.clone(),
             linear_template: linear_states.clone(),
+            mtp_layers: 0,
+            draft_tokens: 0,
+            mrope_section,
+            vision,
         });
-        let cfg = &core.config;
+        let mut instance = Self {
+            core,
+            position: 0,
+            full_states,
+            linear_states,
+            mtp_hidden: Vec::new(),
+            visual_prompt: None,
+            mat_scratch: Mutex::new(Vec::new()),
+            #[cfg(feature = "gpu")]
+            gpu,
+        };
+        if let Some(tokens) = draft_tokens {
+            if mtp_dedicated_embeddings {
+                return Err("MTP with dedicated embeddings is unsupported".into());
+            }
+            instance.enable_mtp(mtp_layers, tokens)?;
+            eprintln!("[init] MTP enabled (up to {tokens} draft tokens)");
+        }
+        let cfg = &instance.core.config;
         Ok(LoadedModel {
             architecture: architecture.to_owned(),
             num_layers: cfg.num_layers,
             hidden_size: cfg.hidden_size,
             vocab_size: cfg.vocab_size,
             default_enable_thinking: cfg.default_enable_thinking(),
-            decoder: Box::new(Self {
-                core,
-                position: 0,
-                full_states,
-                linear_states,
-                mat_scratch: Mutex::new(Vec::new()),
-                #[cfg(feature = "gpu")]
-                gpu,
-            }),
+            decoder: Box::new(instance),
         })
     }
 
@@ -474,6 +551,8 @@ impl Qwen35 {
             position: 0,
             full_states: self.core.full_template.clone(),
             linear_states: self.core.linear_template.clone(),
+            mtp_hidden: Vec::new(),
+            visual_prompt: None,
             mat_scratch: Mutex::new(Vec::new()),
             #[cfg(feature = "gpu")]
             gpu,
@@ -496,6 +575,8 @@ impl Qwen35 {
 
     pub fn reset(&mut self) {
         self.position = 0;
+        self.mtp_hidden.clear();
+        self.set_visual_prompt(None);
         #[cfg(feature = "gpu")]
         if let Some(g) = &mut self.gpu {
             g.reset().expect("reset GPU state");
@@ -518,11 +599,6 @@ impl Qwen35 {
         let used = self.position * kv;
         ModelState {
             position: self.position,
-            #[cfg(feature = "gpu")]
-            gpu: self
-                .gpu
-                .as_ref()
-                .map(|g| g.snapshot().expect("snapshot GPU state")),
             full: self
                 .full_states
                 .iter()
@@ -533,6 +609,13 @@ impl Qwen35 {
                 .iter()
                 .map(|s| (s.conv.clone(), s.conv_pos, s.state.clone()))
                 .collect(),
+            mtp_hidden: self.mtp_hidden.clone(),
+            visual_prompt: self.visual_prompt.clone(),
+            #[cfg(feature = "gpu")]
+            gpu: self
+                .gpu
+                .as_ref()
+                .map(|g| g.snapshot().expect("snapshot GPU state")),
         }
     }
 
@@ -557,6 +640,8 @@ impl Qwen35 {
             dst.conv_pos = *conv_pos;
             dst.state.copy_from_slice(recurrent);
         }
+        self.mtp_hidden.clone_from(&state.mtp_hidden);
+        self.set_visual_prompt(state.visual_prompt.clone());
     }
 
     /// Return a weight matrix by unprefixed name, trying the language-model
@@ -826,18 +911,33 @@ impl Qwen35 {
     }
 
     /// Apply RoPE to the first `dim` elements of each head in `x`
-    /// (head-major layout: head h starts at h*head_len).
+    /// (head-major layout: head h starts at h*head_len). Image rows carry
+    /// precomputed mrope phases; text rows use the regular table at their
+    /// text position (which diverges from the KV slot after an image).
     fn apply_rope(&self, x: &mut [f32], head_len: usize, num_heads: usize, pos: usize) {
         let half = self.core.rope_half;
         if half == 0 || pos >= self.core.context_size {
             return;
         }
-        let table_base = pos * half;
+        let (cos, sin) =
+            if let Some((_, cos, sin)) = self.visual_prompt.as_ref().and_then(|p| p.image(pos)) {
+                (cos, sin)
+            } else {
+                let text_position = self
+                    .visual_prompt
+                    .as_ref()
+                    .map_or(pos, |p| p.text_position(pos));
+                let base = text_position * half;
+                (
+                    &self.core.rope_cos[base..base + half],
+                    &self.core.rope_sin[base..base + half],
+                )
+            };
         for h in 0..num_heads {
             let base = h * head_len;
             for d in 0..half {
-                let c = self.core.rope_cos[table_base + d];
-                let s = self.core.rope_sin[table_base + d];
+                let c = cos[d];
+                let s = sin[d];
                 let a = x[base + d];
                 let b = x[base + d + half];
                 x[base + d] = a * c - b * s;
@@ -846,30 +946,31 @@ impl Qwen35 {
         }
     }
 
-    /// One full-attention (GQA) layer.
+    /// One full-attention (GQA) layer. `layer` is the weight-name prefix
+    /// (`layers.N` for the text decoder, `mtp.layers.N` for the draft head).
     fn forward_full_attn(
         &mut self,
-        layer: usize,
+        layer: &str,
         x: &[f32],
         state_idx: usize,
         pos: usize,
     ) -> Result<Vec<f32>, String> {
         let cfg = &self.core.config;
-        let norm_w = self.vec(&format!("layers.{}.input_layernorm.weight", layer))?;
+        let norm_w = self.vec(&format!("{layer}.input_layernorm.weight"))?;
         let xn = Self::rms_norm(x, norm_w, cfg.rms_norm_eps);
 
-        let qp = self.linear(&xn, &format!("layers.{}.self_attn.q_proj", layer))?;
-        let kp = self.linear(&xn, &format!("layers.{}.self_attn.k_proj", layer))?;
-        let vp = self.linear(&xn, &format!("layers.{}.self_attn.v_proj", layer))?;
+        let qp = self.linear(&xn, &format!("{layer}.self_attn.q_proj"))?;
+        let kp = self.linear(&xn, &format!("{layer}.self_attn.k_proj"))?;
+        let vp = self.linear(&xn, &format!("{layer}.self_attn.v_proj"))?;
         let attn = self.full_attention_row(layer, state_idx, pos, [&qp, &kp, &vp])?;
-        let y = self.linear(&attn, &format!("layers.{}.self_attn.o_proj", layer))?;
+        let y = self.linear(&attn, &format!("{layer}.self_attn.o_proj"))?;
         self.check_hidden_width(layer, "o_proj", y.len())?;
         Ok(y)
     }
 
     fn full_attention_row(
         &mut self,
-        layer: usize,
+        layer: &str,
         state_idx: usize,
         pos: usize,
         [qp, kp, vp]: [&[f32]; 3],
@@ -891,8 +992,8 @@ impl Qwen35 {
         let mut k = kp[..nkv * hd].to_vec();
 
         // Per-head RMSNorm (zero-centered) on q and k.
-        let qn_w = self.vec(&format!("layers.{}.self_attn.q_norm.weight", layer))?;
-        let kn_w = self.vec(&format!("layers.{}.self_attn.k_norm.weight", layer))?;
+        let qn_w = self.vec(&format!("{layer}.self_attn.q_norm.weight"))?;
+        let kn_w = self.vec(&format!("{layer}.self_attn.k_norm.weight"))?;
         for h in 0..nh {
             let s = &mut q[h * hd..(h + 1) * hd];
             let ss: f32 = s.iter().map(|v| v * v).sum();
@@ -1080,7 +1181,7 @@ impl Qwen35 {
 
     fn check_hidden_width(
         &self,
-        layer: usize,
+        layer: impl std::fmt::Display,
         projection: &str,
         width: usize,
     ) -> Result<(), String> {
@@ -1125,16 +1226,29 @@ impl Qwen35 {
 
     fn forward_token(&mut self, token: u32, need_logits: bool) -> Result<Option<Vec<f32>>, String> {
         let num_layers = self.core.config.num_layers;
-        let hs = self.core.config.hidden_size;
-        let eps = self.core.config.rms_norm_eps;
-        let mut x = self.embedding_row(token)?;
+        // Image rows replace the token embedding (multimodal prompt).
+        let mut x = match self
+            .visual_prompt
+            .as_ref()
+            .and_then(|p| p.image(self.position))
+        {
+            Some((embedding, _, _)) => embedding.to_vec(),
+            None => self.embedding_row(token)?,
+        };
+        // Advance the MTP draft head with the previous token's post-norm
+        // hidden state before the target layers consume this token.
+        if self.core.mtp_layers != 0 {
+            let previous = std::mem::take(&mut self.mtp_hidden);
+            self.mtp_step(&previous, &x, self.position)?;
+        }
 
         let pos = self.position;
         let mut full_idx = 0usize;
         let mut linear_idx = 0usize;
         for i in 0..num_layers {
+            let layer = format!("layers.{i}");
             let attn = if self.core.config.is_full_layer(i) {
-                let y = self.forward_full_attn(i, &x, full_idx, pos)?;
+                let y = self.forward_full_attn(&layer, &x, full_idx, pos)?;
                 full_idx += 1;
                 y
             } else {
@@ -1142,36 +1256,65 @@ impl Qwen35 {
                 linear_idx += 1;
                 y
             };
-            for (j, v) in attn.iter().enumerate() {
-                x[j] += v;
+            for (dst, v) in x.iter_mut().zip(attn) {
+                *dst += v;
             }
-
-            // MLP.
-            let norm_w = self.vec(&format!("layers.{}.post_attention_layernorm.weight", i))?;
-            let xn = Self::rms_norm(&x, norm_w, eps);
-            let gate = self.linear(&xn, &format!("layers.{}.mlp.gate_proj", i))?;
-            let up = self.linear(&xn, &format!("layers.{}.mlp.up_proj", i))?;
-            let act = Self::swiglu(i, gate, &up)?;
-            let mlp_out = self.linear(&act, &format!("layers.{}.mlp.down_proj", i))?;
-            if mlp_out.len() != hs {
-                return Err(format!("layer {}: unexpected down_proj shape", i));
-            }
-            for (j, v) in mlp_out.iter().enumerate() {
-                x[j] += v;
-            }
+            self.apply_mlp(&layer, &mut x)?;
         }
 
         self.position += 1;
 
         // Final norm + lm_head: only when the caller (the last prompt token or
-        // a decode step) actually consumes the logits.
-        if !need_logits {
+        // a decode step) actually consumes the logits. With MTP enabled the
+        // final-normed hidden state is always needed (draft cache input),
+        // even when the logits are not consumed.
+        let final_w = self.vec("norm.weight")?;
+        let xf = Self::rms_norm(&x, final_w, self.core.config.rms_norm_eps);
+        if self.core.mtp_layers != 0 {
+            self.mtp_hidden = xf.clone();
+        }
+        if !need_logits && self.core.mtp_layers == 0 {
             return Ok(None);
         }
-        self.output_logits(&x).map(Some)
+        let logits = self.linear(&xf, "lm_head.weight")?;
+        if logits.len() != self.core.config.vocab_size {
+            return Err(format!(
+                "lm_head produced {} logits, expected {}",
+                logits.len(),
+                self.core.config.vocab_size
+            ));
+        }
+        Ok(Some(logits))
     }
 
-    fn swiglu(layer: usize, mut gate: Vec<f32>, up: &[f32]) -> Result<Vec<f32>, String> {
+    /// Residual MLP block: norm -> SwiGLU -> down projection, added to `x`.
+    /// Shared by the text decoder and the MTP draft layers.
+    fn apply_mlp(&self, layer: &str, x: &mut [f32]) -> Result<(), String> {
+        let norm_w = self.vec(&format!("{layer}.post_attention_layernorm.weight"))?;
+        let xn = Self::rms_norm(x, norm_w, self.core.config.rms_norm_eps);
+        let mut gate = self.linear(&xn, &format!("{layer}.mlp.gate_proj"))?;
+        let up = self.linear(&xn, &format!("{layer}.mlp.up_proj"))?;
+        if gate.len() != up.len() || gate.is_empty() {
+            return Err(format!("{layer}: mismatched MLP gate/up shapes"));
+        }
+        for (g, u) in gate.iter_mut().zip(up) {
+            *g = (*g / (1.0 + (-*g).exp())) * u;
+        }
+        let down = self.linear(&gate, &format!("{layer}.mlp.down_proj"))?;
+        if down.len() != x.len() {
+            return Err(format!("{layer}: unexpected down_proj shape"));
+        }
+        for (dst, v) in x.iter_mut().zip(down) {
+            *dst += v;
+        }
+        Ok(())
+    }
+
+    fn swiglu(
+        layer: impl std::fmt::Display,
+        mut gate: Vec<f32>,
+        up: &[f32],
+    ) -> Result<Vec<f32>, String> {
         if gate.len() != up.len() || gate.is_empty() {
             return Err(format!("layer {layer}: mismatched MLP gate/up shapes"));
         }
@@ -1194,6 +1337,246 @@ impl Qwen35 {
             ));
         }
         Ok(logits)
+    }
+
+    /// Attach (or detach) the current request's image prompt. The device
+    /// runner mirrors it so the eager per-token path can consume image rows.
+    pub(crate) fn set_visual_prompt(&mut self, prompt: Option<Arc<vision::Prompt>>) {
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_visual_prompt(prompt.clone());
+        }
+        self.visual_prompt = prompt;
+    }
+
+    /// Build the merged token list for a multimodal prompt: text sections
+    /// interleaved with vision-tower embeddings, each image row carrying its
+    /// own mrope phases. Returns the flat token ids to prefill.
+    pub(crate) fn prepare_visual_prompt(
+        &mut self,
+        text: Vec<Vec<u32>>,
+        images: &[String],
+        marker_ids: &[u32],
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<u32>, String> {
+        let tower = self
+            .core
+            .vision
+            .as_ref()
+            .ok_or("image input requires --vision cpu or --vision gpu")?;
+        if tower.marker_ids() != marker_ids
+            || marker_ids
+                .iter()
+                .any(|&id| id as usize >= self.core.config.vocab_size)
+        {
+            return Err("tokenizer vision marker IDs do not match the model".into());
+        }
+        let reserved = text.iter().map(Vec::len).sum::<usize>() + 2 * images.len();
+        let mut remaining = self
+            .core
+            .context_size
+            .checked_sub(reserved)
+            .ok_or("image prompt exceeds context size")?;
+        let mut ids = Vec::new();
+        let mut tokens = Vec::new();
+        let mut position = 0;
+        let [start, pad, end] = tower.marker_ids();
+        for (i, section) in text.into_iter().enumerate() {
+            for id in section {
+                ids.push(id);
+                tokens.push(PromptToken::Text(position));
+                position += 1;
+            }
+            let Some(url) = images.get(i) else { break };
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err("deadline exceeded before vision encoding".into());
+            }
+            let image = tower.encode(
+                url,
+                remaining.saturating_sub(images.len() - i - 1),
+                deadline,
+            )?;
+            remaining -= image.rows.len();
+            ids.push(start);
+            tokens.push(PromptToken::Text(position));
+            position += 1;
+            let half = self.core.rope_half;
+            for (j, embedding) in image.rows.into_iter().enumerate() {
+                let coordinates = [
+                    position,
+                    position + j / image.width,
+                    position + j % image.width,
+                ];
+                let (sin, cos) = (0..half)
+                    .map(|d| {
+                        let axis = d % 3;
+                        let axis = if d / 3 < self.core.mrope_section[axis] {
+                            axis
+                        } else {
+                            0
+                        };
+                        let at = coordinates[axis] * half + d;
+                        (self.core.rope_sin[at], self.core.rope_cos[at])
+                    })
+                    .unzip();
+                ids.push(pad);
+                tokens.push(PromptToken::Image {
+                    embedding,
+                    cos,
+                    sin,
+                });
+            }
+            position += image.width.max(image.height);
+            ids.push(end);
+            tokens.push(PromptToken::Text(position));
+            position += 1;
+        }
+        self.set_visual_prompt(Some(Arc::new(vision::Prompt {
+            tokens,
+            next_position: position,
+        })));
+        Ok(ids)
+    }
+
+    /// Validate the MTP draft head's weights and allocate its KV layers.
+    /// Must run before any instance is spawned (the core is shared by Arc).
+    fn enable_mtp(&mut self, layers: usize, draft_tokens: usize) -> Result<(), String> {
+        if layers == 0 {
+            return Err("MTP requires mtp_num_hidden_layers in config.json".into());
+        }
+        let cfg = &self.core.config;
+        let hidden = cfg.hidden_size;
+        let q = cfg.num_attention_heads * cfg.head_dim;
+        let kv = cfg.num_key_value_heads * cfg.head_dim;
+        let check_norm = |name: &str, width| {
+            if self.vec(name)?.len() != width {
+                return Err(format!("invalid MTP norm width for {name}"));
+            }
+            Ok(())
+        };
+        let check_linear = |name: &str, input: usize, output: Option<usize>| {
+            let shape = self
+                .w(name)
+                .map(|w| (w.cols, w.rows))
+                .or_else(|| self.ql(name).map(|w| (w.in_features(), w.out_features())));
+            match shape {
+                Some((i, o)) if i == input && o > 0 && output.is_none_or(|n| o == n) => Ok(o),
+                _ => Err(format!("missing or invalid MTP projection {name}")),
+            }
+        };
+        for name in [
+            "mtp.pre_fc_norm_embedding.weight",
+            "mtp.pre_fc_norm_hidden.weight",
+            "mtp.norm.weight",
+        ] {
+            check_norm(name, hidden)?;
+        }
+        check_linear("mtp.fc", 2 * hidden, Some(hidden))?;
+        for layer in 0..layers {
+            let base = format!("mtp.layers.{layer}");
+            for (name, width) in [
+                ("input_layernorm", hidden),
+                ("post_attention_layernorm", hidden),
+                ("self_attn.q_norm", cfg.head_dim),
+                ("self_attn.k_norm", cfg.head_dim),
+            ] {
+                check_norm(&format!("{base}.{name}.weight"), width)?;
+            }
+            for (name, input, output) in [
+                ("self_attn.q_proj", hidden, 2 * q),
+                ("self_attn.k_proj", hidden, kv),
+                ("self_attn.v_proj", hidden, kv),
+                ("self_attn.o_proj", q, hidden),
+            ] {
+                check_linear(&format!("{base}.{name}"), input, Some(output))?;
+            }
+            let mid = check_linear(&format!("{base}.mlp.gate_proj"), hidden, None)?;
+            check_linear(&format!("{base}.mlp.up_proj"), hidden, Some(mid))?;
+            check_linear(&format!("{base}.mlp.down_proj"), mid, Some(hidden))?;
+        }
+        let core = Arc::get_mut(&mut self.core).expect("enable MTP before spawning instances");
+        core.mtp_layers = layers;
+        core.draft_tokens = draft_tokens;
+        // The draft cache advances per token; keep the per-token forward path.
+        core.cpu_batch_prefill = false;
+        let cache = FullAttnState {
+            k: vec![0; core.context_size * kv],
+            v: vec![0; core.context_size * kv],
+        };
+        core.full_template
+            .extend(std::iter::repeat_n(cache, layers));
+        self.full_states = core.full_template.clone();
+        Ok(())
+    }
+
+    /// The draft cache uses the accepted token at position p paired with the
+    /// normalized target hidden state from p-1. Position zero uses zeros.
+    fn mtp_step(
+        &mut self,
+        previous: &[f32],
+        embedding: &[f32],
+        pos: usize,
+    ) -> Result<Vec<f32>, String> {
+        let eps = self.core.config.rms_norm_eps;
+        let mut input = Self::rms_norm(
+            embedding,
+            self.vec("mtp.pre_fc_norm_embedding.weight")?,
+            eps,
+        );
+        if previous.is_empty() {
+            input.resize(2 * embedding.len(), 0.0);
+        } else {
+            input.extend(Self::rms_norm(
+                previous,
+                self.vec("mtp.pre_fc_norm_hidden.weight")?,
+                eps,
+            ));
+        }
+        let mut x = self.linear(&input, "mtp.fc")?;
+        let first = self.full_states.len() - self.core.mtp_layers;
+        for layer in 0..self.core.mtp_layers {
+            let name = format!("mtp.layers.{layer}");
+            let attn = self.forward_full_attn(&name, &x, first + layer, pos)?;
+            for (dst, v) in x.iter_mut().zip(attn) {
+                *dst += v;
+            }
+            self.apply_mlp(&name, &mut x)?;
+        }
+        Ok(Self::rms_norm(&x, self.vec("mtp.norm.weight")?, eps))
+    }
+
+    /// Propose up to `remaining` draft tokens from the MTP head, starting
+    /// after `token` (the last accepted token). The engine verifies each
+    /// proposal against the target sample.
+    pub(crate) fn draft_mtp(
+        &mut self,
+        mut token: u32,
+        remaining: usize,
+        deadline: std::time::Instant,
+    ) -> Result<std::collections::VecDeque<u32>, String> {
+        let mut draft = std::collections::VecDeque::new();
+        let count = self
+            .core
+            .draft_tokens
+            .min(remaining)
+            .min(self.core.context_size.saturating_sub(self.position));
+        if count == 0 {
+            return Ok(draft);
+        }
+        let mut previous = self.mtp_hidden.clone();
+        for pos in self.position..self.position + count {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            let embedding = self.embedding_row(token)?;
+            previous = self.mtp_step(&previous, &embedding, pos)?;
+            let logits = self.linear(&previous, "lm_head.weight")?;
+            token = crate::engine::argmax(&logits);
+            draft.push_back(token);
+        }
+        // Target forwards overwrite these tentative KV rows as they commit
+        // tokens. Later draft rounds read only rows below the target position.
+        Ok(draft)
     }
 
     fn project_batch(&self, x: &[f32], rows: usize, name: &str) -> Result<Vec<f32>, String> {
@@ -1273,7 +1656,7 @@ impl Qwen35 {
                 for i in 0..rows {
                     let pos = state.position(i);
                     attn.extend(state.model(i).full_attention_row(
-                        layer,
+                        &format!("layers.{layer}"),
                         full_idx,
                         pos,
                         [row(&qp, i, rows), row(&kp, i, rows), row(&vp, i, rows)],
@@ -1347,6 +1730,11 @@ impl Qwen35 {
     }
 
     pub(super) fn supports_decode_batch(&self) -> bool {
+        // The MTP draft cache and image rows are advanced by the per-token
+        // forward only; batched decode lanes would skip them.
+        if self.core.mtp_layers != 0 || self.visual_prompt.is_some() {
+            return false;
+        }
         #[cfg(feature = "gpu")]
         if let Some(gpu) = &self.gpu {
             return gpu.supports_decode_batch();
@@ -1570,6 +1958,25 @@ impl Decoder for Qwen35 {
     fn eos_token_ids(&self) -> &[u32] {
         &self.core.config.eos_token_ids
     }
+
+    fn prepare_visual_prompt(
+        &mut self,
+        sections: Vec<Vec<u32>>,
+        images: &[String],
+        markers: &[u32],
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<u32>, String> {
+        Qwen35::prepare_visual_prompt(self, sections, images, markers, deadline)
+    }
+
+    fn draft_mtp(
+        &mut self,
+        token: u32,
+        remaining: usize,
+        deadline: std::time::Instant,
+    ) -> Result<std::collections::VecDeque<u32>, String> {
+        Qwen35::draft_mtp(self, token, remaining, deadline)
+    }
 }
 
 #[cfg(test)]
@@ -1606,12 +2013,18 @@ impl Qwen35 {
             rope_half,
             full_template: full_states.clone(),
             linear_template: linear_states.clone(),
+            mtp_layers: 0,
+            draft_tokens: 0,
+            mrope_section: [11, 11, 10],
+            vision: None,
         });
         Qwen35 {
             core,
             position: 0,
             full_states,
             linear_states,
+            mtp_hidden: Vec::new(),
+            visual_prompt: None,
             mat_scratch: Mutex::new(Vec::new()),
             gpu: None,
         }
@@ -1704,12 +2117,18 @@ impl Qwen35 {
             rope_half,
             full_template: full_states.clone(),
             linear_template: Vec::new(),
+            mtp_layers: 0,
+            draft_tokens: 0,
+            mrope_section: [11, 11, 10],
+            vision: None,
         });
         Qwen35 {
             core,
             position: 0,
             full_states,
             linear_states: Vec::new(),
+            mtp_hidden: Vec::new(),
+            visual_prompt: None,
             mat_scratch: Mutex::new(Vec::new()),
             #[cfg(feature = "gpu")]
             gpu: None,
@@ -1728,7 +2147,17 @@ mod tests {
         let dir = crate::testutil::TempDir::new();
         let path = dir.0.to_str().unwrap();
         let config_path = dir.0.join("config.json");
-        let load = |path| super::super::load(path, 64, 1, "f32", GpuWeightMode::Default);
+        let load = |path| {
+            super::super::load(
+                path,
+                64,
+                1,
+                "f32",
+                GpuWeightMode::Default,
+                None,
+                crate::vision::Mode::Off,
+            )
+        };
         fs::write(
             &config_path,
             r#"{"architectures":["Qwen3_5MoeForCausalLM"]}"#,
@@ -2243,5 +2672,59 @@ mod tests {
         Qwen35::deltanet_step(&mut state, &q, &k, &v, 0.5f32.ln(), 0.0, &mut scratch);
         assert!((state[0] - 0.75).abs() < 1e-4);
         assert!((state[1] - 1.125).abs() < 1e-4);
+    }
+
+    /// The MTP draft head reuses layer 0's weights; snapshot/restore must
+    /// carry the draft KV rows and the hidden-state input, and a fresh
+    /// instance restored from a snapshot must propose the same drafts.
+    #[test]
+    fn mtp_restores_draft_cache_and_limits_proposals() {
+        let mut model = Qwen35::tiny();
+        let core = model.core_mut();
+        let layer_prefix = "model.layers.0.";
+        let weights: Vec<_> = core
+            .weights
+            .iter()
+            .filter_map(|(name, w)| {
+                name.strip_prefix(layer_prefix).map(|name| {
+                    (
+                        format!("mtp.layers.0.{name}"),
+                        Matrix::from_vec(w.rows, w.cols, w.data.clone()),
+                    )
+                })
+            })
+            .collect();
+        let vectors: Vec<_> = core
+            .vectors
+            .iter()
+            .filter_map(|(name, w)| {
+                name.strip_prefix(layer_prefix)
+                    .map(|name| (format!("mtp.layers.0.{name}"), w.clone()))
+            })
+            .collect();
+        core.weights.extend(weights);
+        core.vectors.extend(vectors);
+        core.weights
+            .insert("mtp.fc".into(), Matrix::from_vec(4, 8, vec![0.1; 32]));
+        for name in ["pre_fc_norm_embedding", "pre_fc_norm_hidden", "norm"] {
+            core.vectors
+                .insert(format!("mtp.{name}.weight"), vec![0.0; 4]);
+        }
+        model.enable_mtp(1, 3).unwrap();
+        model.advance(&[1, 2], false).unwrap();
+        model.advance(&[3], true).unwrap();
+        let snapshot = model.snapshot();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let draft = model.draft_mtp(4, 8, deadline).unwrap();
+        assert_eq!(draft.len(), 3);
+        assert_eq!(model.position, 3);
+        let logits = model.advance(&[4, 5], true).unwrap();
+
+        let mut choice = model.spawn();
+        choice.restore(&snapshot);
+        assert_eq!(choice.draft_mtp(4, 8, deadline).unwrap(), draft);
+        assert_eq!(choice.draft_mtp(4, 1, deadline).unwrap().len(), 1);
+        assert_eq!(choice.advance(&[4, 5], true).unwrap(), logits);
+        assert_eq!(choice.snapshot().full, model.snapshot().full);
     }
 }

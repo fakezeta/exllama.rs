@@ -421,7 +421,6 @@ pub(crate) fn hadamard128(data: &mut [f32], base: usize, stride: usize, scale: f
 /// Apply H_k (transform each 128-row block, for every column): `W = H_k @ W`.
 /// Requires `rows` to be a multiple of 128; any tail block would be left
 /// untransformed. Load-time validation enforces this for quantized linears.
-#[cfg(any(test, feature = "gpu"))]
 pub(crate) fn hadamard_rows(w: &mut [f32], rows: usize, cols: usize) {
     debug_assert!(
         rows.is_multiple_of(128),
@@ -457,7 +456,6 @@ pub(crate) fn hadamard_rows(w: &mut [f32], rows: usize, cols: usize) {
 /// Apply H_n (transform each 128-column block, for every row): `W = W @ H_n`.
 /// Requires `cols` to be a multiple of 128; any tail block would be left
 /// untransformed. Load-time validation enforces this for quantized linears.
-#[cfg(any(test, feature = "gpu"))]
 pub(crate) fn hadamard_cols(w: &mut [f32], rows: usize, cols: usize) {
     debug_assert!(
         cols.is_multiple_of(128),
@@ -1094,10 +1092,9 @@ fn parse_linear_layout(shards: &Shards, prefix: &str) -> Result<LinearLayout, St
 
 /// Dequantize one EXL3 linear layer into a weight matrix of shape
 /// `(out_features, in_features)` — ready for `matmul_t` (`y = x @ W^T`).
-/// Ground-truth reference used only by unit tests; production multiplies
-/// directly against the packed trellis (or folds it on the GPU at load).
-#[cfg(test)]
-#[cfg(test)]
+/// Used by the CPU vision tower and as the ground-truth reference in
+/// quantization tests; the text decoder multiplies against the packed
+/// trellis (or folds it on the GPU at load) instead.
 fn dequant_linear(shards: &Shards, prefix: &str) -> Result<(Matrix, Option<Vec<f32>>), String> {
     let trellis_name = format!("{}.trellis", prefix);
     let LinearLayout {
@@ -1346,6 +1343,46 @@ impl QuantLinear {
     /// Input width, used by callers to validate activations and size scratch.
     pub(crate) fn in_features(&self) -> usize {
         self.k
+    }
+
+    /// Output width, used by callers to validate activations and size scratch.
+    pub(crate) fn out_features(&self) -> usize {
+        self.n
+    }
+
+    /// Rebuild the device upload payload from an already-loaded (packed)
+    /// linear, e.g. the vision tower's linears. Produces the same u32 words
+    /// as `PackedUpload::from_shards`: adjacent little-endian u16 pairs.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn packed_upload(&self) -> Result<PackedUpload, String> {
+        let trellis = self
+            .trellis
+            .as_ref()
+            .ok_or_else(|| format!("{}: trellis already consumed", self.name))?;
+        if trellis.len() % 2 != 0 {
+            return Err(format!("{}: odd trellis length", self.name));
+        }
+        let words = trellis
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u32::from(c[0]) | (u32::from(c[1]) << 16))
+            .collect();
+        Ok(PackedUpload {
+            layout: PackedLayout {
+                k: self.k,
+                n: self.n,
+                tiles_k: self.tiles_k,
+                tiles_n: self.tiles_n,
+                words_per_tile: self.words_per_tile,
+                k_bits_int: self.k_bits_int,
+                k_half: self.k_half,
+            },
+            codebook: self.cb,
+            words,
+            suh: self.suh.clone(),
+            svh: self.svh.clone(),
+        })
     }
 
     /// Load a quantized linear from shards, keeping the trellis packed.
@@ -1796,6 +1833,20 @@ pub(crate) enum LoadMode {
     GpuPacked,
 }
 
+/// Tensor-name prefix of the Qwen3.5 vision tower inside a multimodal
+/// checkpoint. Text loading skips these; `load_vision` consumes them.
+pub(crate) const VISION_PREFIX: &str = "model.visual.";
+
+/// Vision-tower weights, kept separate from the text decoder: plain matrices
+/// (folded on CPU / uploaded on GPU), 1-D vectors and (GPU mode) packed
+/// quantized linears.
+#[derive(Default)]
+pub(crate) struct VisionWeights {
+    pub matrices: HashMap<String, Matrix>,
+    pub vectors: HashMap<String, Vec<f32>>,
+    pub linears: HashMap<String, QuantLinear>,
+}
+
 /// Architecture-supplied payload selection. Named dense embeddings must be
 /// present and are read directly to FP16. Names are original shard keys.
 pub(crate) struct WeightSelection<'a> {
@@ -1808,10 +1859,21 @@ pub(crate) struct Checkpoint {
 }
 
 impl Checkpoint {
-    pub(crate) fn open(dir: &Path) -> Result<Self, String> {
-        Ok(Self {
-            shards: index_shards(dir)?,
-        })
+    pub(crate) fn open(dir: &Path, mtp: bool) -> Result<Self, String> {
+        let mut shards = index_shards(dir)?;
+        if mtp {
+            // ExLlamaV3's converter can distribute the MTP tensors separately.
+            let sidecar = dir.join("mtp.safetensors");
+            if sidecar.exists() {
+                let file = read_safetensors(&sidecar)?;
+                let index = shards.files.len();
+                for name in file.tensors.keys().filter(|name| name.starts_with("mtp.")) {
+                    shards.map.entry(name.clone()).or_insert(index);
+                }
+                shards.files.push(file);
+            }
+        }
+        Ok(Self { shards })
     }
 
     pub(crate) fn has_tensor(&self, name: &str) -> bool {
@@ -1850,6 +1912,75 @@ impl Checkpoint {
             Ok(())
         })?;
         Ok(host)
+    }
+
+    /// Load the vision tower weights (multimodal checkpoints). Quantized
+    /// linears are folded to f32 matrices for the CPU tower or kept packed
+    /// for the GPU upload; everything else becomes a plain matrix/vector.
+    pub(crate) fn load_vision(&self, mode: crate::vision::Mode) -> Result<VisionWeights, String> {
+        if mode == crate::vision::Mode::Off {
+            return Ok(VisionWeights::default());
+        }
+        let shards = &self.shards;
+        let mut visual = VisionWeights::default();
+
+        let mut bases: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for name in shards.map.keys() {
+            if let Some(base) = name.strip_suffix(".trellis") {
+                if base.starts_with(VISION_PREFIX) && seen.insert(base.to_string()) {
+                    bases.push(base.to_string());
+                }
+            }
+        }
+        bases.sort();
+        for base in &bases {
+            let key = base
+                .strip_prefix(VISION_PREFIX)
+                .expect("base starts with the vision prefix");
+            if mode == crate::vision::Mode::Cpu {
+                visual
+                    .matrices
+                    .insert(key.into(), dequant_linear(shards, base)?.0);
+            } else {
+                visual
+                    .linears
+                    .insert(key.into(), QuantLinear::from_shards(shards, base)?);
+            }
+        }
+
+        let mut names: Vec<&String> = shards.map.keys().collect();
+        names.sort();
+        for name in names {
+            if !name.starts_with(VISION_PREFIX)
+                || [".trellis", ".suh", ".svh", ".su", ".sv", ".mcg", ".mul1"]
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+            {
+                continue;
+            }
+            let key = name
+                .strip_prefix(VISION_PREFIX)
+                .expect("name starts with the vision prefix");
+            let shape = shards
+                .shape(name)
+                .ok_or_else(|| format!("missing shape for {name}"))?;
+            let data = shards
+                .f32(name)?
+                .ok_or_else(|| format!("cannot decode {name}"))?;
+            if name.ends_with("patch_embed.proj.weight") || shape.len() == 2 {
+                let rows = shape.first().copied().unwrap_or(0);
+                if rows == 0 || !data.len().is_multiple_of(rows) {
+                    return Err(format!("invalid vision matrix {name}"));
+                }
+                visual
+                    .matrices
+                    .insert(key.into(), Matrix::from_vec(rows, data.len() / rows, data));
+            } else {
+                visual.vectors.insert(key.into(), data);
+            }
+        }
+        Ok(visual)
     }
 
     fn load_linear(&self, base: &str, mode: LoadMode) -> Result<LoadedWeight, String> {
@@ -1986,7 +2117,7 @@ mod tests {
         plain.extend(0.5f32.to_le_bytes());
         write_shard(&second, header, &plain);
 
-        let checkpoint = Checkpoint::open(&dir.0).unwrap();
+        let checkpoint = Checkpoint::open(&dir.0, false).unwrap();
         let selection = WeightSelection {
             include: &|name| !name.starts_with("model.visual."),
             embeddings: &["model.language_model.embed_tokens.weight"],
@@ -2613,6 +2744,48 @@ mod synthetic_tests {
         let mut qh = QuantLinear::from_shards(&shards, "synthetic").unwrap();
         qh.build_decode_cache().unwrap();
         assert_close("f16 cache", &qh.matmul(&x, 1), &expect);
+    }
+
+    /// The device packed path (host reference and the CPU fallback of the
+    /// custom op) must reproduce the reconstruct-then-matmul reference. Used
+    /// by the vision tower, whose batched uploads reuse this machinery.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn vision_packed_batch_matches_folded_cpu_reference() {
+        use candle_core::{Device, Tensor};
+        let shards = synthetic_shards(Codebook::Mul1, true);
+        let reference = dequant_linear(&shards, "synthetic").unwrap().0;
+        let linear = QuantLinear::from_shards(&shards, "synthetic").unwrap();
+        let linears = HashMap::from([("projection".to_string(), linear)]);
+        let device = Device::Cpu;
+        let x: Vec<_> = (0..256).map(|i| (i as f32 * 0.1).sin()).collect();
+        let mut expected = vec![0.0; 256];
+        crate::compute::blas_matmul(&x, 2, 128, &reference.data, 128, &mut expected);
+
+        for packed in [false, true] {
+            let weights = crate::gpu::QuantWeight::upload(&linears, &device, packed).unwrap();
+            let x = Tensor::from_slice(&x, (2, 128), &device).unwrap();
+            let y = weights["projection"]
+                .batch(&x)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            // aarch64 fp16 rounding diverges more than x86 on folded weights
+            // (same tolerance story as the packed decode tests).
+            let tol = if cfg!(target_arch = "aarch64") {
+                0.3
+            } else {
+                0.008
+            };
+            for (actual, expect) in y.iter().zip(&expected) {
+                assert!(
+                    (actual - expect).abs() < tol,
+                    "packed={packed}: {actual} != {expect}"
+                );
+            }
+        }
     }
 
     /// The device packed path (host reference and the CPU fallback of the

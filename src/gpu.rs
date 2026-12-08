@@ -62,7 +62,7 @@ struct GpuCfg {
 
 /// One EXL3 linear on device. `Dense` is the original folded-f16 matrix;
 /// `Packed` keeps the on-disk trellis verbatim and decodes it in the kernel.
-enum QuantWeight {
+pub(crate) enum QuantWeight {
     Dense(Tensor),
     Packed {
         trellis: Tensor,
@@ -82,6 +82,112 @@ enum QuantWeight {
 }
 
 impl QuantWeight {
+    /// Upload a standalone set of quantized linears (e.g. the vision tower).
+    /// Mirrors the per-linear construction of `GpuWeights::build`.
+    pub(crate) fn upload(
+        linears: &HashMap<String, crate::exl3::QuantLinear>,
+        device: &Device,
+        packed: bool,
+    ) -> Result<HashMap<String, Self>, String> {
+        let mut weights = HashMap::new();
+        for (name, ql) in linears {
+            let qw = if packed {
+                let up = ql.packed_upload()?;
+                let nw = up.layout.words_per_tile / 2;
+                let trellis = Tensor::from_slice(
+                    &up.words,
+                    (up.layout.tiles_k, up.layout.tiles_n, nw),
+                    device,
+                )
+                .map_err(|e| format!("{name}: upload trellis: {e}"))?;
+                let lut = Tensor::from_slice(
+                    &crate::exl3::codebook_lut_f32(up.codebook),
+                    (65536,),
+                    device,
+                )
+                .map_err(|e| format!("{name}: upload codebook LUT: {e}"))?;
+                let (bytes, scale) = crate::exl3::codebook_lut_i8(up.codebook);
+                let lut_i8 = Tensor::from_slice(&bytes, (65536,), device)
+                    .map_err(|e| format!("{name}: upload INT8 codebook LUT: {e}"))?;
+                let suh = Tensor::from_slice(&up.suh, (up.layout.k,), device).ce()?;
+                let svh = Tensor::from_slice(&up.svh, (up.layout.n,), device).ce()?;
+                let suh_h: Vec<f16> = up.suh.iter().map(|v| f16::from_f32(*v)).collect();
+                let svh_h: Vec<f16> = up.svh.iter().map(|v| f16::from_f32(*v)).collect();
+                let suh_f16 = Tensor::from_slice(&suh_h, (up.layout.k,), device).ce()?;
+                let svh_f16 = Tensor::from_slice(&svh_h, (up.layout.n,), device).ce()?;
+                Self::Packed {
+                    trellis,
+                    lut,
+                    lut_i8,
+                    w_scale: scale,
+                    suh,
+                    svh,
+                    suh_f16,
+                    svh_f16,
+                    codebook: up.codebook,
+                    layout: up.layout,
+                }
+            } else {
+                Self::Dense(ql.upload_device(device)?)
+            };
+            weights.insert(name.clone(), qw);
+        }
+        Ok(weights)
+    }
+
+    /// Batched matmul: `x` is `(rows, in_features)`.
+    pub(crate) fn batch(&self, x: &Tensor) -> Result<Tensor, String> {
+        match self {
+            Self::Dense(w) => GpuWeights::matmul_b(w, x),
+            Self::Packed {
+                trellis,
+                lut,
+                suh,
+                svh,
+                layout,
+                ..
+            } if x.device().is_cpu() => {
+                crate::fused::packed_linear_batch_cpu(trellis, x, suh, svh, lut, *layout)
+            }
+            Self::Packed { .. } => {
+                // The vendored packed kernels take a single activation row.
+                // A view into a batch can start at a nonzero storage offset.
+                let rows = x.dim(0).map_err(|e| e.to_string())?;
+                let chunks = x.chunk(rows, 0).map_err(|e| e.to_string())?;
+                let mut out = Vec::new();
+                for row in chunks {
+                    let row = row
+                        .squeeze(0)
+                        .map_err(|e| e.to_string())?
+                        .contiguous()
+                        .map_err(|e| e.to_string())?;
+                    out.push(self.row(&row)?);
+                }
+                Tensor::stack(&out, 0).map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    fn row(&self, x: &Tensor) -> Result<Tensor, String> {
+        match self {
+            Self::Dense(w) => GpuWeights::matmul_w(w, x),
+            Self::Packed {
+                trellis,
+                lut,
+                lut_i8,
+                w_scale,
+                suh,
+                svh,
+                suh_f16,
+                svh_f16,
+                codebook,
+                layout,
+            } => GpuWeights::packed_linear(
+                trellis, lut, lut_i8, *w_scale, suh, svh, suh_f16, svh_f16, *codebook, *layout, x,
+            ),
+        }
+    }
+
     fn device_bytes(&self) -> usize {
         match self {
             QuantWeight::Dense(t) => t.elem_count() * 2,
@@ -357,7 +463,7 @@ impl GpuWeights {
     /// `y = x @ W^T` for a *batch* of rows: `x` is `(n_tokens, in_features)`,
     /// `w` is `(out_features, in_features)` F16. Used by the batched prefill
     /// path; the decode path keeps the single-row `matmul_w`.
-    fn matmul_b(w: &Tensor, x: &Tensor) -> Result<Tensor, String> {
+    pub(crate) fn matmul_b(w: &Tensor, x: &Tensor) -> Result<Tensor, String> {
         let in_dim = x.dim(1).ce()?;
         let k = w.dim(1).ce()?;
         if k != in_dim {
@@ -419,7 +525,6 @@ impl GpuWeights {
     /// CPU fallback). Other bitrates keep the hand-written exact kernels.
     #[allow(clippy::too_many_arguments)]
     fn packed_linear(
-        &self,
         trellis: &Tensor,
         lut: &Tensor,
         lut_i8: &Tensor,
@@ -586,7 +691,7 @@ impl GpuWeights {
                     svh_f16,
                     codebook,
                     layout,
-                } => self.packed_linear(
+                } => Self::packed_linear(
                     trellis, lut, lut_i8, *w_scale, suh, svh, suh_f16, svh_f16, *codebook, *layout,
                     x,
                 ),
@@ -827,6 +932,9 @@ pub(crate) struct GpuRunner {
     state: GpuState,
     /// Dtype of the eager per-token residual stream and projections.
     activation_dtype: DType,
+    /// Per-instance image prompt (multimodal requests). Forces the eager
+    /// per-token path: batched prefill and CUDA graphs assume plain text.
+    visual_prompt: Option<Arc<crate::vision::Prompt>>,
     #[cfg(feature = "gpu-cuda")]
     graph_decode: bool,
     /// Captured CUDA graph for the single-token decode step.
@@ -839,7 +947,7 @@ pub(crate) struct GpuRunner {
 }
 
 /// Stable softmax over one dimension (candle 0.11 has no `Tensor::softmax`).
-fn softmax_last_dim(x: &Tensor, dim: usize) -> Result<Tensor, String> {
+pub(crate) fn softmax_last_dim(x: &Tensor, dim: usize) -> Result<Tensor, String> {
     let m = x.max_keepdim(dim).ce()?;
     let e = x.broadcast_sub(&m).ce()?.exp().ce()?;
     e.broadcast_div(&e.sum_keepdim(dim).ce()?).ce()
@@ -881,6 +989,7 @@ impl GpuRunner {
             weights,
             state,
             activation_dtype,
+            visual_prompt: None,
             #[cfg(feature = "gpu-cuda")]
             graph_decode: _graph_decode,
             #[cfg(feature = "gpu-cuda")]
@@ -900,12 +1009,17 @@ impl GpuRunner {
 
     pub(crate) fn reset(&mut self) -> Result<(), String> {
         self.state = GpuState::new(&self.weights)?;
+        self.visual_prompt = None;
         // State tensors are freshly allocated; captured graphs hold stale pointers.
         #[cfg(feature = "gpu-cuda")]
         {
             self.graphs = None;
         }
         Ok(())
+    }
+
+    pub(crate) fn set_visual_prompt(&mut self, prompt: Option<Arc<crate::vision::Prompt>>) {
+        self.visual_prompt = prompt;
     }
 
     pub(crate) fn snapshot(&self) -> Result<GpuSnapshot, String> {
@@ -997,6 +1111,7 @@ impl GpuRunner {
                         layer,
                         full_idx,
                         [&q.get(i).ce()?, &k.get(i).ce()?, &v.get(i).ce()?],
+                        (lane.state.position, None),
                     )?);
                 }
                 full_idx += 1;
@@ -1091,14 +1206,19 @@ impl GpuRunner {
             return Ok(());
         }
         // The batched path pays off only for genuine prompt chunks: at k=1
-        // (decode) the per-token fused kernels are dramatically faster.
-        if ids.len() >= 2 && self.batched_prefill_enabled() {
+        // (decode) the per-token fused kernels are dramatically faster. Image
+        // prompts always take the eager per-token path (per-row rotary phases).
+        if self.visual_prompt.is_none() && ids.len() >= 2 && self.batched_prefill_enabled() {
             self.forward_chunk(ids, need_logits)
         } else {
             // Single-token decode with logits: replay the captured CUDA graph
             // (CUDA-only; other builds fall through to the per-token loop).
             #[cfg(feature = "gpu-cuda")]
-            if need_logits && ids.len() == 1 && self.graphs_enabled() {
+            if self.visual_prompt.is_none()
+                && need_logits
+                && ids.len() == 1
+                && self.graphs_enabled()
+            {
                 if let Some(logits) = self.forward_token_graphed(ids[0])? {
                     self.state.logits = Some(logits);
                     return Ok(());
@@ -1227,6 +1347,7 @@ impl GpuRunner {
         layer: usize,
         x: &Tensor,
         idx: usize,
+        rope: (usize, Option<&(Tensor, Tensor)>),
     ) -> Result<Tensor, String> {
         let w = &self.weights;
         let xn = w.rms_norm_with(
@@ -1236,7 +1357,7 @@ impl GpuRunner {
         let qp = w.linear(&format!("layers.{}.self_attn.q_proj", layer), &xn)?;
         let kp = w.linear(&format!("layers.{}.self_attn.k_proj", layer), &xn)?;
         let vp = w.linear(&format!("layers.{}.self_attn.v_proj", layer), &xn)?;
-        let attn = self.full_attention_row(layer, idx, [&qp, &kp, &vp])?;
+        let attn = self.full_attention_row(layer, idx, [&qp, &kp, &vp], rope)?;
         let y = self
             .weights
             .linear(&format!("layers.{}.self_attn.o_proj", layer), &attn)?;
@@ -1251,6 +1372,7 @@ impl GpuRunner {
         layer: usize,
         idx: usize,
         [qp, kp, vp]: [&Tensor; 3],
+        rope: (usize, Option<&(Tensor, Tensor)>),
     ) -> Result<Tensor, String> {
         let w = &self.weights;
         let cfg = &w.cfg;
@@ -1299,8 +1421,19 @@ impl GpuRunner {
             .flatten_all()
             .ce()?;
         let pos = self.state.position;
-        let q = w.rope(&qn, nh, hd, pos)?;
-        let k = w.rope(&kn, nkv, hd, pos)?;
+        let (rope_pos, vision_rope) = rope;
+        let (q, k) = if let Some((c, s)) = vision_rope {
+            // Image rows carry precomputed mrope phases (vision.rs Prompt).
+            (
+                crate::fused::rope(&qn, c, s, nh, hd, cfg.rope_half)?,
+                crate::fused::rope(&kn, c, s, nkv, hd, cfg.rope_half)?,
+            )
+        } else {
+            (
+                w.rope(&qn, nh, hd, rope_pos)?,
+                w.rope(&kn, nkv, hd, rope_pos)?,
+            )
+        };
 
         // Write this position's K/V row into the fp16 cache.
         let kv = nkv * hd;
@@ -1865,11 +1998,37 @@ impl GpuRunner {
         if pos >= cfg.context_size {
             return Err("context size exceeded".to_string());
         }
-        let mut x = w.embedding(token, self.activation_dtype)?;
+        // Image rows replace the token embedding and carry their own rotary
+        // phases; text rows use the regular RoPE table at their text position.
+        let image = self.visual_prompt.as_ref().and_then(|p| p.image(pos));
+        let (mut x, rope_pos, vision_rope) = if let Some((emb, cos, sin)) = image {
+            let phases = if cos.is_empty() {
+                None
+            } else {
+                Some((
+                    Tensor::from_slice(cos, (1, cos.len()), &w.device).ce()?,
+                    Tensor::from_slice(sin, (1, sin.len()), &w.device).ce()?,
+                ))
+            };
+            (
+                Tensor::from_slice(emb, emb.len(), &w.device).ce()?,
+                pos,
+                phases,
+            )
+        } else {
+            let rotary = self
+                .visual_prompt
+                .as_ref()
+                .map_or(pos, |p| p.text_position(pos));
+            (w.embedding(token, self.activation_dtype)?, rotary, None)
+        };
         let mut full_idx = 0usize;
         for i in 0..cfg.num_layers {
             let (attn, next_full) = if w.is_full(i) {
-                (self.forward_full_attn(i, &x, full_idx)?, full_idx + 1)
+                (
+                    self.forward_full_attn(i, &x, full_idx, (rope_pos, vision_rope.as_ref()))?,
+                    full_idx + 1,
+                )
             } else {
                 (self.forward_linear_attn(i, &x)?, full_idx)
             };

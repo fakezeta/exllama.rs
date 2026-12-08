@@ -423,7 +423,16 @@ pub(crate) fn want_stream(body: &Json) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_messages(body: &Json) -> Result<Vec<Message>, (u16, String)> {
+    parse_messages_and_images(body).map(|(messages, _)| messages)
+}
+
+/// Parse the `messages` array and collect `image_url` data URLs in order.
+/// Each image part is replaced in the text content by the vision marker.
+pub(crate) fn parse_messages_and_images(
+    body: &Json,
+) -> Result<(Vec<Message>, Vec<String>), (u16, String)> {
     let arr = body
         .get("messages")
         .and_then(|v| v.as_array())
@@ -436,6 +445,7 @@ pub(crate) fn parse_messages(body: &Json) -> Result<Vec<Message>, (u16, String)>
         ));
     }
     let mut out = Vec::new();
+    let mut images = Vec::new();
     for m in arr {
         let role = m
             .get("role")
@@ -444,12 +454,37 @@ pub(crate) fn parse_messages(body: &Json) -> Result<Vec<Message>, (u16, String)>
             .to_string();
         let content = match m.get("content") {
             Some(Json::String(s)) => s.clone(),
-            // Text-only content parts are accepted; vision parts are ignored.
-            Some(Json::Array(a)) => a
-                .iter()
-                .filter_map(|p| p.get("text").and_then(|v| v.as_str()))
-                .collect::<Vec<_>>()
-                .join(""),
+            Some(Json::Array(parts)) => {
+                let mut content = String::new();
+                for part in parts {
+                    if part.get("type").and_then(|v| v.as_str()) == Some("image_url") {
+                        if role != "user" {
+                            return Err(json_error(
+                                400,
+                                "image_url is supported in user messages",
+                                "invalid_request_error",
+                            ));
+                        }
+                        let url = part
+                            .get("image_url")
+                            .and_then(|v| v.get("url"))
+                            .and_then(|v| v.as_str())
+                            .filter(|url| !url.is_empty())
+                            .ok_or_else(|| {
+                                json_error(
+                                    400,
+                                    "image_url.url is required",
+                                    "invalid_request_error",
+                                )
+                            })?;
+                        images.push(url.to_string());
+                        content.push_str(crate::vision::IMAGE_MARKER);
+                    } else if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+                        content.push_str(text);
+                    }
+                }
+                content
+            }
             _ => String::new(),
         };
         let reasoning_content = m
@@ -493,7 +528,7 @@ pub(crate) fn parse_messages(body: &Json) -> Result<Vec<Message>, (u16, String)>
                 .map(str::to_owned),
         });
     }
-    Ok(out)
+    Ok((out, images))
 }
 
 #[cfg(test)]

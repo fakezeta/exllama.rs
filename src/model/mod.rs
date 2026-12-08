@@ -47,6 +47,29 @@ pub(crate) trait Decoder: Any + Send {
     fn eos_token_ids(&self) -> &[u32] {
         &[]
     }
+
+    /// Build the merged token list for a multimodal prompt (text sections
+    /// interleaved with vision-tower embeddings).
+    fn prepare_visual_prompt(
+        &mut self,
+        _sections: Vec<Vec<u32>>,
+        _images: &[String],
+        _markers: &[u32],
+        _deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<u32>, String> {
+        Err("image input requires a vision-capable decoder".into())
+    }
+
+    /// Propose MTP draft tokens after the last accepted token. The default
+    /// decoder has no draft head and proposes nothing.
+    fn draft_mtp(
+        &mut self,
+        _token: u32,
+        _remaining: usize,
+        _deadline: std::time::Instant,
+    ) -> Result<std::collections::VecDeque<u32>, String> {
+        Ok(std::collections::VecDeque::new())
+    }
 }
 
 /// The engine queues only tokens for instances of a compatible decoder.
@@ -149,6 +172,8 @@ pub(crate) fn load(
     threads: usize,
     weight_mode: &str,
     gpu_weight_mode: GpuWeightMode,
+    draft_tokens: Option<usize>,
+    vision: crate::vision::Mode,
 ) -> Result<LoadedModel, String> {
     if context_size == 0 {
         return Err("context_size must be > 0".into());
@@ -168,6 +193,8 @@ pub(crate) fn load(
             context_size,
             threads,
             weight_mode,
+            draft_tokens,
+            vision,
             gpu_weight_mode,
         ),
         _ => Err(format!("unsupported model architecture `{arch}`")),

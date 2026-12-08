@@ -9,7 +9,8 @@ use crate::engine::{
 use crate::http::{respond, Request, Streamer};
 use crate::json::Json;
 use crate::params::{
-    check_model, json_error, parse_completion_params, parse_messages, parse_params, want_stream,
+    check_model, json_error, parse_completion_params, parse_messages_and_images, parse_params,
+    want_stream,
 };
 use crate::sse::SseOutput;
 use std::cell::RefCell;
@@ -436,7 +437,7 @@ pub fn handle_chat(mut stream: TcpStream, req: Request, engine: &Arc<Engine>) {
         respond(&mut stream, s, "application/json", &b);
         return;
     }
-    let messages = match parse_messages(&body) {
+    let (messages, images) = match parse_messages_and_images(&body) {
         Ok(m) => m,
         Err(e) => {
             let (s, b) = e;
@@ -469,9 +470,18 @@ pub fn handle_chat(mut stream: TcpStream, req: Request, engine: &Arc<Engine>) {
             return;
         }
     };
-    // For n > 1, run the prompt forward pass once and restore its state for
-    // each choice instead of re-prefilling n times.
-    let prefill = if params.n > 1 {
+    // Multimodal requests run the vision tower during prefill; `n > 1`
+    // choices share that prefill like the text path.
+    let prefill = if !images.is_empty() {
+        match engine.prepare_image_chat_prefill(&messages, &images, &params) {
+            Ok(p) => Some(p),
+            Err(error) => {
+                let (s, b) = json_error(400, &error, "invalid_request_error");
+                respond(&mut stream, s, "application/json", &b);
+                return;
+            }
+        }
+    } else if params.n > 1 {
         match engine.prepare_prefill(&prompt.ids, params.deadline) {
             Ok(p) => Some(p),
             Err(e) => {

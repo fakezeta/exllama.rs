@@ -24,6 +24,9 @@ tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-
 hf-chat-template = { version = "1.0", optional = true }
 # Preserve schema and argument order when rendering chat prompts.
 serde_json = { version = "1.0", features = ["preserve_order"] }
+# Vision input decoding (data-URL images only; no network fetches).
+base64 = "0.13"
+image = { version = "=0.25.9", default-features = false, features = ["jpeg", "png"] }
 
 [features]
 default = []
