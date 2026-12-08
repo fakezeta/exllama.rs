@@ -488,7 +488,7 @@ checksum = "d817e038c30374a4bcb22f94d0a8a0e216958d4c3dcde369b1439fec4bdda6e6"
 
 [[package]]
 name = "exllama-server"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "base64",
  "candle-core",

@@ -26,7 +26,7 @@ The server uses `serde_json` for JSON and `matrixmultiply` for linear algebra (o
     and `config.json`. Release archives do not include this file.
 
 > [!IMPORTANT]
-> The shipped decoder supports **dense Qwen3.5** (`Qwen3_5ForConditionalGeneration` and `Qwen3_5ForCausalLM`). The vision tower is ignored. The loader rejects other architectures; see [porting an upstream text architecture](docs/architecture.md#porting-an-upstream-text-architecture) for how to add one.
+> The shipped decoder supports **dense Qwen3.5** (`Qwen3_5ForConditionalGeneration` and `Qwen3_5ForCausalLM`). Still images can be enabled with `--vision cpu` or `--vision gpu` (chat `image_url` parts), and the MTP draft head with `--mtp` (CPU backend only). The loader rejects other architectures; see [porting an upstream text architecture](docs/architecture.md#porting-an-upstream-text-architecture) for how to add one.
 
 ## Quick start
 

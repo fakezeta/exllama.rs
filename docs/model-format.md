@@ -50,7 +50,7 @@ Implementation reference for [`src/exl3.rs`](../src/exl3.rs), [`src/model/qwen35
 
 ### Tensor name conventions
 - Text-only: `model.embed_tokens.weight`, `model.layers.{i}.*`, `lm_head.weight`, `model.norm.weight`.
-- Multimodal (`Qwen3_5ForConditionalGeneration`): text model nested under `model.language_model.*`; **vision under `model.visual.*` (skipped)**; `lm_head.weight` still top-level.
+- Multimodal (`Qwen3_5ForConditionalGeneration`): text model nested under `model.language_model.*`; **vision under `model.visual.*` (loaded by `--vision`)**; `lm_head.weight` still top-level.
 - `Qwen35::w()`/`v()` handles both via prefix-first-then-bare resolution.
 
 ---

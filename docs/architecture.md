@@ -56,7 +56,9 @@ not aliases that run arbitrary models through the Qwen decoder.
 - [`exl3.rs`](../src/exl3.rs) indexes safetensors headers and decodes payloads
   on demand. The decoder supplies `WeightSelection`: which original keys to
   read and which dense tables to read directly to FP16. Qwen selects its text
-  prefix from the raw shard names and skips vision tensors. Do not infer the
+  prefix from the raw shard names. `model.visual.*` tensors are skipped unless
+  a vision mode is enabled (they load through the separate vision path).
+  Do not infer the
   prefix from the loaded weight map: the embedding may be stored separately.
   Quantized linears may omit `.weight`; plain tensors may be BF16.
 - Quantized CPU weights are cached as decoded F32 or F16 codebook values, or

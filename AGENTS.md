@@ -7,13 +7,15 @@ priorities or measured results change. Commit only when explicitly authorized.
 ## Project constraints
 
 - This is a Rust EXL3 inference server for the **Qwen3.5 text decoder**.
-  Ignore vision tensors; other architectures and vision inference are out of
-  scope unless the user approves an expansion.
+  Other architectures are out of scope unless the user approves an expansion.
+  Multimodal checkpoints are supported via `--vision cpu|gpu` (`src/vision.rs`,
+  chat `image_url` parts) and the MTP draft head via `--mtp` (CPU only).
 - Keep HTTP, the default tokenizer/regex, PRNG, and dequantization std-only
   apart from JSON parsing through `serde_json`. The required crates are
-  `serde_json` and `matrixmultiply`; `candle-core` and `half` are optional for
-  GPU, `tokenizers` via `hf-tokenizer`, and `hf-chat-template` via its namesake
-  feature. Do not add general-purpose dependencies without approval.
+  `serde_json`, `matrixmultiply`, `image` and `base64` (vision preprocessing);
+  `candle-core` and `half` are optional for GPU, `tokenizers` via
+  `hf-tokenizer`, and `hf-chat-template` via its namesake feature. Do not add
+  general-purpose dependencies without approval.
 - Keep EXL3 weights in their original format; do not requantize them without
   approval. CPU is the default build; GPU features opt in to device forwards.
 - New default tests must work in a fresh clone without downloaded models.
