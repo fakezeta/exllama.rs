@@ -50,7 +50,7 @@ borrowed buffers must outlive the jobs, including panicking jobs.
 [architecture registry](https://github.com/turboderp-org/exllamav3/blob/master/exllamav3/architecture/architectures.py).
 Unknown architectures fail before any shard is opened. Both dense Qwen3.5
 entries dispatch to [`model/qwen35.rs`](../src/model/qwen35.rs); the conditional
-variant serves text only. Registry entries are native Rust implementations,
+variant serves text and optional still images. Registry entries are native Rust implementations,
 not aliases that run arbitrary models through the Qwen decoder.
 
 - [`exl3.rs`](../src/exl3.rs) indexes safetensors headers and decodes payloads
@@ -58,9 +58,58 @@ not aliases that run arbitrary models through the Qwen decoder.
   read and which dense tables to read directly to FP16. Qwen selects its text
   prefix from the raw shard names. `model.visual.*` tensors are skipped unless
   a vision mode is enabled (they load through the separate vision path).
-  Do not infer the
-  prefix from the loaded weight map: the embedding may be stored separately.
+  Do not infer the prefix from the loaded weight map: the embedding may be
+  stored separately.
   Quantized linears may omit `.weight`; plain tensors may be BF16.
+- For image chat, the engine splits the rendered prompt at image markers,
+  interleaves encoded text with vision rows, and snapshots the prefilled state
+  before streaming or generating choices. KV slots advance per row; mRoPE
+  positions track image coordinates separately. Image prompts use eager
+  per-token text forwarding instead of GPU batched prefill or graph replay.
+- MTP runs on the target decoder's backend. The GPU runner keeps draft KV
+  rows and hidden states on device and reads back only proposal token IDs.
+  MTP keeps its draft KV rows and previous target hidden state in the decoder
+  snapshot. The engine accepts a proposal only if it matches the target sample;
+  sampling and logprobs remain target-driven. Opt-in batched verification for
+  dense GPU text models scores the current token and its proposals in one
+  causal target pass, with one logit row per token. On rejection it restores
+  DeltaNet's convolution window and replays the accepted rank-one writes
+  from the initial recurrent state. The checkpoints store decay, key and
+  delta tensors, not a full recurrent state per draft position. The unaccepted
+  KV suffix is overwritten before it is read, and committed draft
+  KV rows use the preceding target hidden state. Commit runs earlier draft
+  layers normally but computes only K/V in the last draft layer. Dense batch
+  projections compute `W @ Xᵀ` and transpose the much smaller result rather than
+  copying the transposed weights. Prompt prefill with MTP is still eager per token.
+- Within batched MTP, the engine tracks accepted prefixes per completion
+  choice. A rejected round shrinks the next draft; two consecutive rounds
+  with at most half their proposals accepted, or a rejected one-token probe,
+  pause drafting for 16, 32, then up to 64 eligible decode steps. The target
+  continues eager decode and maintains the draft KV cache during the pause.
+  An eager one-token probe can restart drafting; full rounds grow the budget
+  back toward the configured cap. `EXLLAMA_MTP_ADAPTIVE=0` keeps fixed batches
+  for comparison. The policy does not change sampling or run across choices.
+- Packed verification defaults on for eligible CUDA runs and admits at most
+  four target rows. One serving instance, standard kernels and supported
+  layouts are required. `EXLLAMA_MTP_PACKED_VERIFY=0` opts out; setting
+  `EXLLAMA_MTP_BATCHED_VERIFY=1` selects dense batching instead. For the
+  default target graph, one fixed four-row extent covers at most 256 cache
+  positions and 32 layers with hidden size up to 5,120. Narrower blocks,
+  larger shapes and positions beyond the extent use ordinary verification.
+  The graph covers embedding and target layers; the LM head, admission and
+  rollback remain outside. `EXLLAMA_MTP_VERIFY_TARGET_GRAPH=0` disables
+  capture. The optional `reference` comparison runs the same fixed extent
+  without capture.
+  The guard checks live headroom before drafting and again before mutating
+  target state. Its estimate covers a recurrent checkpoint per
+  linear-attention layer, temporary state, attention and logits, plus a
+  256 MiB reserve; graph capture adds its measured reserve.
+  Windows uses the local WDDM process budget for the exact adapter matched by
+  CUDA LUID; on other platforms use CUDA free VRAM. A low or unavailable
+  budget skips drafting for 16 positions before retrying. This estimate is
+  not a reservation: a CUDA error after the batch starts is not retried on
+  partially mutated state. A graph-only shortfall still admits packed
+  verification, while an ordinary shortfall falls back to eager.
 - Quantized CPU weights are cached as decoded F32 or F16 codebook values, or
   kept packed for tile-by-tile decode. Preserve 128-element Hadamard blocks
   and validate both linear dimensions; leftover elements must not bypass the

@@ -60,6 +60,30 @@ pub(crate) trait Decoder: Any + Send {
         Err("image input requires a vision-capable decoder".into())
     }
 
+    /// Optionally advance the committed token and score its proposals in one
+    /// target pass. A false return leaves the ordinary forward to the caller.
+    fn begin_mtp_verification(
+        &mut self,
+        _token: u32,
+        _proposals: &std::collections::VecDeque<u32>,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    fn disable_packed_mtp_for_concurrency(&mut self) {}
+
+    /// Maximum proposal budget if this request can use adaptive batching.
+    fn adaptive_mtp_limit(&self) -> Option<usize> {
+        None
+    }
+
+    fn begin_mtp_profile(&mut self) {}
+
+    fn finish_mtp_verification(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Propose MTP draft tokens after the last accepted token. The default
     /// decoder has no draft head and proposes nothing.
     fn draft_mtp(

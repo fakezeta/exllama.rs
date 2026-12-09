@@ -32,6 +32,11 @@ can be pasted back to a developer for diagnosis.
 
 ## Scripts
 
+These scripts exercise text requests. To smoke-test image chat, start the
+server with a multimodal checkpoint and `--vision cpu`, then use the
+[still-image request example](../README.md#still-image-input) with a real PNG
+or JPEG data URL.
+
 ### `test_api.sh` — full API smoke test
 
 The main end-to-end check. Exercises health/models endpoints plus three chat

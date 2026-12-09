@@ -45,6 +45,43 @@ unsafe fn alloc_activation(
     })
 }
 
+/// The optional verification tail graph requires a stable rotated-input buffer.
+#[cfg(feature = "gpu-cuda")]
+pub(crate) fn mtp_verify_graph_enabled() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var("EXLLAMA_MTP_VERIFY_GRAPH").as_deref() == Ok("1"))
+}
+
+#[cfg(feature = "gpu-cuda")]
+fn target_graph_mode_from_env(value: Option<&str>) -> u8 {
+    match value {
+        None | Some("1") => 1,
+        Some("reference") => 2,
+        _ => 0,
+    }
+}
+
+#[cfg(feature = "gpu-cuda")]
+pub(crate) fn mtp_target_graph_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        target_graph_mode_from_env(
+            std::env::var("EXLLAMA_MTP_VERIFY_TARGET_GRAPH")
+                .as_deref()
+                .ok(),
+        )
+    })
+}
+
+#[cfg(all(test, feature = "gpu-cuda"))]
+#[test]
+fn target_graph_mode_defaults_on_and_honors_opt_out() {
+    assert_eq!(target_graph_mode_from_env(None), 1);
+    assert_eq!(target_graph_mode_from_env(Some("0")), 0);
+    assert_eq!(target_graph_mode_from_env(Some("1")), 1);
+    assert_eq!(target_graph_mode_from_env(Some("reference")), 2);
+}
+
 /// Process-wide env-var flag, read once and never changed.
 pub(crate) struct EnvBool {
     name: &'static str,
@@ -5493,6 +5530,9 @@ const EXLLAMAV3_GEMM_PTX: &str = include_str!("exllamav3_gemm.ptx");
 #[cfg(feature = "gpu-cuda")]
 const EXLLAMAV3_GEMM_PREFILL_PTX: &str = include_str!("exllamav3_gemm_prefill.ptx");
 
+#[cfg(feature = "gpu-cuda")]
+const EXLLAMAV3_GEMM_VERIFY_PTX: &str = include_str!("exllamav3_gemm_verify.ptx");
+
 // (tile_m, tile_k, tile_n, sh_stages, frag_stages, block_dim) for shapes 1..5.
 #[cfg(feature = "gpu-cuda")]
 const GEMM_SHAPES: [(usize, usize, usize, usize, usize, usize); 5] = [
@@ -5503,7 +5543,7 @@ const GEMM_SHAPES: [(usize, usize, usize, usize, usize, usize); 5] = [
     (32, 32, 128, 3, 3, 512),
 ];
 #[cfg(feature = "gpu-cuda")]
-const GEMM_PREFILL_SHAPE: usize = 5;
+pub(crate) const GEMM_PREFILL_SHAPE: usize = 5;
 
 // MAX_TILES_C + 2 * MAX_BARRIERS + MOE_SCHED_INTS, from exl3_devctx.cuh.
 #[cfg(feature = "gpu-cuda")]
@@ -5658,10 +5698,70 @@ struct FusedExllamaGemm {
     /// CUDA prefill uses FP32 output and a separate set of kernel instances.
     #[cfg(feature = "gpu-cuda")]
     batch_cb: Option<usize>,
+    #[cfg(feature = "gpu-cuda")]
+    batch_shape: usize,
+    #[cfg(feature = "gpu-cuda")]
+    verification: bool,
+    #[cfg(feature = "gpu-cuda")]
+    tune_verification: bool,
+    #[cfg(feature = "gpu-cuda")]
+    gemv_mode: u8,
     /// Experimental fp16-output instance (EXLLAMA_PACKED_F16=1).
     // Read only by the CUDA launch (plain-GPU builds still carry it).
     #[allow(dead_code)]
     f16_out: bool,
+}
+
+/// CUDA QTIP dispatch from upstream exl3_gemv.cu. Eligibility is checked
+/// before loading kernels; half-integer rates use the next integer envelope.
+#[cfg(feature = "gpu-cuda")]
+fn qtip_config(
+    k: usize,
+    n: usize,
+    rate: usize,
+    cc: (i32, i32),
+    mode: u8,
+    narrow_limit: usize,
+) -> Option<usize> {
+    match mode {
+        0 => return None,
+        2 => return Some(usize::from(n > 8192)),
+        3 => return Some(0),
+        4 => return Some(1),
+        _ => {}
+    }
+    let ada = cc.0 == 8 && cc.1 >= 9;
+    let ampere = cc.0 == 8 && cc.1 < 9;
+    if rate == 2 || (rate == 3 && ada) {
+        Some(usize::from(n > 8192))
+    } else if n / 32 <= narrow_limit || (k <= 2048 && n <= 8192) {
+        Some(0)
+    } else if rate == 3 {
+        None
+    } else if n >= 8192 && (k <= 4096 || (ampere && n <= 10240 && k <= 5120)) {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+#[cfg(all(test, feature = "gpu-cuda"))]
+#[test]
+fn qtip_dispatch_matches_upstream_envelopes() {
+    let ampere = (8, 6);
+    let ada = (8, 9);
+    let blackwell = (12, 0);
+    assert_eq!(qtip_config(5120, 10240, 4, ampere, 1, 96), Some(1));
+    assert_eq!(qtip_config(5120, 10240, 4, blackwell, 1, 96), None);
+    assert_eq!(qtip_config(4096, 12288, 3, ada, 1, 96), Some(1));
+    assert_eq!(qtip_config(4096, 12288, 3, blackwell, 1, 96), None);
+    assert_eq!(qtip_config(4096, 4096, 3, blackwell, 1, 128), Some(0));
+    assert_eq!(qtip_config(2048, 8192, 4, blackwell, 1, 128), Some(0));
+    assert_eq!(qtip_config(4096, 12288, 2, blackwell, 1, 96), Some(1));
+    assert_eq!(qtip_config(4096, 12288, 2, blackwell, 0, 96), None);
+    assert_eq!(qtip_config(4096, 12288, 3, blackwell, 2, 96), Some(1));
+    assert_eq!(qtip_config(4096, 12288, 3, blackwell, 3, 96), Some(0));
+    assert_eq!(qtip_config(4096, 1024, 3, blackwell, 4, 96), Some(1));
 }
 
 impl CustomOp2 for FusedExllamaGemm {
@@ -5690,7 +5790,7 @@ impl CustomOp2 for FusedExllamaGemm {
         l2: &Layout,
     ) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
         use candle_core::cuda_backend::cudarc::driver::sys;
-        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle_core::cuda_backend::cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
 
         let bits = self.layout.k_bits_int;
         let half = self.layout.k_half;
@@ -5714,25 +5814,53 @@ impl CustomOp2 for FusedExllamaGemm {
 
         // The GEMM's k-slice barrier counters must start at zero and are reset
         // by the last block of each column. Keep one zeroed buffer per device.
-        static LOCKS: OnceLock<
-            std::sync::Mutex<
-                std::collections::HashMap<
-                    String,
-                    candle_core::cuda_backend::cudarc::driver::CudaSlice<u32>,
-                >,
-            >,
+        struct Workspace {
+            locks: CudaSlice<u32>,
+            rotated: Option<CudaSlice<u16>>,
+            occupancy: std::collections::HashMap<String, usize>,
+            capability: Option<(i32, i32)>,
+        }
+        static WORKSPACES: OnceLock<
+            std::sync::Mutex<std::collections::HashMap<String, Workspace>>,
         > = OnceLock::new();
-        let map = LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let map =
+            WORKSPACES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
         let mut guard = map
             .lock()
-            .map_err(|e| candle_core::Error::Msg(format!("gemm locks lock poisoned: {e}")))?;
-        let locks = match guard.entry(format!("{:?}", s1.device.id())) {
+            .map_err(|e| candle_core::Error::Msg(format!("gemm workspace lock poisoned: {e}")))?;
+        let Workspace {
+            locks,
+            rotated,
+            occupancy,
+            capability,
+        } = match guard.entry(format!("{:?}", s1.device.id())) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(s1.device.alloc_zeros::<u32>(GEMM_LOCK_INTS)?)
-            }
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(Workspace {
+                locks: s1.device.alloc_zeros::<u32>(GEMM_LOCK_INTS)?,
+                rotated: None,
+                occupancy: Default::default(),
+                capability: None,
+            }),
         };
-        let a_had = unsafe { s1.device.alloc::<u16>(rows * k)? };
+        let len = rows * k;
+        let mut transient;
+        // Reuse only the verifier's rotated input, capped at 256 KiB per
+        // CUDA device. Mutable launch arguments track writes to the buffer.
+        let a_had = if self.verification && rows <= 4 && len <= 128 * 1024 {
+            // Never replace an address captured by the verification graph.
+            let capacity = if mtp_verify_graph_enabled() || mtp_target_graph_mode() != 0 {
+                128 * 1024
+            } else {
+                len
+            };
+            if rotated.as_ref().is_none_or(|buf| buf.len() < capacity) {
+                *rotated = Some(unsafe { s1.device.alloc::<u16>(capacity)? });
+            }
+            rotated.as_mut().unwrap()
+        } else {
+            transient = unsafe { s1.device.alloc::<u16>(len)? };
+            &mut transient
+        };
         let out_f32 = if self.f16_out {
             None
         } else {
@@ -5757,11 +5885,106 @@ impl CustomOp2 for FusedExllamaGemm {
             OnceLock::new();
         let attrs = ATTR.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-        // One launch closure reused by tuning and production. `record` makes
-        // cudarc return start/end events for the launch (used only by tuning).
-        let launch = |shape: usize,
-                      grid: usize,
-                      record: bool|
+        let cb = self.batch_cb.unwrap_or(2);
+        let eligible_rate = if half {
+            cb == 2 && (1..=3).contains(&bits)
+        } else {
+            (2..=4).contains(&bits) && (bits == 4 || cb != 0)
+        };
+        static STAGE: EnvBool = EnvBool::new("EXL3_GEMV_SMEM");
+        if self.gemv_mode != 0 && eligible_rate && k.is_multiple_of(128) && n.is_multiple_of(128)
+            // Upstream has no shared-memory extraction instance at integer 4 bpw.
+            && (half || bits != 4 || !STAGE.is_set())
+        {
+            let smem = usize::from(STAGE.is_set());
+            let mode = usize::from(rows > 1);
+            let half_arg = usize::from(half);
+            let mut load = |cfg, bound: bool, threads| {
+                let bound = usize::from(bound);
+                let entry = format!("_Z16exl3_gemv_kernelILi{bits}ELb1ELi{cb}ELi{mode}ELi{cfg}ELb{smem}ELb{half_arg}ELb{bound}ELb1EEvPK6__halfPKtPviiiPiS2_PS0_S2_");
+                let func = s1.device.get_or_load_custom_func(
+                    &entry,
+                    "exllama_gemv_verify",
+                    include_str!("exllamav3_gemv_verify.ptx"),
+                )?;
+                let limit = if let Some(&limit) = occupancy.get(&entry) {
+                    limit
+                } else {
+                    let blocks = func
+                        .occupancy_max_active_blocks_per_multiprocessor(threads, 0, None)
+                        .map_err(|e| candle_core::Error::Cuda(Box::new(e)))?;
+                    let limit = blocks as usize * sms;
+                    occupancy.insert(entry, limit);
+                    limit
+                };
+                Ok::<_, candle_core::Error>((func, limit))
+            };
+            let cc = if let Some(cc) = *capability {
+                cc
+            } else {
+                let cc = s1
+                    .device
+                    .cuda_stream()
+                    .context()
+                    .compute_capability()
+                    .map_err(|e| candle_core::Error::Cuda(Box::new(e)))?;
+                *capability = Some(cc);
+                cc
+            };
+            let (narrow, narrow_limit) = load(0, true, 512)?;
+            if let Some(cfg) = qtip_config(k, n, bits + half_arg, cc, self.gemv_mode, narrow_limit)
+            {
+                let threads = if cfg == 0 { 512 } else { 256 };
+                let cols = if cfg == 0 { 32 } else { 64 };
+                let (func, limit) = if cfg == 1 {
+                    load(1, half, threads)?
+                } else if !half {
+                    let (unbounded, limit) = load(0, false, threads)?;
+                    if n / cols <= limit {
+                        (unbounded, limit)
+                    } else {
+                        (narrow, narrow_limit)
+                    }
+                } else {
+                    (narrow, narrow_limit)
+                };
+                let grid = (n / cols).min(limit);
+                if grid > 0 {
+                    let null_lock = 0u64; // QTIP GEMV does not use split-K counters.
+                    let mut args = func.builder();
+                    args.arg(&x)
+                        .arg(words)
+                        .arg(&out)
+                        .arg(&m)
+                        .arg(&ki)
+                        .arg(&ni)
+                        .arg(&null_lock)
+                        .arg(suh)
+                        .arg(&mut *a_had)
+                        .arg(svh);
+                    unsafe {
+                        args.launch_cooperative(LaunchConfig {
+                            grid_dim: (grid as u32, 1, 1),
+                            block_dim: (threads, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map_err(|e| candle_core::Error::Cuda(Box::new(e)))?;
+                    return Ok((
+                        candle_core::CudaStorage::wrap_cuda_slice(
+                            out_f32.unwrap(),
+                            s1.device.clone(),
+                        ),
+                        (rows, n).into(),
+                    ));
+                }
+            }
+        }
+
+        // CUDA events are only requested by the GEMM tuner.
+        let mut launch = |shape: usize,
+                          grid: usize,
+                          record: bool|
          -> candle_core::Result<
             Option<(
                 candle_core::cuda_backend::cudarc::driver::CudaEvent,
@@ -5771,7 +5994,11 @@ impl CustomOp2 for FusedExllamaGemm {
             let entry =
                 exllama_gemm_entry(bits, half, shape, !self.f16_out, self.batch_cb.unwrap_or(2));
             let (module, ptx) = if self.batch_cb.is_some() {
-                ("exllama_exllamav3_gemm_prefill", EXLLAMAV3_GEMM_PREFILL_PTX)
+                if shape == GEMM_PREFILL_SHAPE {
+                    ("exllama_exllamav3_gemm_prefill", EXLLAMAV3_GEMM_PREFILL_PTX)
+                } else {
+                    ("exllama_exllamav3_gemm_verify", EXLLAMAV3_GEMM_VERIFY_PTX)
+                }
             } else {
                 ("exllama_exllamav3_gemm", EXLLAMAV3_GEMM_PTX)
             };
@@ -5781,7 +6008,7 @@ impl CustomOp2 for FusedExllamaGemm {
                 let mut set = attrs.lock().map_err(|e| {
                     candle_core::Error::Msg(format!("gemm attr lock poisoned: {e}"))
                 })?;
-                let key = format!("{:?}:{entry}", s1.device.id());
+                let key = format!("{:?}:{module}:{entry}", s1.device.id());
                 if !set.contains(&key) {
                     let opt_in = func.set_attribute(
                         sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
@@ -5812,7 +6039,7 @@ impl CustomOp2 for FusedExllamaGemm {
                 .arg(&ni)
                 .arg(&*locks)
                 .arg(suh)
-                .arg(&a_had)
+                .arg(&mut *a_had)
                 .arg(svh);
             if record {
                 args.record_kernel_launch(sys::CUevent_flags::CU_EVENT_DEFAULT);
@@ -5835,11 +6062,55 @@ impl CustomOp2 for FusedExllamaGemm {
             c_fp32: !self.f16_out,
             sms,
         };
-        let tuned = if self.batch_cb.is_some() {
-            // Keep the entire cooperative grid resident (at most one block
-            // per SM). Unlike decode, do not tune on the first user prompt.
-            let (_, tk, tn, _, _, _) = GEMM_SHAPES[GEMM_PREFILL_SHAPE - 1];
-            Some((GEMM_PREFILL_SHAPE, ((k / tk) * (n / tn)).min(sms)))
+        let batch_grid = |shape: usize| {
+            let (_, tk, tn, _, _, _) = GEMM_SHAPES[shape - 1];
+            ((k / tk) * (n / tn)).min(sms)
+        };
+        let tuned = if self.tune_verification {
+            // Separate from eager tuning: the PTX, row count and device all
+            // matter. The existing cooperative workspace lock serializes misses.
+            type VerificationTuneCache =
+                std::collections::HashMap<(String, usize, usize, GemmTuneKey), usize>;
+            static VERIFY_TUNE: OnceLock<std::sync::Mutex<VerificationTuneCache>> = OnceLock::new();
+            let mut cache = VERIFY_TUNE
+                .get_or_init(Default::default)
+                .lock()
+                .map_err(|e| {
+                    candle_core::Error::Msg(format!("verification tune lock poisoned: {e}"))
+                })?;
+            let key = (format!("{:?}", s1.device.id()), rows, cb, tune_key);
+            let shape = if let Some(&shape) = cache.get(&key) {
+                shape
+            } else {
+                let mut best = None;
+                for shape in 1..=GEMM_PREFILL_SHAPE {
+                    if packed_batch_shape(rows, self.layout, shape) != shape {
+                        continue;
+                    }
+                    let grid = batch_grid(shape);
+                    if launch(shape, grid, false).is_err() {
+                        continue;
+                    }
+                    let sample = (0..3)
+                        .filter_map(|_| {
+                            let (start, end) = launch(shape, grid, true).ok()??;
+                            start.elapsed_ms(&end).ok()
+                        })
+                        .min_by(f32::total_cmp);
+                    if let Some(ms) = sample {
+                        if best.is_none_or(|(time, _)| ms < time) {
+                            best = Some((ms, shape));
+                        }
+                    }
+                }
+                let shape = best.map_or(self.batch_shape, |(_, shape)| shape);
+                cache.insert(key, shape);
+                shape
+            };
+            Some((shape, batch_grid(shape)))
+        } else if self.batch_cb.is_some() {
+            // Keep at most one cooperative block per SM.
+            Some((self.batch_shape, batch_grid(self.batch_shape)))
         } else {
             tune_map
                 .lock()
@@ -5989,6 +6260,25 @@ pub(crate) fn exllama_gemm_batch_supported(layout: PackedLayout, cb: usize) -> b
         }
 }
 
+/// Use upstream-compatible tile divisibility and shared-memory limits. Keep
+/// shape 5 for prompt prefill and for projections a requested short tile
+/// cannot handle. Small tiles are only selected at verification sizes.
+#[cfg(feature = "gpu-cuda")]
+pub(crate) fn packed_batch_shape(rows: usize, layout: PackedLayout, requested: usize) -> usize {
+    if !(1..=4).contains(&rows) || !(1..=4).contains(&requested) {
+        return GEMM_PREFILL_SHAPE;
+    }
+    let (_, tk, tn, _, _, _) = GEMM_SHAPES[requested - 1];
+    if layout.k.is_multiple_of(tk)
+        && layout.n.is_multiple_of(tn)
+        && gemm_smem_bytes(requested, layout.k_bits_int, layout.k_half) <= GEMM_SMEM_MAX
+    {
+        requested
+    } else {
+        GEMM_PREFILL_SHAPE
+    }
+}
+
 /// Project a chunk of original (pre-Hadamard) activations from packed weights.
 #[cfg(feature = "gpu-cuda")]
 pub(crate) fn exllama_gemm_batch(
@@ -5998,6 +6288,7 @@ pub(crate) fn exllama_gemm_batch(
     svh_f16: &Tensor,
     layout: PackedLayout,
     cb: usize,
+    requested_shape: Option<usize>,
 ) -> Result<Tensor, String> {
     let (rows, k) = x.dims2().map_err(|e| e.to_string())?;
     if rows == 0 || k != layout.k || !exllama_gemm_batch_supported(layout, cb) {
@@ -6015,6 +6306,35 @@ pub(crate) fn exllama_gemm_batch(
         svh_f16: svh_f16.clone(),
         layout,
         batch_cb: Some(cb),
+        batch_shape: packed_batch_shape(
+            rows,
+            layout,
+            match requested_shape {
+                Some(0 | 6 | 7) => 4,
+                Some(shape) => shape,
+                None => GEMM_PREFILL_SHAPE,
+            },
+        ),
+        verification: requested_shape.is_some(),
+        tune_verification: matches!(requested_shape, Some(0 | 7)) && rows <= 4,
+        gemv_mode: if rows <= 4 {
+            match requested_shape {
+                Some(0) => {
+                    static MODE: OnceLock<u8> = OnceLock::new();
+                    *MODE.get_or_init(|| {
+                        std::env::var("EXL3_GEMV")
+                            .ok()
+                            .and_then(|v| v.parse().ok())
+                            .filter(|v| *v <= 4)
+                            .unwrap_or(1)
+                    })
+                }
+                Some(6) => 2,
+                _ => 0,
+            }
+        } else {
+            0
+        },
         f16_out: false,
     };
     trellis
@@ -6041,6 +6361,14 @@ pub(crate) fn exllama_gemm(
         layout,
         #[cfg(feature = "gpu-cuda")]
         batch_cb: None,
+        #[cfg(feature = "gpu-cuda")]
+        batch_shape: GEMM_PREFILL_SHAPE,
+        #[cfg(feature = "gpu-cuda")]
+        verification: false,
+        #[cfg(feature = "gpu-cuda")]
+        tune_verification: false,
+        #[cfg(feature = "gpu-cuda")]
+        gemv_mode: 0,
         f16_out,
     };
     let out = trellis
@@ -6054,6 +6382,17 @@ pub(crate) fn exllama_gemm(
 #[cfg(all(test, feature = "gpu-cuda"))]
 #[test]
 fn cuda_exllamav3_gemm_prefill_matches_host() {
+    check_cuda_packed_batch_tiles(false);
+}
+
+#[cfg(all(test, feature = "gpu-cuda"))]
+#[test]
+fn cuda_exllamav3_gemm_verify_matches_host() {
+    check_cuda_packed_batch_tiles(true);
+}
+
+#[cfg(all(test, feature = "gpu-cuda"))]
+fn check_cuda_packed_batch_tiles(verify: bool) {
     use crate::exl3::{codebook_lut_f32, Codebook};
     use candle_core::Device;
     if !candle_core::utils::cuda_is_available() {
@@ -6071,6 +6410,7 @@ fn cuda_exllamav3_gemm_prefill_matches_host() {
     cases.push((Codebook::Mul1, 5, false, 2, 128, 248320));
     let mut rng = crate::rng::Rng::new(73);
     for (cb, bits, half, rows, k, n) in cases {
+        let (rows, n) = if verify { (4, n.max(512)) } else { (rows, n) };
         let words_per_tile = 16 * bits + if half { 8 } else { 0 };
         let layout = PackedLayout {
             k,
@@ -6106,27 +6446,34 @@ fn cuda_exllamav3_gemm_prefill_matches_host() {
             .to_vec1::<f32>()
             .unwrap();
         let to_half = |t: &Tensor| t.to_dtype(DType::F16).unwrap().to_device(&cuda).unwrap();
-        let actual = exllama_gemm_batch(
-            &words.to_device(&cuda).unwrap(),
-            &x.to_device(&cuda).unwrap(),
-            &to_half(&suh),
-            &to_half(&svh),
-            layout,
-            cb.id(),
-        )
-        .unwrap();
-        assert_eq!(actual.dims(), &[rows, n]);
-        for (i, (g, e)) in actual
-            .flatten_all()
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap()
-            .into_iter()
-            .zip(expected)
-            .enumerate()
-        {
-            assert!((g - e).abs() <= 0.025 + 0.02 * e.abs(),
-                "cb={cb:?} bits={bits} half={half} rows={rows} n={n} value {i}: got {g}, expected {e}");
+        let words = words.to_device(&cuda).unwrap();
+        let x = x.to_device(&cuda).unwrap();
+        let suh = to_half(&suh);
+        let svh = to_half(&svh);
+        let shapes: &[usize] = if verify {
+            &[0, 1, 2, 3, 4, 6]
+        } else {
+            &[GEMM_PREFILL_SHAPE]
+        };
+        for &shape in shapes {
+            if (1..=5).contains(&shape) {
+                assert_eq!(packed_batch_shape(rows, layout, shape), shape);
+            }
+            let actual =
+                exllama_gemm_batch(&words, &x, &suh, &svh, layout, cb.id(), Some(shape)).unwrap();
+            assert_eq!(actual.dims(), &[rows, n]);
+            for (i, (g, e)) in actual
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .zip(&expected)
+                .enumerate()
+            {
+                assert!((g - e).abs() <= 0.025 + 0.02 * e.abs(),
+                    "shape={shape} cb={cb:?} bits={bits} half={half} rows={rows} n={n} value {i}: got {g}, expected {e}");
+            }
         }
     }
 }

@@ -1,6 +1,6 @@
 # exllama.rs
 
-A minimal Rust inference server for [ExLlamaV3 (EXL3)](https://github.com/turboderp-org/exllamav3) quantized models, focused on the `Qwen3_5ForConditionalGeneration` text decoder (text-only). It serves an OpenAI-compatible HTTP API with streaming SSE support.
+A minimal Rust inference server for [ExLlamaV3 (EXL3)](https://github.com/turboderp-org/exllamav3) quantized models, focused on dense Qwen3.5 text generation and optional still-image input. It serves an OpenAI-compatible HTTP API with streaming SSE support.
 
 The server uses `serde_json` for JSON and `matrixmultiply` for linear algebra (optionally `candle` for GPU). The HTTP server, default tokenizer, regex engine, PRNG, and EXL3 dequantizer remain handwritten. A [Hugging Face tokenizer backend](#tokenizer-backends) is opt-in and needs no Python runtime.
 
@@ -26,7 +26,7 @@ The server uses `serde_json` for JSON and `matrixmultiply` for linear algebra (o
     and `config.json`. Release archives do not include this file.
 
 > [!IMPORTANT]
-> The shipped decoder supports **dense Qwen3.5** (`Qwen3_5ForConditionalGeneration` and `Qwen3_5ForCausalLM`). Still images can be enabled with `--vision cpu` or `--vision gpu` (chat `image_url` parts), and the MTP draft head with `--mtp` (CPU backend only). The loader rejects other architectures; see [porting an upstream text architecture](docs/architecture.md#porting-an-upstream-text-architecture) for how to add one.
+> The shipped decoder supports **dense Qwen3.5** (`Qwen3_5ForConditionalGeneration` and `Qwen3_5ForCausalLM`). Still images can be enabled with `--vision cpu` or `--vision gpu` (chat `image_url` parts), and the MTP draft head with `--mtp` (GPU preferred, CPU fallback). The loader rejects other architectures; see [porting an upstream text architecture](docs/architecture.md#porting-an-upstream-text-architecture) for how to add one.
 
 ## Quick start
 
@@ -209,6 +209,9 @@ Run `--help` for the binary's option list. `--tokenizer` defaults to
     --gpu-weight-mode <M> packed (CUDA default) | f16 (other GPU default)
     --compute <BACKEND>   auto (best, default) | blas | gpu | scalar
     --instances <N>       Concurrent decoding instances sharing weights (default 1)
+    --vision <cpu|gpu>    Enable the vision tower (off by default)
+    -mtp, --mtp           Enable MTP on the selected decoder backend
+    --draft-tokens <N>   Maximum draft proposals per round (default 3; positive)
     --independent-concurrency  Run each instance independently instead of batching decode
 -h, --help                Show help
 ```
@@ -231,6 +234,47 @@ instance count. Batching was slower in the measured CPU workload and has
 not yet been validated on CUDA hardware.
 
 ## Opt-in flags and overrides
+
+**MTP drafting:** Pass `--mtp` to enable it. With the default `--compute auto`,
+the target and draft head both run on CUDA or Metal when available, otherwise
+both run on CPU. Use `--compute scalar` or `--compute blas` to force CPU.
+Fallback is selected at startup; device errors do not migrate an in-flight
+request to CPU. The checkpoint must contain an MTP head with shared embeddings; see
+[checkpoint requirements](docs/model-format.md#multi-token-prediction-mtp).
+`--draft-tokens` limits proposals, not output length. The target still samples
+and verifies every token. On eligible **CUDA packed** text models, batched
+verification and target graphs are on by default; batches require
+`--instances 1`, standard packed kernels and sufficient VRAM. Set
+`EXLLAMA_MTP_PACKED_VERIFY=0` to opt out, or
+`EXLLAMA_MTP_BATCHED_VERIFY=1` to select dense-F16 batching with up to
+seven proposals (packed verification is not selected).
+
+Packed batches are limited to three proposals and use upstream's small-row
+QTIP GEMV heuristic, falling back to autotuned GEMM.
+`EXLLAMA_MTP_PACKED_TILE=gemm-auto` keeps GEMM tuning but skips GEMV;
+`EXLLAMA_MTP_PACKED_TILE=4` pins the short GEMM tile without tuning.
+The default target graph captures four-row blocks within the first 256
+cache positions on supported CUDA models. Set
+`EXLLAMA_MTP_VERIFY_TARGET_GRAPH=0` to disable capture, or
+`reference` to compare without capture; `=1` is explicit enable.
+Setting `EXLLAMA_MTP_VERIFY_GRAPH=1` selects the optional final-norm/LM-head
+graph, which adds a 16 MiB reserve. Setting
+`EXLLAMA_MTP_VERIFY_INDEXED=1` selects experimental device-indexed KV and
+DeltaNet writes with bucketed attention. Both are off by default and do not
+enable target capture. Graph-only VRAM shortages use ordinary packed
+verification. A packed admission check that is low or unavailable skips
+drafting and uses eager decode until recheck. CUDA free VRAM (Linux) or the exact adapter's WDDM
+local budget (Windows) is checked. Prefill, eager decode, sampling and
+rollback are unchanged. CPU and image prompts still verify token by token.
+
+Dense-F16 batching via `EXLLAMA_MTP_BATCHED_VERIFY=1` remains opt-in.
+
+Batched verification adapts draft length to accepted proposals. When matches
+stay low, it pauses drafting and later tries a one-token probe. Set
+`EXLLAMA_MTP_ADAPTIVE=0` to compare fixed-length batches. Packed verification
+keeps this policy enabled by default. Low-acceptance workloads can still benefit
+from eager verification; matching sampled completions does not guarantee
+bit-identical greedy output to eager kernels.
 
 Set these environment variables before starting the server. No variables are
 needed for the default CUDA profile: packed weights, batched prefill, and
@@ -316,6 +360,32 @@ Each token's `logprobs` delta follows its content delta; with
 streamed as indexed `tool_calls` deltas. A single generation is capped at 300 s
 of wall-clock time so a stalled request cannot block other clients. The
 request-wide deadline covers prefill and all choices.
+
+#### Still-image input
+
+Start the server with a multimodal Qwen3.5 checkpoint and `--vision cpu`.
+The CPU vision tower can also feed a GPU text decoder. To run the vision
+tower on GPU, use `--vision gpu` with a `gpu-cuda` or `gpu-metal` build and an
+available device. Vision placement is independent of `--compute`. On Metal,
+use `--gpu-weight-mode f16` rather than packed weights for a quantized tower.
+Versions through v0.12.0 require `--vision cpu` due to a startup bug; the v0.13.0 build validates availability after compute initialization.
+
+Send images as `image_url` parts in a user message. Use a base64-encoded PNG
+or JPEG data URL, not a remote URL or file path. Text and image parts are
+processed in order; image tokens count toward context and prompt usage.
+
+```json
+{
+  "messages": [{
+    "role": "user",
+    "content": [
+      {"type": "text", "text": "Describe this image."},
+      {"type": "image_url", "image_url": {"url": "data:image/png;base64,<PNG_BASE64>"}}
+    ]
+  }],
+  "max_tokens": 64
+}
+```
 
 #### Logprobs, multiple choices, and response format
 

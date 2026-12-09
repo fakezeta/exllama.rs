@@ -320,6 +320,81 @@ impl Drop for AdmissionGuard<'_> {
 
 /// Exclusive use of one model instance. Returning the lease hands the slot
 /// back to the pool so another request can decode with the same shared weights.
+/// Speculative rounds only commit the matching prefix. Use that prefix as
+/// feedback, not individual proposals after the first rejection (which the
+/// target never sampled). State is local to one completion choice.
+struct AdaptiveMtp {
+    max: usize,
+    width: usize,
+    offered: usize,
+    accepted: usize,
+    poor_rounds: usize,
+    cooldown: usize,
+    next_cooldown: usize,
+    skipped: usize,
+}
+
+impl AdaptiveMtp {
+    const MIN_COOLDOWN: usize = 16;
+    const MAX_COOLDOWN: usize = 64;
+
+    fn new(max: usize) -> Self {
+        Self {
+            max,
+            width: max,
+            offered: 0,
+            accepted: 0,
+            poor_rounds: 0,
+            cooldown: 0,
+            next_cooldown: Self::MIN_COOLDOWN,
+            skipped: 0,
+        }
+    }
+
+    fn budget(&mut self, remaining: usize) -> usize {
+        if remaining != 0 && self.cooldown != 0 {
+            self.cooldown -= 1;
+            self.skipped += 1;
+            return 0;
+        }
+        remaining.min(self.width)
+    }
+
+    fn start_round(&mut self, offered: usize) {
+        self.offered = offered;
+        self.accepted = 0;
+    }
+
+    fn observe(&mut self, matched: bool) {
+        debug_assert!(self.offered > self.accepted);
+        if matched {
+            self.accepted += 1;
+            if self.accepted != self.offered {
+                return;
+            }
+            self.poor_rounds = 0;
+            if self.offered == self.max {
+                self.next_cooldown = Self::MIN_COOLDOWN;
+            }
+            self.width = (self.width + 1).min(self.max);
+        } else {
+            self.width = self.width.saturating_sub(1).max(1);
+            self.poor_rounds = if self.accepted * 2 <= self.offered {
+                self.poor_rounds + 1
+            } else {
+                0
+            };
+            if self.offered == 1 || self.poor_rounds >= 2 {
+                self.width = 1;
+                self.cooldown = self.next_cooldown;
+                self.next_cooldown = (2 * self.next_cooldown).min(Self::MAX_COOLDOWN);
+                self.poor_rounds = 0;
+            }
+        }
+        self.offered = 0;
+    }
+}
+
 struct ModelLease<'a> {
     engine: &'a Engine,
     guard: Option<MutexGuard<'a, Model>>,
@@ -534,6 +609,15 @@ impl Engine {
         instances: usize,
     ) -> Self {
         let instances = instances.max(1);
+        #[cfg(feature = "gpu-cuda")]
+        let model = {
+            let mut model = model;
+            if instances > 1 {
+                // Separate requests cannot race the available-memory check.
+                model.disable_packed_mtp_for_concurrency();
+            }
+            model
+        };
         let chat_format = model.chat_format();
         let reasoning_tokens = chat_format.and_then(|format| format.reasoning_tokens(&tokenizer));
         let mut eos_token_ids = model.eos_token_ids().to_vec();
@@ -777,11 +861,13 @@ impl Engine {
         let mut decoder = self.tokenizer.stream();
         let mut output_stopped = false;
         let mut finish = String::from("length");
-        // MTP draft queue: proposals are accepted only when they match the
-        // target sample, so seeded sampling and logprobs stay exact.
+        // MTP draft queue: only target samples are emitted. The usual sampler
+        // consumes one random draw per token, even with batched target logits.
         let mut draft = std::collections::VecDeque::new();
         let mut proposed_count = 0usize;
         let mut accepted_count = 0usize;
+        let mut verification_batches = 0usize;
+        let mut adaptive_mtp = model.adaptive_mtp_limit().map(AdaptiveMtp::new);
 
         #[cfg(feature = "gpu")]
         let device_spec = SampleSpec {
@@ -800,6 +886,7 @@ impl Engine {
         };
         let debug = std::env::var("EXLLAMA_DEBUG").is_ok();
         const DECODE_BATCH: usize = 16;
+        model.begin_mtp_profile();
         let decode_start = std::time::Instant::now();
         for (step, _) in (0..max_tokens).enumerate() {
             if Instant::now() >= deadline {
@@ -894,18 +981,20 @@ impl Engine {
                 break;
             }
 
-            // Accept proposals only when they match the target sample. This
-            // also preserves seeded sampling, penalties and target logprobs.
-            let tok = match draft.pop_front() {
-                Some(proposed) if proposed == tok => {
-                    accepted_count += 1;
-                    proposed
+            // Accept only matching proposals. On rejection the device runner
+            // restores the accepted prefix before a new draft or eager forward.
+            let proposal = draft.pop_front();
+            let matched_draft = proposal == Some(tok);
+            if proposal.is_some() {
+                if let Some(policy) = &mut adaptive_mtp {
+                    policy.observe(matched_draft);
                 }
-                _ => {
-                    draft.clear();
-                    tok
-                }
-            };
+            }
+            if matched_draft {
+                accepted_count += 1;
+            } else {
+                draft.clear();
+            }
 
             // Reasoning delimiters toggle the output stream but are never
             // emitted. They must still be fed through the model: skipping
@@ -943,11 +1032,29 @@ impl Engine {
                 finish = "stop".into();
                 break;
             }
-            if !device_sampling && draft.is_empty() {
-                draft = model.draft_mtp(tok, max_tokens - step - 1, deadline)?;
-                proposed_count += draft.len();
+            let mut verified = false;
+            if !matched_draft {
+                let remaining = max_tokens - step - 1;
+                let budget = adaptive_mtp
+                    .as_mut()
+                    .map_or(remaining, |policy| policy.budget(remaining));
+                if budget != 0 {
+                    draft = model.draft_mtp(tok, budget, deadline)?;
+                    proposed_count += draft.len();
+                    if let Some(policy) = &mut adaptive_mtp {
+                        policy.start_round(draft.len());
+                    }
+                    // A one-proposal probe measures acceptance cheaply: use
+                    // the eager target instead of launching a two-row batch.
+                    if !draft.is_empty() && (adaptive_mtp.is_none() || draft.len() >= 2) {
+                        verified = model.begin_mtp_verification(tok, &draft)?;
+                        verification_batches += usize::from(verified);
+                    }
+                }
             }
-            logits = model.decode(tok, deadline)?;
+            if !verified {
+                logits = model.decode(tok, deadline)?;
+            }
 
             // Report decode progress every DECODE_BATCH generated tokens.
             let generated = step + 1;
@@ -960,8 +1067,10 @@ impl Engine {
                 );
             }
         }
+        model.finish_mtp_verification()?;
         if debug && proposed_count != 0 {
-            eprintln!("[mtp] accepted {accepted_count}/{proposed_count} draft tokens");
+            let skipped = adaptive_mtp.as_ref().map_or(0, |policy| policy.skipped);
+            eprintln!("[mtp] accepted {accepted_count}/{proposed_count} draft tokens, {verification_batches} target batches, {skipped} cooldown steps");
         }
         let decode_secs = decode_start.elapsed().as_secs_f64().max(1e-6);
 
@@ -1463,6 +1572,63 @@ mod tests {
         end: TOK_THINK_END,
     };
     use super::*;
+
+    #[test]
+    fn adaptive_mtp_stays_at_full_width_while_proposals_match() {
+        let mut policy = AdaptiveMtp::new(3);
+        for _ in 0..10 {
+            assert_eq!(policy.budget(20), 3);
+            policy.start_round(3);
+            for _ in 0..3 {
+                policy.observe(true);
+            }
+        }
+        assert_eq!(policy.budget(1), 1);
+        assert_eq!(policy.budget(0), 0);
+        assert_eq!(policy.skipped, 0);
+    }
+
+    #[test]
+    fn adaptive_mtp_shortens_pauses_and_recovers() {
+        let mut policy = AdaptiveMtp::new(3);
+        policy.start_round(3);
+        policy.observe(true);
+        policy.observe(false);
+        assert_eq!(policy.budget(20), 2);
+        policy.start_round(2);
+        policy.observe(false);
+        assert_eq!(policy.budget(0), 0); // End of budget doesn't burn a cooldown step.
+        for _ in 0..AdaptiveMtp::MIN_COOLDOWN {
+            assert_eq!(policy.budget(20), 0);
+        }
+        assert_eq!(policy.skipped, AdaptiveMtp::MIN_COOLDOWN);
+        assert_eq!(policy.budget(20), 1);
+        policy.start_round(1);
+        policy.observe(true);
+        assert_eq!(policy.budget(20), 2);
+        policy.start_round(2);
+        policy.observe(true);
+        policy.observe(true);
+        assert_eq!(policy.budget(20), 3);
+        policy.start_round(3);
+        for _ in 0..3 {
+            policy.observe(true);
+        }
+        assert_eq!(policy.next_cooldown, AdaptiveMtp::MIN_COOLDOWN);
+    }
+
+    #[test]
+    fn adaptive_mtp_rejected_probes_back_off_to_a_bounded_interval() {
+        let mut policy = AdaptiveMtp::new(1);
+        for cooldown in [16, 32, 64, 64] {
+            assert_eq!(policy.budget(100), 1);
+            policy.start_round(1);
+            policy.observe(false);
+            for _ in 0..cooldown {
+                assert_eq!(policy.budget(100), 0);
+            }
+        }
+    }
     use crate::params::ResponseFormat;
     use crate::testutil::tiny_engine;
     use std::sync::Arc;

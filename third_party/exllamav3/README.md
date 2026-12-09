@@ -96,5 +96,39 @@ from the decode module. To regenerate it, use the commands above with
 `exl3_gemm_prefill_ptx.cu` as input and `src/exllamav3_gemm_prefill.ptx` as
 output, then assemble that PTX with `ptxas -arch=sm_80`.
 
+Packed MTP verification uses the separate `exl3_gemm_verify_ptx.cu` wrapper
+and `src/exllamav3_gemm_verify.ptx`, generated with the same nvcc/ptxas commands.
+It instantiates upstream 16-row shapes 1–4 with FP32 output, without modifying
+the device headers. Admitted packed verification autotunes by default;
+`EXLLAMA_MTP_PACKED_TILE=1|2|3|4|5` pins a shape. Unsupported shapes
+fall back to shape 5. Prompt prefill and eager decode keep their own modules.
+Like upstream, the CUDA adapter reuses workspace. Unlike upstream's general
+workspace, this cache only retains the rotated input for packed verification,
+lazily grown up to 256 KiB per Candle CUDA device. Larger inputs use transient
+scratch, and outputs remain request-owned.
+
+The default `EXLLAMA_MTP_PACKED_TILE=auto` runs upstream's CUDA QTIP
+selection before GEMM. On fallback, it times compatible GEMM shapes 1–5
+and caches the winner by Candle CUDA device, rows, codebook and layout.
+Unlike upstream's broader GEMM tuner, it keeps the cooperative grid policy
+fixed. Use `gemm-auto` to skip QTIP while keeping GEMM tuning, or `4` to
+pin the short tile. Expect first-use latency and possible numerical changes.
+
+The QTIP port covers FP32-output verification at 1–4 rows: integer 2/3 bpw
+for MCG and Mul1, integer 4 bpw for all codebooks, and half-integer 1.5–3.5
+bpw for Mul1. Both dimensions must be divisible by 128. It uses upstream's
+architecture/shape heuristic, cached CUDA occupancy, and the unbounded
+narrow integer kernel when a full wave fits. With `auto`, `EXL3_GEMV=0`
+disables QTIP, `2` forces the upstream size-based split, and `3`/`4` force
+narrow/wide. `EXL3_GEMV_SMEM=1` selects shared-memory extraction where the
+upstream instance exists. The `gemv` tile override forces the size-based
+split and falls back to fixed GEMM. These settings do not change prompt
+prefill or eager decode. INT8, upstream's separate FP32-activation path,
+ROCm kernels and graph capture are not part of this port. Target-layer graph
+support is implemented separately in `src/gpu.rs` through Candle CUDA graphs.
+
+Generate `src/exllamav3_gemv_verify.ptx` from `exl3_gemv_verify_ptx.cu`
+with the same nvcc/ptxas commands above.
+
 Do not otherwise edit the vendored headers; upstream fixes should be pulled in
 as a versioned update with a new commit SHA recorded here.

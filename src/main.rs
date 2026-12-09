@@ -8,6 +8,8 @@ mod chat;
 #[cfg(feature = "hf-chat-template")]
 mod chat_template;
 mod compute;
+#[cfg(feature = "gpu-cuda")]
+mod cuda_memory;
 mod engine;
 mod exl3;
 #[cfg(feature = "gpu")]
@@ -61,7 +63,7 @@ struct Cli {
     /// Number of decoding instances sharing the loaded weights.
     instances: usize,
     independent_concurrency: bool,
-    /// Enable the Qwen3.5 MTP draft head (CPU backend only).
+    /// Enable the Qwen3.5 MTP draft head on the selected decoder backend.
     mtp: bool,
     /// Maximum MTP draft tokens per round.
     draft_tokens: usize,
@@ -90,7 +92,7 @@ fn print_usage() {
                --compute <BACKEND>   auto (best, default) | blas | gpu | scalar\n\
                --instances <N>       Concurrent decoding instances (default 1)\n\
                --independent-concurrency  Run each instance independently instead of batching decode\n\
-               -mtp, --mtp              Enable Qwen3.5 MTP drafting on CPU\n\
+               -mtp, --mtp              Enable Qwen3.5 MTP drafting (GPU preferred)\n\
                --draft-tokens <N>   Maximum MTP draft tokens per round (default 3)\n\
                --vision <MODE>     Enable the vision tower on cpu or gpu\n\
            -h, --help                Show this help"
@@ -207,17 +209,6 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     if cli.instances == 0 || cli.instances > MAX_INSTANCES {
         return Err(format!("--instances must be in 1..={}", MAX_INSTANCES));
     }
-    if cli.vision == vision::Mode::Gpu {
-        #[cfg(feature = "gpu")]
-        let available = compute::device().is_some();
-        #[cfg(not(feature = "gpu"))]
-        let available = false;
-        if !available {
-            return Err(
-                "--vision gpu requires a CUDA or Metal device and matching build feature".into(),
-            );
-        }
-    }
     Ok(cli)
 }
 
@@ -235,6 +226,20 @@ fn main() -> ExitCode {
     // the configured thread count so the auto probe measures the real setup.
     threadpool::init(cli.threads);
     compute::init(&cli.compute, cli.threads);
+
+    // Device detection is initialized by compute::init, not argument parsing.
+    if cli.vision == vision::Mode::Gpu {
+        #[cfg(feature = "gpu")]
+        let available = compute::device().is_some();
+        #[cfg(not(feature = "gpu"))]
+        let available = false;
+        if !available {
+            eprintln!(
+                "error: --vision gpu requires a CUDA or Metal device and matching build feature"
+            );
+            return ExitCode::FAILURE;
+        }
+    }
 
     #[cfg(feature = "hf-chat-template")]
     let checkpoint_template = match chat_template::CheckpointTemplate::load(model::checkpoint_dir(
@@ -476,10 +481,12 @@ mod tests {
             parse_cli(&args(&["--vision", "cpu"])).unwrap().vision,
             vision::Mode::Cpu
         );
-        // `gpu` is only accepted when the build can actually find a device;
-        // a plain CPU build must reject it.
-        #[cfg(not(feature = "gpu"))]
-        assert!(parse_cli(&args(&["--vision", "gpu"])).is_err());
+        // Parsing does not probe hardware. Startup checks availability after
+        // initializing compute, including in a CPU-only build.
+        assert_eq!(
+            parse_cli(&args(&["--vision", "gpu"])).unwrap().vision,
+            vision::Mode::Gpu
+        );
         assert!(parse_cli(&args(&["--vision", "auto"])).is_err());
     }
 

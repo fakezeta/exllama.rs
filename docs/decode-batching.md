@@ -38,6 +38,10 @@ KV/recurrent state is padded or copied between lanes.
 
 ## Dispatch and failure rules
 
+Requests with image prompts and models with MTP enabled bypass cross-request
+batching. Their image positions and draft state advance on the per-token path.
+Text-only requests without MTP remain eligible under the usual backend rules.
+
 Dispatch batches only for compatible instances spawned from one loaded
 model. Native CPU uses GEMM over F32 projection weights; models with packed
 or F16-only CPU projections keep the single-token path. Device batching uses

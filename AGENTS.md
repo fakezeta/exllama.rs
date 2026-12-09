@@ -9,13 +9,25 @@ priorities or measured results change. Commit only when explicitly authorized.
 - This is a Rust EXL3 inference server for the **Qwen3.5 text decoder**.
   Other architectures are out of scope unless the user approves an expansion.
   Multimodal checkpoints are supported via `--vision cpu|gpu` (`src/vision.rs`,
-  chat `image_url` parts) and the MTP draft head via `--mtp` (CPU only).
+  chat `image_url` parts) and the MTP draft head via `--mtp` (GPU preferred,
+  CPU fallback with the selected decoder backend).
+  See the [vision setup instructions](README.md#still-image-input) for device
+  requirements and the startup fix in v0.13.0.
 - Keep HTTP, the default tokenizer/regex, PRNG, and dequantization std-only
   apart from JSON parsing through `serde_json`. The required crates are
   `serde_json`, `matrixmultiply`, `image` and `base64` (vision preprocessing);
   `candle-core` and `half` are optional for GPU, `tokenizers` via
   `hf-tokenizer`, and `hf-chat-template` via its namesake feature. Do not add
   general-purpose dependencies without approval.
+- Treat [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3)
+  as the reference for inference behavior, algorithms, and GPU kernels. Reuse
+  upstream code where licensing and integration permit; otherwise port the same
+  approach to Rust or native GPU code. When porting upstream PyTorch tensor
+  operations, prefer equivalent Candle operations where applicable. Preserve
+  attribution when vendoring and document intentional divergences. Never require
+  Python or PyTorch to build or run the server. They may be used in opt-in
+  upstream comparisons, benchmarks, or development tooling that is not required
+  by the server build or runtime.
 - Keep EXL3 weights in their original format; do not requantize them without
   approval. CPU is the default build; GPU features opt in to device forwards.
 - New default tests must work in a fresh clone without downloaded models.

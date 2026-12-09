@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "gpu-cuda")]
 use candle_core::scalar::Scalar;
@@ -472,8 +473,11 @@ impl GpuWeights {
                 k, in_dim
             ));
         }
-        let y = matmul_c(&x.to_dtype(DType::F16).ce()?, &w.t().ce()?)?;
-        y.to_dtype(DType::F32).ce()
+        // Compute W @ Xᵀ and transpose the result. matmul_c makes operands
+        // contiguous; passing Wᵀ would copy the whole weight matrix per call.
+        let xt = x.to_dtype(DType::F16).ce()?.t().ce()?;
+        let y = matmul_c(w, &xt)?;
+        y.t().ce()?.contiguous().ce()?.to_dtype(DType::F32).ce()
     }
 
     /// One EXL3 quantized linear, entirely on device. Both Hadamards and both
@@ -602,6 +606,15 @@ impl GpuWeights {
     /// Batched variant of `linear`: `x` is `(n_tokens, in_features)`. Packed
     /// projections decode trellis fragments in the GEMM, not into a dense matrix.
     fn linear_batch(&self, name: &str, x: &Tensor) -> Result<Tensor, String> {
+        self.linear_batch_with_tile(name, x, None)
+    }
+
+    fn linear_batch_with_tile(
+        &self,
+        name: &str,
+        x: &Tensor,
+        #[cfg_attr(not(feature = "gpu-cuda"), allow(unused_variables))] tile: Option<usize>,
+    ) -> Result<Tensor, String> {
         if let Some(w) = self.mat(name) {
             return Self::matmul_b(w, x);
         }
@@ -633,6 +646,7 @@ impl GpuWeights {
                     svh_f16,
                     *layout,
                     codebook.id(),
+                    tile,
                 )
                 .map_err(|e| format!("packed batched linear `{name}`: {e}")),
                 #[cfg(not(feature = "gpu-cuda"))]
@@ -813,6 +827,7 @@ pub(crate) struct GpuState {
     linear: Vec<(Tensor, usize, Tensor)>,
     /// Logits from the most recent forward, kept on device for sampling.
     logits: Option<Tensor>,
+    mtp_hidden: Option<Tensor>,
 }
 
 /// Compact post-prefill snapshot (only the used KV prefix).
@@ -822,6 +837,7 @@ pub(crate) struct GpuSnapshot {
     linear: Vec<(Tensor, usize, Tensor)>,
     /// Post-prefill logits, so `n > 1` choices can sample without a host copy.
     logits: Option<Tensor>,
+    mtp_hidden: Option<Tensor>,
 }
 
 impl GpuState {
@@ -873,6 +889,7 @@ impl GpuState {
             full,
             linear,
             logits: None,
+            mtp_hidden: None,
         })
     }
 
@@ -896,6 +913,7 @@ impl GpuState {
                 .map(|(c, p, s)| Ok((c.copy().ce()?, *p, s.copy().ce()?)))
                 .collect::<Result<Vec<_>, String>>()?,
             logits: self.logits.as_ref().map(|t| t.copy().expect("copy logits")),
+            mtp_hidden: self.mtp_hidden.clone(),
         })
     }
 
@@ -918,6 +936,7 @@ impl GpuState {
                 .slice_scatter(ss, 0, 0)
                 .ce()?;
         }
+        self.mtp_hidden = snap.mtp_hidden.clone();
         self.logits = snap
             .logits
             .as_ref()
@@ -926,12 +945,210 @@ impl GpuState {
     }
 }
 
+/// One initial DeltaNet state and compact recurrence updates for a short
+/// verification block. Retaining full states per row scales poorly on 27B.
+#[cfg_attr(feature = "gpu-cuda", derive(Clone))]
+struct VerificationLayer {
+    conv_sequence: Tensor,
+    conv_start: usize,
+    initial_state: Tensor,
+    updates: Vec<DeltaNetUpdate>,
+    #[cfg(test)]
+    oracle_state: Option<Tensor>,
+}
+
+/// The exact operands of S' = decay * S + key ⊗ delta. `delta` already
+/// incorporates the state-dependent memory read from the original pass.
+#[cfg_attr(feature = "gpu-cuda", derive(Clone))]
+struct DeltaNetUpdate {
+    decay: Tensor,
+    key_column: Tensor,
+    delta_row: Tensor,
+}
+
+impl DeltaNetUpdate {
+    fn add_to(&self, decayed: &Tensor) -> Result<Tensor, String> {
+        decayed
+            .add(&matmul_c(&self.key_column, &self.delta_row)?)
+            .ce()
+    }
+
+    fn apply(&self, state: &Tensor) -> Result<Tensor, String> {
+        self.add_to(&state.broadcast_mul(&self.decay).ce()?)
+    }
+}
+
+/// The target has evaluated this block, but only `consumed` rows are committed.
+struct MtpVerification {
+    ids: Vec<u32>,
+    consumed: usize,
+    hidden: Tensor,
+    logits: Tensor,
+    linear: Vec<VerificationLayer>,
+}
+
+/// Runtime tensor inputs for the four-row verification target. They outlive
+/// individual layers and are not derived from scalar positions in those ops.
+#[cfg_attr(feature = "gpu-cuda", derive(Clone))]
+struct IndexedVerification {
+    attention: Option<IndexedAttention>,
+    rings: HashMap<usize, RingIndices>,
+}
+
+#[cfg_attr(feature = "gpu-cuda", derive(Clone))]
+struct IndexedAttention {
+    kv_rows: Tensor,
+    mask: Tensor,
+    extent: usize,
+}
+
+#[cfg_attr(feature = "gpu-cuda", derive(Clone))]
+struct RingIndices {
+    read: Tensor,
+    write: Tensor,
+}
+
+struct ChunkPositions<'a> {
+    rows: &'a Tensor,
+    start: usize,
+    indexed: Option<&'a IndexedVerification>,
+}
+
+#[cfg(feature = "gpu-cuda")]
+fn indexed_verify_enabled() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var("EXLLAMA_MTP_VERIFY_INDEXED").as_deref() == Ok("1"))
+}
+
+#[cfg(feature = "gpu-cuda")]
+fn verification_attention_extent(end: usize, context: usize) -> usize {
+    // Keep buckets narrow to bound extra matmul work and memory admission.
+    end.div_ceil(32).saturating_mul(32).min(context)
+}
+
+#[cfg(feature = "gpu-cuda")]
+fn verification_mask(
+    positions: &Tensor,
+    cache_positions: &Tensor,
+    keep: &mut Vec<Tensor>,
+) -> Result<Tensor, String> {
+    let (rows, extent) = (positions.dim(0).ce()?, cache_positions.dim(0).ce()?);
+    let positions = positions.reshape((rows, 1)).ce()?;
+    let cache_pos = cache_positions.reshape((1, extent)).ce()?;
+    let valid = rf(keep, cache_pos.broadcast_le(&positions).ce()?);
+    let zero = rf(
+        keep,
+        Tensor::zeros((rows, extent), DType::F32, positions.device()).ce()?,
+    );
+    let blocked = rf(
+        keep,
+        Tensor::full(f32::NEG_INFINITY, (rows, extent), positions.device()).ce()?,
+    );
+    valid
+        .where_cond(&zero, &blocked)
+        .ce()?
+        .reshape((rows, 1, extent))
+        .ce()
+}
+
+#[cfg(feature = "gpu-cuda")]
+impl IndexedVerification {
+    fn new(state: &GpuState, positions: &Tensor, extent: usize) -> Result<Self, String> {
+        let rows = positions.dim(0).ce()?;
+        let dev = positions.device();
+        let attention = if let Some((kc, _)) = state.full.first() {
+            let kv = kc.dim(1).ce()?;
+            let cache_positions = Tensor::arange(0u32, extent as u32, dev).ce()?;
+            let kv_rows = positions
+                .reshape((rows, 1))
+                .ce()?
+                .broadcast_as((rows, kv))
+                .ce()?
+                .contiguous()
+                .ce()?;
+            let mask = verification_mask(positions, &cache_positions, &mut Vec::new())?;
+            Some(IndexedAttention {
+                kv_rows,
+                mask,
+                extent,
+            })
+        } else {
+            None
+        };
+        let mut rings = HashMap::new();
+        for (conv, slot, _) in &state.linear {
+            if let std::collections::hash_map::Entry::Vacant(entry) = rings.entry(*slot) {
+                let (hist, dim) = conv.dims2().ce()?;
+                let ids = |start: usize| -> Result<Tensor, String> {
+                    let ids: Vec<_> = (0..hist).map(|i| ((start + i) % hist) as u32).collect();
+                    Tensor::from_vec(ids, hist, dev).ce()
+                };
+                let read = ids(*slot)?;
+                let write = ids(slot + rows)?
+                    .reshape((hist, 1))
+                    .ce()?
+                    .broadcast_as((hist, dim))
+                    .ce()?
+                    .contiguous()
+                    .ce()?;
+                entry.insert(RingIndices { read, write });
+            }
+        }
+        Ok(Self { attention, rings })
+    }
+}
+
+/// Synchronized wall-time buckets, only active for diagnostic runs.
+#[derive(Clone, Copy, Debug)]
+#[repr(usize)]
+enum MtpPhase {
+    DraftLayers,
+    DraftLmHead,
+    DraftPick,
+    VerifyLayers,
+    VerifyLmHead,
+    CommitDraft,
+    Rollback,
+    EagerLayers,
+    EagerLmHead,
+}
+
+impl MtpPhase {
+    const ALL: [Self; 9] = [
+        Self::DraftLayers,
+        Self::DraftLmHead,
+        Self::DraftPick,
+        Self::VerifyLayers,
+        Self::VerifyLmHead,
+        Self::CommitDraft,
+        Self::Rollback,
+        Self::EagerLayers,
+        Self::EagerLmHead,
+    ];
+}
+
 /// A device-resident runner: shared immutable weights + per-instance state.
 pub(crate) struct GpuRunner {
     weights: Arc<GpuWeights>,
     state: GpuState,
     /// Dtype of the eager per-token residual stream and projections.
     activation_dtype: DType,
+    mtp_layers: usize,
+    draft_tokens: usize,
+    batched_verify: bool,
+    #[cfg(feature = "gpu-cuda")]
+    packed_verify: bool,
+    #[cfg(feature = "gpu-cuda")]
+    packed_gate: crate::cuda_memory::PackedMtpGate,
+    #[cfg(feature = "gpu-cuda")]
+    graph_device_calibrated: Option<bool>,
+    verification: Option<MtpVerification>,
+    /// A test can retain the direct recurrence result at one chosen boundary.
+    #[cfg(test)]
+    verification_oracle_prefix: Option<usize>,
+    #[cfg(all(test, feature = "gpu-cuda"))]
+    layer_trace: Option<Vec<(&'static str, Tensor)>>,
+    mtp_profile: Option<[(usize, Duration); MtpPhase::ALL.len()]>,
     /// Per-instance image prompt (multimodal requests). Forces the eager
     /// per-token path: batched prefill and CUDA graphs assume plain text.
     visual_prompt: Option<Arc<crate::vision::Prompt>>,
@@ -944,6 +1161,35 @@ pub(crate) struct GpuRunner {
     graphs: Option<DecodeGraph>,
     #[cfg(feature = "gpu-cuda")]
     graph_capture_failed: bool,
+    #[cfg(feature = "gpu-cuda")]
+    verify_tail_graph: Option<VerifyTailGraph>,
+    #[cfg(feature = "gpu-cuda")]
+    verify_tail_failed: bool,
+    #[cfg(feature = "gpu-cuda")]
+    verify_target_graph: Option<VerifyTargetGraph>,
+    #[cfg(feature = "gpu-cuda")]
+    verify_target_failed: bool,
+    #[cfg(feature = "gpu-cuda")]
+    verify_target_warmed: bool,
+    #[cfg(all(test, feature = "gpu-cuda"))]
+    verify_target_reference: bool,
+}
+
+#[cfg(all(test, feature = "gpu-cuda"))]
+fn trace_first_row(
+    trace: &mut Option<Vec<(&'static str, Tensor)>>,
+    label: &'static str,
+    x: &Tensor,
+) -> Result<(), String> {
+    if let Some(trace) = trace {
+        let row = if x.rank() == 2 {
+            x.get(0).ce()?
+        } else {
+            x.clone()
+        };
+        trace.push((label, row.copy().ce()?));
+    }
+    Ok(())
 }
 
 /// Stable softmax over one dimension (candle 0.11 has no `Tensor::softmax`).
@@ -967,6 +1213,13 @@ fn cuda_decode_policy(
     (if fp16 { DType::F16 } else { DType::F32 }, graph)
 }
 
+/// Dense batching stays opt-in. Packed CUDA batching defaults on, but the
+/// shared batch flag can still disable both paths explicitly.
+fn mtp_verification_policy(batched: Option<&str>, packed: Option<&str>) -> (bool, bool) {
+    let enabled = |flag| matches!(flag, None | Some("1"));
+    (batched == Some("1"), enabled(batched) && enabled(packed))
+}
+
 impl GpuRunner {
     pub(crate) fn new(weights: Arc<GpuWeights>) -> Result<Self, String> {
         let state = GpuState::new(&weights)?;
@@ -985,10 +1238,35 @@ impl GpuRunner {
         if activation_dtype == DType::F16 {
             eprintln!("[gpu] packed fp16 activations enabled (eager per-token forward)");
         }
+        let (batched_verify, _allow_packed_verify) = mtp_verification_policy(
+            std::env::var("EXLLAMA_MTP_BATCHED_VERIFY").as_deref().ok(),
+            std::env::var("EXLLAMA_MTP_PACKED_VERIFY").as_deref().ok(),
+        );
+        #[cfg(feature = "gpu-cuda")]
+        let packed_verify = _allow_packed_verify
+            && packed
+            && weights.device.is_cuda()
+            && GpuWeights::standard_packed_kernels()
+            && weights.supports_packed_prefill();
         let runner = Self {
             weights,
             state,
             activation_dtype,
+            mtp_layers: 0,
+            draft_tokens: 0,
+            batched_verify,
+            #[cfg(feature = "gpu-cuda")]
+            packed_verify,
+            #[cfg(feature = "gpu-cuda")]
+            packed_gate: crate::cuda_memory::PackedMtpGate::default(),
+            #[cfg(feature = "gpu-cuda")]
+            graph_device_calibrated: None,
+            verification: None,
+            #[cfg(test)]
+            verification_oracle_prefix: None,
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            layer_trace: None,
+            mtp_profile: None,
             visual_prompt: None,
             #[cfg(feature = "gpu-cuda")]
             graph_decode: _graph_decode,
@@ -996,6 +1274,18 @@ impl GpuRunner {
             graphs: None,
             #[cfg(feature = "gpu-cuda")]
             graph_capture_failed: false,
+            #[cfg(feature = "gpu-cuda")]
+            verify_tail_graph: None,
+            #[cfg(feature = "gpu-cuda")]
+            verify_tail_failed: false,
+            #[cfg(feature = "gpu-cuda")]
+            verify_target_graph: None,
+            #[cfg(feature = "gpu-cuda")]
+            verify_target_failed: false,
+            #[cfg(feature = "gpu-cuda")]
+            verify_target_warmed: false,
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            verify_target_reference: false,
         };
         if packed && runner.batched_prefill_enabled() {
             eprintln!("[gpu] packed batched prefill enabled");
@@ -1004,11 +1294,39 @@ impl GpuRunner {
     }
 
     pub(crate) fn spawn(&self) -> Result<Self, String> {
-        Self::new(Arc::clone(&self.weights))
+        let mut runner = Self::new(Arc::clone(&self.weights))?;
+        runner.batched_verify = self.batched_verify;
+        #[cfg(feature = "gpu-cuda")]
+        {
+            runner.packed_verify = self.packed_verify;
+        }
+        if self.mtp_layers != 0 {
+            runner.enable_mtp(self.mtp_layers, self.draft_tokens)?;
+        }
+        Ok(runner)
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    pub(crate) fn disable_packed_mtp_for_concurrency(&mut self) {
+        if self.packed_verify && self.mtp_layers != 0 {
+            eprintln!(
+                "[mtp-memory] packed verification requires --instances 1; using eager verification"
+            );
+        }
+        self.packed_verify = false;
     }
 
     pub(crate) fn reset(&mut self) -> Result<(), String> {
+        self.verification = None;
+        #[cfg(feature = "gpu-cuda")]
+        {
+            self.packed_gate = crate::cuda_memory::PackedMtpGate::default();
+            self.verify_target_graph = None;
+            self.verify_target_warmed = false;
+        }
+        self.mtp_profile = None;
         self.state = GpuState::new(&self.weights)?;
+        self.allocate_mtp_cache(self.mtp_layers)?;
         self.visual_prompt = None;
         // State tensors are freshly allocated; captured graphs hold stale pointers.
         #[cfg(feature = "gpu-cuda")]
@@ -1018,15 +1336,512 @@ impl GpuRunner {
         Ok(())
     }
 
+    pub(crate) fn mtp_norm_width(&self, name: &str) -> Result<usize, String> {
+        self.weights.vec(name)?.dim(0).ce()
+    }
+
+    pub(crate) fn mtp_linear_shape(&self, name: &str) -> Option<(usize, usize)> {
+        let shape = |w: &Tensor| w.dims2().ok().map(|(out, input)| (input, out));
+        if let Some(w) = self.weights.mat(name) {
+            return shape(w);
+        }
+        match self.weights.q(name)? {
+            QuantWeight::Dense(w) => shape(w),
+            QuantWeight::Packed { layout, .. } => Some((layout.k, layout.n)),
+        }
+    }
+
+    pub(crate) fn enable_mtp(&mut self, layers: usize, tokens: usize) -> Result<(), String> {
+        if layers == 0 {
+            return Err("MTP requires mtp_num_hidden_layers in config.json".into());
+        }
+        self.allocate_mtp_cache(layers)?;
+        self.mtp_layers = layers;
+        self.draft_tokens = tokens;
+        Ok(())
+    }
+
+    fn allocate_mtp_cache(&mut self, layers: usize) -> Result<(), String> {
+        let w = &self.weights;
+        let cfg = &w.cfg;
+        let shape = (cfg.context_size, cfg.num_key_value_heads * cfg.head_dim);
+        for _ in 0..layers {
+            self.state.full.push((
+                Tensor::zeros(shape, DType::F16, &w.device).ce()?,
+                Tensor::zeros(shape, DType::F16, &w.device).ce()?,
+            ));
+        }
+        Ok(())
+    }
+
+    fn mtp_input(&self, previous: Option<&Tensor>, embedding: &Tensor) -> Result<Tensor, String> {
+        let w = &self.weights;
+        let emb = w.rms_norm_with(embedding, &w.norm1("mtp.pre_fc_norm_embedding.weight")?)?;
+        let prev = match previous {
+            Some(prev) => w.rms_norm_with(prev, &w.norm1("mtp.pre_fc_norm_hidden.weight")?)?,
+            None => emb.zeros_like().ce()?,
+        };
+        let prev = prev.to_dtype(emb.dtype()).ce()?;
+        w.linear("mtp.fc", &Tensor::cat(&[emb, prev], 0).ce()?)
+    }
+
+    fn mtp_layer(
+        &mut self,
+        i: usize,
+        x: &Tensor,
+        rope: (usize, Option<&(Tensor, Tensor)>),
+    ) -> Result<Tensor, String> {
+        let idx = self.state.full.len() - self.mtp_layers + i;
+        let layer = format!("mtp.layers.{i}");
+        let attn = self.forward_full_attn(&layer, x, idx, rope)?;
+        let x = x.add(&attn).ce()?;
+        let w = &self.weights;
+        let norm = w.rms_norm_with(
+            &x,
+            &w.norm1(&format!("{layer}.post_attention_layernorm.weight"))?,
+        )?;
+        let gate = w.linear(&format!("{layer}.mlp.gate_proj"), &norm)?;
+        let up = w.linear(&format!("{layer}.mlp.up_proj"), &norm)?;
+        let act = gate.silu().ce()?.mul(&up).ce()?;
+        let mlp = w.linear(&format!("{layer}.mlp.down_proj"), &act)?;
+        x.add(&mlp).ce()
+    }
+
+    fn mtp_step(
+        &mut self,
+        previous: Option<&Tensor>,
+        embedding: &Tensor,
+        rope: (usize, Option<&(Tensor, Tensor)>),
+    ) -> Result<Tensor, String> {
+        let mut x = self.mtp_input(previous, embedding)?;
+        for i in 0..self.mtp_layers {
+            x = self.mtp_layer(i, &x, rope)?;
+        }
+        self.weights
+            .rms_norm_with(&x, &self.weights.norm1("mtp.norm.weight")?)
+    }
+
+    /// Committing a target token only needs the draft KV rows. Earlier draft
+    /// layers still produce the input of the last layer, but at the last layer
+    /// its queries, attention output, MLP and final norm have no consumer.
+    fn commit_mtp_kv(
+        &mut self,
+        previous: Option<&Tensor>,
+        embedding: &Tensor,
+        rope: (usize, Option<&(Tensor, Tensor)>),
+    ) -> Result<(), String> {
+        let last = self.mtp_layers - 1;
+        let mut x = self.mtp_input(previous, embedding)?;
+        for i in 0..last {
+            x = self.mtp_layer(i, &x, rope)?;
+        }
+        let layer = format!("mtp.layers.{last}");
+        let w = &self.weights;
+        let xn = w.rms_norm_with(&x, &w.norm1(&format!("{layer}.input_layernorm.weight"))?)?;
+        let kp = w.linear(&format!("{layer}.self_attn.k_proj"), &xn)?;
+        let vp = w.linear(&format!("{layer}.self_attn.v_proj"), &xn)?;
+        let k = self.full_attention_key(&layer, &kp, rope)?;
+        self.write_full_attention_kv(self.state.full.len() - 1, &k, &vp)
+    }
+
+    pub(crate) fn begin_mtp_profile(&mut self) {
+        self.mtp_profile = (self.mtp_layers != 0
+            && std::env::var("EXLLAMA_MTP_PROFILE").as_deref() == Ok("1"))
+        .then_some([(0, Duration::ZERO); MtpPhase::ALL.len()]);
+    }
+
+    pub(crate) fn report_mtp_profile(&mut self) {
+        if let Some(stats) = self.mtp_profile.take() {
+            for (phase, (calls, elapsed)) in MtpPhase::ALL.into_iter().zip(stats) {
+                if calls != 0 {
+                    eprintln!(
+                        "[mtp-profile] {phase:?} calls={calls} ms={:.3}",
+                        elapsed.as_secs_f64() * 1000.0
+                    );
+                }
+            }
+        }
+    }
+
+    fn mtp_profile_start(&self) -> Result<Option<Instant>, String> {
+        if self.mtp_profile.is_none() {
+            return Ok(None);
+        }
+        self.synchronize()?;
+        Ok(Some(Instant::now()))
+    }
+
+    fn mtp_profile_end(&mut self, phase: MtpPhase, start: Option<Instant>) -> Result<(), String> {
+        if let Some(start) = start {
+            self.synchronize()?;
+            if let Some(profile) = &mut self.mtp_profile {
+                let (calls, elapsed) = &mut profile[phase as usize];
+                *calls += 1;
+                *elapsed += start.elapsed();
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn draft_mtp(
+        &mut self,
+        mut token: u32,
+        remaining: usize,
+        deadline: std::time::Instant,
+    ) -> Result<std::collections::VecDeque<u32>, String> {
+        self.discard_unverified_suffix()?;
+        let start = self.state.position;
+        let mut count = self
+            .draft_tokens
+            .min(remaining)
+            .min(self.weights.cfg.context_size.saturating_sub(start));
+        if self.batched_verification_enabled() {
+            count = count.min(self.verification_limit());
+        }
+        #[cfg(feature = "gpu-cuda")]
+        if count != 0
+            && self.packed_verification_enabled()
+            && self.admit_packed_mtp(count + 1) == crate::cuda_memory::PackedMtpAdmission::Eager
+        {
+            // Don't spend compute on proposals we can't verify in a batch.
+            // Eager decode will still maintain the committed draft KV cache.
+            return Ok(std::collections::VecDeque::new());
+        }
+        let result = (|| {
+            let mut proposals = std::collections::VecDeque::new();
+            let mut previous = self.state.mtp_hidden.clone();
+            for pos in start..start + count {
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                self.state.position = pos;
+                let time = self.mtp_profile_start()?;
+                let embedding = self.weights.embedding(token, self.activation_dtype)?;
+                let rope = self
+                    .visual_prompt
+                    .as_ref()
+                    .map_or(pos, |p| p.text_position(pos));
+                let hidden = self.mtp_step(previous.as_ref(), &embedding, (rope, None))?;
+                self.mtp_profile_end(MtpPhase::DraftLayers, time)?;
+                let time = self.mtp_profile_start()?;
+                let logits = self.weights.linear("lm_head.weight", &hidden)?;
+                self.mtp_profile_end(MtpPhase::DraftLmHead, time)?;
+                let time = self.mtp_profile_start()?;
+                token = logits.argmax(0).ce()?.to_scalar::<u32>().ce()?;
+                self.mtp_profile_end(MtpPhase::DraftPick, time)?;
+                previous = Some(hidden);
+                proposals.push_back(token);
+            }
+            Ok(proposals)
+        })();
+        // Tentative KV rows are overwritten by the target; the committed cursor
+        // must not move, even if a device operation failed.
+        self.state.position = start;
+        result
+    }
+
+    pub(crate) fn adaptive_mtp_limit(&self) -> Option<usize> {
+        (self.batched_verification_enabled()
+            && std::env::var("EXLLAMA_MTP_ADAPTIVE").as_deref() != Ok("0"))
+        .then_some(self.draft_tokens.min(self.verification_limit()))
+    }
+
+    fn packed_verification_enabled(&self) -> bool {
+        #[cfg(feature = "gpu-cuda")]
+        {
+            self.packed_verify && self.mtp_layers != 0 && self.visual_prompt.is_none()
+        }
+        #[cfg(not(feature = "gpu-cuda"))]
+        false
+    }
+
+    fn verification_limit(&self) -> usize {
+        // Bound temporary logits and state. CUDA packed verification has only
+        // been validated at up to four target rows (three proposals).
+        if self.packed_verification_enabled() {
+            3
+        } else {
+            7
+        }
+    }
+
+    fn batched_verification_enabled(&self) -> bool {
+        self.packed_verification_enabled()
+            || (self.batched_verify
+                && self.mtp_layers != 0
+                && self.visual_prompt.is_none()
+                && self.activation_dtype == DType::F32
+                && self.weights.all_dense())
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    fn admit_packed_mtp(&mut self, rows: usize) -> crate::cuda_memory::PackedMtpAdmission {
+        use crate::cuda_memory::{packed_mtp_bytes, target_graph_extra, PackedMtpAdmission, MIB};
+        let Device::Cuda(device) = &self.weights.device else {
+            return PackedMtpAdmission::Eager;
+        };
+        let cfg = &self.weights.cfg;
+        let recurrent_bytes = (cfg.linear_num_value_heads as u64)
+            .saturating_mul(cfg.linear_key_head_dim as u64)
+            .saturating_mul(cfg.linear_value_head_dim as u64)
+            .saturating_mul(4);
+        let linear_layers = self.state.linear.len();
+        let kv_width = cfg.num_key_value_heads.saturating_mul(cfg.head_dim);
+        let end = self.state.position.saturating_add(rows);
+        let ordinary_extent = if rows == 4 && indexed_verify_enabled() {
+            verification_attention_extent(end, cfg.context_size)
+        } else {
+            end
+        };
+        let needed = |extent| {
+            packed_mtp_bytes(
+                recurrent_bytes,
+                linear_layers,
+                kv_width,
+                cfg.num_attention_heads,
+                extent,
+                rows,
+                cfg.vocab_size,
+            )
+            .saturating_add(if crate::fused::mtp_verify_graph_enabled() {
+                16 * MIB
+            } else {
+                0
+            })
+        };
+        let ordinary = needed(ordinary_extent);
+        let tile = Self::verification_tile();
+        let stream = device.cuda_stream();
+        let ctx = stream.context();
+        let graph = self.verify_target_extent(rows, tile).map(|extent| {
+            let recurrent_total = recurrent_bytes.saturating_mul(linear_layers as u64);
+            // Keep the original estimate outside the measured Windows 9B-class envelope.
+            let calibrated = cfg.context_size <= 512
+                && cfg.hidden_size <= 4096
+                && cfg.num_attention_heads <= 16
+                && kv_width <= 1024
+                && self.state.full.len().saturating_sub(self.mtp_layers) <= 8
+                && recurrent_total <= 48 * MIB
+                && *self.graph_device_calibrated.get_or_insert_with(|| {
+                    cfg!(target_os = "windows")
+                        && ctx.name().is_ok_and(|name| name.contains("RTX 5060 Ti"))
+                });
+            let resident = self
+                .verify_target_graph
+                .as_ref()
+                .is_some_and(|g| g.tile == tile);
+            needed(extent).saturating_add(target_graph_extra(recurrent_total, calibrated, resident))
+        });
+        self.packed_gate
+            .admit(self.state.position, ordinary, graph, ctx)
+    }
+
+    /// Run the target on the committed token plus tentative proposals. The
+    /// caller still samples each row using the normal request sampler.
+    pub(crate) fn begin_mtp_verification(
+        &mut self,
+        token: u32,
+        proposals: &std::collections::VecDeque<u32>,
+    ) -> Result<bool, String> {
+        if proposals.is_empty() || !self.batched_verification_enabled() {
+            return Ok(false);
+        }
+        #[cfg(feature = "gpu-cuda")]
+        let graph_admitted = if self.packed_verification_enabled() {
+            use crate::cuda_memory::PackedMtpAdmission as A;
+            if proposals.len() > self.verification_limit() {
+                return Ok(false);
+            }
+            // Recheck after drafting, before any target writes. A graph-only
+            // shortfall still admits the ordinary verification block.
+            match self.admit_packed_mtp(proposals.len() + 1) {
+                A::Eager => return Ok(false),
+                A::Verification => false,
+                A::Graph => true,
+            }
+        } else {
+            false
+        };
+        #[cfg(not(feature = "gpu-cuda"))]
+        let graph_admitted = false;
+        let ids = std::iter::once(token)
+            .chain(proposals.iter().copied())
+            .collect();
+        self.score_mtp_block(ids, Self::verification_tile(), graph_admitted)?;
+        Ok(true)
+    }
+
+    fn verification_tile() -> Option<usize> {
+        #[cfg(feature = "gpu-cuda")]
+        {
+            static TILE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+            *TILE.get_or_init(|| {
+                std::env::var("EXLLAMA_MTP_PACKED_TILE")
+                    .ok()
+                    .and_then(|value| {
+                        if value == "auto" {
+                            Some(0)
+                        } else if value == "gemm-auto" {
+                            Some(7)
+                        } else if value == "gemv" {
+                            Some(6)
+                        } else {
+                            value.parse::<usize>().ok().filter(|v| (1..=5).contains(v))
+                        }
+                    })
+                    .or(Some(0))
+            })
+        }
+        #[cfg(not(feature = "gpu-cuda"))]
+        None
+    }
+
+    /// Compute the target block after eligibility and draft-cache setup.
+    /// Tests also exercise this with forced packed proposals without changing
+    /// production dispatch.
+    fn score_mtp_block(
+        &mut self,
+        ids: Vec<u32>,
+        tile: Option<usize>,
+        _graph_admitted: bool,
+    ) -> Result<(), String> {
+        debug_assert!(self.verification.is_none() && ids.len() >= 2);
+        let pos = self.state.position;
+        if ids.len() > self.weights.cfg.context_size.saturating_sub(pos) {
+            return Err("MTP verification block exceeds remaining context".into());
+        }
+        let time = self.mtp_profile_start()?;
+        let mut linear = Vec::new();
+        #[cfg(feature = "gpu-cuda")]
+        let target_extent = _graph_admitted
+            .then(|| self.verify_target_extent(ids.len(), tile))
+            .flatten();
+        #[cfg(feature = "gpu-cuda")]
+        let graph_x = target_extent
+            .map(|extent| self.forward_target_graphed(&ids, &mut linear, tile, extent))
+            .transpose()?;
+        #[cfg(not(feature = "gpu-cuda"))]
+        let graph_x = None;
+        let x = match graph_x {
+            Some(x) => x,
+            None => self.forward_chunk_hidden(&ids, Some(&mut linear), tile)?,
+        };
+        #[cfg(feature = "gpu-cuda")]
+        let graph_output = if tile.is_some()
+            && self.mtp_profile.is_none()
+            && crate::fused::mtp_verify_graph_enabled()
+        {
+            self.score_verify_tail_graphed(&x, tile)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "gpu-cuda"))]
+        let graph_output: Option<(Tensor, Tensor)> = None;
+        let (hidden, logits) = if let Some(output) = graph_output {
+            output
+        } else {
+            let hidden = self
+                .weights
+                .rms_norm_with(&x, &self.weights.norm1("norm.weight")?)?;
+            self.mtp_profile_end(MtpPhase::VerifyLayers, time)?;
+            let time = self.mtp_profile_start()?;
+            let logits = self
+                .weights
+                .linear_batch_with_tile("lm_head.weight", &hidden, tile)?;
+            self.mtp_profile_end(MtpPhase::VerifyLmHead, time)?;
+            (hidden, logits)
+        };
+        if logits.dims2().ce()? != (ids.len(), self.weights.cfg.vocab_size) {
+            return Err("unexpected batched MTP target logits shape".into());
+        }
+        // draft_mtp already computed the first draft cache row using the
+        // previous committed target hidden. Only the remaining rows are tentative.
+        self.state.position = pos + 1;
+        self.state.logits = Some(logits.get(0).ce()?);
+        self.state.mtp_hidden = Some(hidden.get(0).ce()?);
+        self.verification = Some(MtpVerification {
+            ids,
+            consumed: 1,
+            hidden,
+            logits,
+            linear,
+        });
+        Ok(())
+    }
+
+    fn consume_verified_row(&mut self, token: u32) -> Result<bool, String> {
+        let Some(mut pending) = self.verification.take() else {
+            return Ok(false);
+        };
+        let row = pending.consumed;
+        if pending.ids[row] != token {
+            self.verification = Some(pending);
+            self.discard_unverified_suffix()?;
+            return Ok(false);
+        }
+        // Repair the draft KV row: tentative drafts used draft hidden states,
+        // whereas committed tokens use the preceding target hidden state.
+        let time = self.mtp_profile_start()?;
+        let prev = self.state.mtp_hidden.clone();
+        let embedding = self.weights.embedding(token, self.activation_dtype)?;
+        self.commit_mtp_kv(prev.as_ref(), &embedding, (self.state.position, None))?;
+        self.mtp_profile_end(MtpPhase::CommitDraft, time)?;
+        self.state.position += 1;
+        self.state.logits = Some(pending.logits.get(row).ce()?);
+        self.state.mtp_hidden = Some(pending.hidden.get(row).ce()?);
+        pending.consumed += 1;
+        if pending.consumed < pending.ids.len() {
+            self.verification = Some(pending);
+        }
+        Ok(true)
+    }
+
+    /// KV suffix rows need no clearing: subsequent target and draft forwards
+    /// overwrite them before reading them. DeltaNet must restore the exact
+    /// recurrence and convolution window at the committed prefix boundary.
+    pub(crate) fn discard_unverified_suffix(&mut self) -> Result<(), String> {
+        let Some(pending) = self.verification.take() else {
+            return Ok(());
+        };
+        let time = self.mtp_profile_start()?;
+        for ((conv, pos, state), layer) in self.state.linear.iter_mut().zip(pending.linear) {
+            let hist = conv.dim(0).ce()?;
+            let consumed = pending.consumed;
+            let next_pos = (layer.conv_start + consumed) % hist;
+            for i in 0..hist {
+                let row = layer.conv_sequence.narrow(0, consumed + i, 1).ce()?;
+                crate::fused::write_conv_row(conv, &row, (next_pos + i) % hist)?;
+            }
+            *pos = next_pos;
+            // Replay only the rank-one writes of committed rows, not their
+            // projections, attention readouts or rejected suffix.
+            let mut committed = layer.initial_state;
+            for update in &layer.updates[..consumed] {
+                committed = update.apply(&committed)?;
+            }
+            *state = committed;
+        }
+        self.mtp_profile_end(MtpPhase::Rollback, time)
+    }
+
     pub(crate) fn set_visual_prompt(&mut self, prompt: Option<Arc<crate::vision::Prompt>>) {
         self.visual_prompt = prompt;
     }
 
     pub(crate) fn snapshot(&self) -> Result<GpuSnapshot, String> {
+        // Request snapshots are taken after prefill, never mid-verification.
+        debug_assert!(self.verification.is_none());
         self.state.snapshot()
     }
 
     pub(crate) fn restore(&mut self, snap: &GpuSnapshot) -> Result<(), String> {
+        self.verification = None;
+        #[cfg(feature = "gpu-cuda")]
+        {
+            self.packed_gate = crate::cuda_memory::PackedMtpGate::default();
+            self.verify_target_graph = None;
+            self.verify_target_warmed = false;
+        }
         self.state.restore(&self.weights, snap)?;
         // Snapshot restore allocates fresh state tensors; drop stale graphs.
         #[cfg(feature = "gpu-cuda")]
@@ -1057,6 +1872,9 @@ impl GpuRunner {
     }
 
     pub(crate) fn supports_decode_batch(&self) -> bool {
+        if self.mtp_layers != 0 || self.visual_prompt.is_some() {
+            return false;
+        }
         #[cfg(feature = "gpu-cuda")]
         if self.graph_decode {
             return false;
@@ -1108,7 +1926,7 @@ impl GpuRunner {
                 let v = project(&format!("{base}.v_proj"), &xn)?;
                 for (i, lane) in lanes.iter_mut().enumerate() {
                     rows.push(lane.full_attention_row(
-                        layer,
+                        &format!("layers.{layer}"),
                         full_idx,
                         [&q.get(i).ce()?, &k.get(i).ce()?, &v.get(i).ce()?],
                         (lane.state.position, None),
@@ -1174,6 +1992,12 @@ impl GpuRunner {
     /// sample): the final norm and `lm_head` are skipped entirely for the
     /// chunk, which is the single biggest prefill saving.
     pub(crate) fn forward_logits(&mut self, ids: &[u32], need_logits: bool) -> Result<(), String> {
+        if let [token] = ids {
+            if need_logits && self.consume_verified_row(*token)? {
+                return Ok(());
+            }
+        }
+        self.discard_unverified_suffix()?;
         // Reject an overlong prompt before mutating any state. (The CPU
         // wrapper checks this too, but the guard here keeps direct callers
         // from leaving a half-written KV/conv state behind on error.)
@@ -1208,13 +2032,18 @@ impl GpuRunner {
         // The batched path pays off only for genuine prompt chunks: at k=1
         // (decode) the per-token fused kernels are dramatically faster. Image
         // prompts always take the eager per-token path (per-row rotary phases).
-        if self.visual_prompt.is_none() && ids.len() >= 2 && self.batched_prefill_enabled() {
+        if self.mtp_layers == 0
+            && self.visual_prompt.is_none()
+            && ids.len() >= 2
+            && self.batched_prefill_enabled()
+        {
             self.forward_chunk(ids, need_logits)
         } else {
             // Single-token decode with logits: replay the captured CUDA graph
             // (CUDA-only; other builds fall through to the per-token loop).
             #[cfg(feature = "gpu-cuda")]
-            if self.visual_prompt.is_none()
+            if self.mtp_layers == 0
+                && self.visual_prompt.is_none()
                 && need_logits
                 && ids.len() == 1
                 && self.graphs_enabled()
@@ -1251,35 +2080,99 @@ impl GpuRunner {
     /// position), but embeddings, norms, projections, MLP and attention
     /// run as batched ops. The final norm and lm_head see only the last row.
     fn forward_chunk(&mut self, ids: &[u32], need_logits: bool) -> Result<(), String> {
+        let x = self.forward_chunk_hidden(ids, None, None)?;
+        self.state.logits = if need_logits {
+            let w = &self.weights;
+            let last = x.get(ids.len() - 1).ce()?;
+            let xf = w.rms_norm_with(&last, &w.norm1("norm.weight")?)?;
+            let logits = w.linear("lm_head.weight", &xf)?;
+            if logits.dim(0).ce()? != w.cfg.vocab_size {
+                return Err(format!(
+                    "lm_head produced {} logits, expected {}",
+                    logits.dim(0).ce()?,
+                    w.cfg.vocab_size
+                ));
+            }
+            Some(logits)
+        } else {
+            None
+        };
+        Ok(())
+    }
+
+    fn forward_chunk_hidden(
+        &mut self,
+        ids: &[u32],
+        checkpoints: Option<&mut Vec<VerificationLayer>>,
+        tile: Option<usize>,
+    ) -> Result<Tensor, String> {
         let n = ids.len();
         let start_pos = self.state.position;
         let ids_t = Tensor::from_slice(ids, (n,), &self.weights.device).ce()?;
-        let table = self
-            .weights
-            .embedding_table()
-            .ok_or_else(|| "missing embedding tensor `embed_tokens.weight`".to_string())?;
-        let mut x = table
-            .index_select(&ids_t, 0)
-            .ce()?
-            .to_dtype(DType::F32)
-            .ce()?;
         // One u32 position per token; gathers the matching RoPE rows below.
         let positions: Vec<u32> = (start_pos..start_pos + n).map(|p| p as u32).collect();
         let positions_t = Tensor::from_slice(&positions, (n,), &self.weights.device).ce()?;
 
+        #[cfg(feature = "gpu-cuda")]
+        let indexed = if checkpoints.is_some()
+            && tile.is_some()
+            && n == 4
+            && self.weights.device.is_cuda()
+            && indexed_verify_enabled()
+        {
+            Some(IndexedVerification::new(
+                &self.state,
+                &positions_t,
+                verification_attention_extent(start_pos + n, self.weights.cfg.context_size),
+            )?)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "gpu-cuda"))]
+        let indexed = None;
+        let positions = ChunkPositions {
+            rows: &positions_t,
+            start: start_pos,
+            indexed: indexed.as_ref(),
+        };
+
+        self.forward_prepared_chunk(&ids_t, &positions, checkpoints, tile)
+    }
+
+    fn forward_prepared_chunk(
+        &mut self,
+        ids: &Tensor,
+        positions: &ChunkPositions<'_>,
+        mut checkpoints: Option<&mut Vec<VerificationLayer>>,
+        tile: Option<usize>,
+    ) -> Result<Tensor, String> {
+        let n = ids.dim(0).ce()?;
+        let table = self
+            .weights
+            .embedding_table()
+            .ok_or_else(|| "missing embedding tensor `embed_tokens.weight`".to_string())?;
+        let mut x = table.index_select(ids, 0).ce()?.to_dtype(DType::F32).ce()?;
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        trace_first_row(&mut self.layer_trace, "embedding", &x)?;
         let num_layers = self.weights.cfg.num_layers;
-        let vocab = self.weights.cfg.vocab_size;
         let mut full_idx = 0usize;
         for i in 0..num_layers {
             let is_full = self.weights.is_full(i);
             let (attn, next_full) = if is_full {
                 (
-                    self.forward_full_attn_batch(i, &x, full_idx, &positions_t, start_pos)?,
+                    self.forward_full_attn_batch(i, &x, full_idx, positions, tile)?,
                     full_idx + 1,
                 )
             } else {
                 (
-                    self.forward_linear_attn_batch(i, &x, layer_idx(&self.weights, i, false))?,
+                    self.forward_linear_attn_batch(
+                        i,
+                        &x,
+                        layer_idx(&self.weights, i, false),
+                        checkpoints.as_deref_mut(),
+                        positions.indexed,
+                        tile,
+                    )?,
                     full_idx,
                 )
             };
@@ -1291,30 +2184,18 @@ impl GpuRunner {
                 &x,
                 &w.norm1(&format!("layers.{}.post_attention_layernorm.weight", i))?,
             )?;
-            let gate = w.linear_batch(&format!("layers.{}.mlp.gate_proj", i), &xn)?;
-            let up = w.linear_batch(&format!("layers.{}.mlp.up_proj", i), &xn)?;
+            let gate =
+                w.linear_batch_with_tile(&format!("layers.{}.mlp.gate_proj", i), &xn, tile)?;
+            let up = w.linear_batch_with_tile(&format!("layers.{}.mlp.up_proj", i), &xn, tile)?;
             let act = gate.silu().ce()?.mul(&up).ce()?;
-            let mlp = w.linear_batch(&format!("layers.{}.mlp.down_proj", i), &act)?;
+            let mlp =
+                w.linear_batch_with_tile(&format!("layers.{}.mlp.down_proj", i), &act, tile)?;
             x = x.add(&mlp).ce()?;
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            trace_first_row(&mut self.layer_trace, "block output", &x)?;
         }
         self.state.position += n;
-        if need_logits {
-            let w = &self.weights;
-            let last = x.narrow(0, n - 1, 1).ce()?.squeeze(0).ce()?;
-            let xf = w.rms_norm_with(&last, &w.norm1("norm.weight")?)?;
-            let logits = w.linear("lm_head.weight", &xf)?;
-            if logits.dim(0).ce()? != vocab {
-                return Err(format!(
-                    "lm_head produced {} logits, expected {}",
-                    logits.dim(0).ce()?,
-                    vocab
-                ));
-            }
-            self.state.logits = Some(logits);
-        } else {
-            self.state.logits = None;
-        }
-        Ok(())
+        Ok(x)
     }
 
     /// Run the tokens on device and copy back the final logits (tests).
@@ -1344,23 +2225,20 @@ impl GpuRunner {
 
     fn forward_full_attn(
         &mut self,
-        layer: usize,
+        layer: &str,
         x: &Tensor,
         idx: usize,
         rope: (usize, Option<&(Tensor, Tensor)>),
     ) -> Result<Tensor, String> {
         let w = &self.weights;
-        let xn = w.rms_norm_with(
-            x,
-            &w.norm1(&format!("layers.{}.input_layernorm.weight", layer))?,
-        )?;
-        let qp = w.linear(&format!("layers.{}.self_attn.q_proj", layer), &xn)?;
-        let kp = w.linear(&format!("layers.{}.self_attn.k_proj", layer), &xn)?;
-        let vp = w.linear(&format!("layers.{}.self_attn.v_proj", layer), &xn)?;
+        let xn = w.rms_norm_with(x, &w.norm1(&format!("{}.input_layernorm.weight", layer))?)?;
+        let qp = w.linear(&format!("{}.self_attn.q_proj", layer), &xn)?;
+        let kp = w.linear(&format!("{}.self_attn.k_proj", layer), &xn)?;
+        let vp = w.linear(&format!("{}.self_attn.v_proj", layer), &xn)?;
         let attn = self.full_attention_row(layer, idx, [&qp, &kp, &vp], rope)?;
         let y = self
             .weights
-            .linear(&format!("layers.{}.self_attn.o_proj", layer), &attn)?;
+            .linear(&format!("{}.self_attn.o_proj", layer), &attn)?;
         if y.dim(0).ce()? != self.weights.cfg.hidden_size {
             return Err(format!("layer {}: unexpected o_proj shape", layer));
         }
@@ -1369,7 +2247,7 @@ impl GpuRunner {
 
     fn full_attention_row(
         &mut self,
-        layer: usize,
+        layer: &str,
         idx: usize,
         [qp, kp, vp]: [&Tensor; 3],
         rope: (usize, Option<&(Tensor, Tensor)>),
@@ -1410,61 +2288,60 @@ impl GpuRunner {
             ));
         }
 
-        let qn_w = w.norm1(&format!("layers.{}.self_attn.q_norm.weight", layer))?;
-        let kn_w = w.norm1(&format!("layers.{}.self_attn.k_norm.weight", layer))?;
+        let qn_w = w.norm1(&format!("{layer}.self_attn.q_norm.weight"))?;
         let qn = w
             .rms_norm_with(&q.reshape((nh, hd)).ce()?, &qn_w)?
             .flatten_all()
             .ce()?;
-        let kn = w
-            .rms_norm_with(&kp.reshape((nkv, hd)).ce()?, &kn_w)?
+        let q = self.full_attention_rope(&qn, nh, rope)?;
+        let k = self.full_attention_key(layer, kp, rope)?;
+        self.write_full_attention_kv(idx, &k, vp)?;
+        let (kc, vc) = &self.state.full[idx];
+        gqa_attention(kc, vc, &q, &gate, self.state.position + 1, nh, nkv, hd)
+    }
+
+    fn full_attention_key(
+        &self,
+        layer: &str,
+        key: &Tensor,
+        rope: (usize, Option<&(Tensor, Tensor)>),
+    ) -> Result<Tensor, String> {
+        let w = &self.weights;
+        let (nkv, hd) = (w.cfg.num_key_value_heads, w.cfg.head_dim);
+        let norm = w.norm1(&format!("{layer}.self_attn.k_norm.weight"))?;
+        let key = w
+            .rms_norm_with(&key.reshape((nkv, hd)).ce()?, &norm)?
             .flatten_all()
             .ce()?;
-        let pos = self.state.position;
-        let (rope_pos, vision_rope) = rope;
-        let (q, k) = if let Some((c, s)) = vision_rope {
-            // Image rows carry precomputed mrope phases (vision.rs Prompt).
-            (
-                crate::fused::rope(&qn, c, s, nh, hd, cfg.rope_half)?,
-                crate::fused::rope(&kn, c, s, nkv, hd, cfg.rope_half)?,
-            )
+        self.full_attention_rope(&key, nkv, rope)
+    }
+
+    fn full_attention_rope(
+        &self,
+        row: &Tensor,
+        heads: usize,
+        (rope_pos, vision_rope): (usize, Option<&(Tensor, Tensor)>),
+    ) -> Result<Tensor, String> {
+        let w = &self.weights;
+        if let Some((c, s)) = vision_rope {
+            crate::fused::rope(row, c, s, heads, w.cfg.head_dim, w.cfg.rope_half)
         } else {
-            (
-                w.rope(&qn, nh, hd, rope_pos)?,
-                w.rope(&kn, nkv, hd, rope_pos)?,
-            )
-        };
-
-        // Write this position's K/V row into the fp16 cache.
-        let kv = nkv * hd;
-        let (kc, vc) = &mut self.state.full[idx];
-        if q.elem_count() != nh * hd || k.elem_count() != kv {
-            return Err(format!(
-                "layer {}: RoPE output sizes are q={} (want {}) and k={} (want nkv*head_dim={}; nkv={}, head_dim={}, rope_half={})",
-                layer,
-                q.elem_count(),
-                nh * hd,
-                k.elem_count(),
-                kv,
-                nkv,
-                hd,
-                w.cfg.rope_half
-            ));
+            w.rope(row, heads, w.cfg.head_dim, rope_pos)
         }
-        let krow = k.reshape((1, kv)).ce()?.to_dtype(DType::F16).ce()?;
-        let vrow = vp
-            .narrow(0, 0, kv)
-            .ce()?
-            .reshape((1, kv))
-            .ce()?
-            .to_dtype(DType::F16)
-            .ce()?;
-        // One-row in-place writes instead of copying the whole KV cache each
-        // token (the cache is allocated for the full context).
-        crate::fused::write_kv_row(kc, &krow, pos)?;
-        crate::fused::write_kv_row(vc, &vrow, pos)?;
+    }
 
-        gqa_attention(kc, vc, &q, &gate, pos + 1, nh, nkv, hd)
+    fn write_full_attention_kv(
+        &mut self,
+        idx: usize,
+        k: &Tensor,
+        v: &Tensor,
+    ) -> Result<(), String> {
+        let kv = self.weights.cfg.num_key_value_heads * self.weights.cfg.head_dim;
+        let (kc, vc) = &mut self.state.full[idx];
+        let krow = k.reshape((1, kv)).ce()?.to_dtype(DType::F16).ce()?;
+        let vrow = v.reshape((1, kv)).ce()?.to_dtype(DType::F16).ce()?;
+        crate::fused::write_kv_row(kc, &krow, self.state.position)?;
+        crate::fused::write_kv_row(vc, &vrow, self.state.position)
     }
 
     fn forward_linear_attn(&mut self, layer: usize, x: &Tensor) -> Result<Tensor, String> {
@@ -1474,6 +2351,11 @@ impl GpuRunner {
             &w.norm1(&format!("layers.{}.input_layernorm.weight", layer))?,
         )?;
         let qkv = w.linear(&format!("layers.{}.linear_attn.in_proj_qkv", layer), &xn)?;
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        if layer == 0 {
+            trace_first_row(&mut self.layer_trace, "layer 0 qkv input", &xn)?;
+            trace_first_row(&mut self.layer_trace, "layer 0 qkv output", &qkv)?;
+        }
         let z = w.linear(&format!("layers.{}.linear_attn.in_proj_z", layer), &xn)?;
         let b = w.linear(&format!("layers.{}.linear_attn.in_proj_b", layer), &xn)?;
         let a = w.linear(&format!("layers.{}.linear_attn.in_proj_a", layer), &xn)?;
@@ -1648,9 +2530,11 @@ impl GpuRunner {
         layer: usize,
         x: &Tensor,
         state_idx: usize,
-        positions: &Tensor,
-        start_pos: usize,
+        positions: &ChunkPositions<'_>,
+        tile: Option<usize>,
     ) -> Result<Tensor, String> {
+        let start_pos = positions.start;
+        let indexed = positions.indexed.and_then(|data| data.attention.as_ref());
         let w = &self.weights;
         let cfg = &w.cfg;
         let hd = cfg.head_dim;
@@ -1664,9 +2548,12 @@ impl GpuRunner {
             x,
             &w.norm1(&format!("layers.{}.input_layernorm.weight", layer))?,
         )?;
-        let qp = w.linear_batch(&format!("layers.{}.self_attn.q_proj", layer), &xn)?;
-        let kp = w.linear_batch(&format!("layers.{}.self_attn.k_proj", layer), &xn)?;
-        let vp = w.linear_batch(&format!("layers.{}.self_attn.v_proj", layer), &xn)?;
+        let qp =
+            w.linear_batch_with_tile(&format!("layers.{}.self_attn.q_proj", layer), &xn, tile)?;
+        let kp =
+            w.linear_batch_with_tile(&format!("layers.{}.self_attn.k_proj", layer), &xn, tile)?;
+        let vp =
+            w.linear_batch_with_tile(&format!("layers.{}.self_attn.v_proj", layer), &xn, tile)?;
         if qp.dim(1).ce()? != 2 * nh * hd || kp.dim(1).ce()? != kv || vp.dim(1).ce()? != kv {
             return Err(format!(
                 "layer {}: q/k/v projection sizes are {}/{}/{} (expected {}/{}/{})",
@@ -1698,8 +2585,8 @@ impl GpuRunner {
         let mut q_rot = qn.reshape((k, nh * hd)).ce()?;
         let mut k_rot = kn.reshape((k, kv)).ce()?;
         if half > 0 {
-            let cos = w.rope_cos.index_select(positions, 0).ce()?;
-            let sin = w.rope_sin.index_select(positions, 0).ce()?;
+            let cos = w.rope_cos.index_select(positions.rows, 0).ce()?;
+            let sin = w.rope_sin.index_select(positions.rows, 0).ce()?;
             q_rot = self.rope_batched(&qn, &cos, &sin, hd, half)?;
             k_rot = self.rope_batched(&kn, &cos, &sin, hd, half)?;
         }
@@ -1710,17 +2597,22 @@ impl GpuRunner {
         let v_fp16 = vp.to_dtype(DType::F16).ce()?;
         {
             let (kc, vc) = &mut self.state.full[state_idx];
-            for i in 0..k {
-                let krow = k_fp16.narrow(0, i, 1).ce()?;
-                let vrow = v_fp16.narrow(0, i, 1).ce()?;
-                crate::fused::write_kv_row(kc, &krow, start_pos + i)?;
-                crate::fused::write_kv_row(vc, &vrow, start_pos + i)?;
+            if let Some(indexed) = indexed {
+                kc.scatter_set(&indexed.kv_rows, &k_fp16.contiguous().ce()?, 0)
+                    .ce()?;
+                vc.scatter_set(&indexed.kv_rows, &v_fp16.contiguous().ce()?, 0)
+                    .ce()?;
+            } else {
+                for i in 0..k {
+                    let krow = k_fp16.narrow(0, i, 1).ce()?;
+                    let vrow = v_fp16.narrow(0, i, 1).ce()?;
+                    crate::fused::write_kv_row(kc, &krow, start_pos + i)?;
+                    crate::fused::write_kv_row(vc, &vrow, start_pos + i)?;
+                }
             }
         }
 
-        // Attention over the whole prefix [0, start_pos + k).
-        let tlen = start_pos + k;
-        let device = &self.weights.device;
+        let tlen = indexed.map_or(start_pos + k, |data| data.extent);
         let (kc, vc) = &self.state.full[state_idx];
         let kmat = kc
             .narrow(0, 0, tlen)
@@ -1736,16 +2628,17 @@ impl GpuRunner {
             .ce()?
             .to_dtype(DType::F32)
             .ce()?;
-        // Causal mask for the chunk: chunk position n attends to t <= start_pos + n.
-        let mut mask_rows = vec![f32::NEG_INFINITY; k * tlen];
-        for n in 0..k {
-            let max_t = start_pos + n + 1;
-            for t in 0..max_t {
-                mask_rows[n * tlen + t] = 0.0;
+        let mask = if let Some(indexed) = indexed {
+            indexed.mask.clone()
+        } else {
+            // Legacy prefill and non-indexed verification keep the exact prefix.
+            let mut mask_rows = vec![f32::NEG_INFINITY; k * tlen];
+            for n in 0..k {
+                let max_t = start_pos + n + 1;
+                mask_rows[n * tlen..n * tlen + max_t].fill(0.0);
             }
-        }
-        let mask = Tensor::from_slice(&mask_rows, (k, tlen), device).ce()?;
-        let mask = mask.reshape((k, 1, tlen)).ce()?;
+            Tensor::from_vec(mask_rows, (k, 1, tlen), &self.weights.device).ce()?
+        };
         let q3 = q_rot.reshape((k, nh, hd)).ce()?;
         let gate3 = gate.reshape((k, nh, hd)).ce()?;
         let mut out_parts: Vec<Tensor> = Vec::with_capacity(nkv);
@@ -1772,7 +2665,8 @@ impl GpuRunner {
         let out = out.reshape((k, nh * hd)).ce()?;
         let gate_f = gate3.reshape((k, nh * hd)).ce()?;
         let out = crate::fused::sigmoid_gate(&out, &gate_f)?;
-        let y = w.linear_batch(&format!("layers.{}.self_attn.o_proj", layer), &out)?;
+        let y =
+            w.linear_batch_with_tile(&format!("layers.{}.self_attn.o_proj", layer), &out, tile)?;
         if y.dim(0).ce()? != k || y.dim(1).ce()? != cfg.hidden_size {
             return Err(format!("layer {}: unexpected o_proj shape", layer));
         }
@@ -1787,6 +2681,9 @@ impl GpuRunner {
         layer: usize,
         x: &Tensor,
         state_idx: usize,
+        checkpoints: Option<&mut Vec<VerificationLayer>>,
+        indexed: Option<&IndexedVerification>,
+        tile: Option<usize>,
     ) -> Result<Tensor, String> {
         let w = &self.weights;
         let cfg = &w.cfg;
@@ -1805,10 +2702,31 @@ impl GpuRunner {
             x,
             &w.norm1(&format!("layers.{}.input_layernorm.weight", layer))?,
         )?;
-        let qkv = w.linear_batch(&format!("layers.{}.linear_attn.in_proj_qkv", layer), &xn)?;
-        let z = w.linear_batch(&format!("layers.{}.linear_attn.in_proj_z", layer), &xn)?;
-        let b = w.linear_batch(&format!("layers.{}.linear_attn.in_proj_b", layer), &xn)?;
-        let a = w.linear_batch(&format!("layers.{}.linear_attn.in_proj_a", layer), &xn)?;
+        let qkv = w.linear_batch_with_tile(
+            &format!("layers.{}.linear_attn.in_proj_qkv", layer),
+            &xn,
+            tile,
+        )?;
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        if layer == 0 {
+            trace_first_row(&mut self.layer_trace, "layer 0 qkv input", &xn)?;
+            trace_first_row(&mut self.layer_trace, "layer 0 qkv output", &qkv)?;
+        }
+        let z = w.linear_batch_with_tile(
+            &format!("layers.{}.linear_attn.in_proj_z", layer),
+            &xn,
+            tile,
+        )?;
+        let b = w.linear_batch_with_tile(
+            &format!("layers.{}.linear_attn.in_proj_b", layer),
+            &xn,
+            tile,
+        )?;
+        let a = w.linear_batch_with_tile(
+            &format!("layers.{}.linear_attn.in_proj_a", layer),
+            &xn,
+            tile,
+        )?;
         if qkv.dim(1).ce()? != conv_dim || z.dim(1).ce()? != val_dim {
             return Err(format!(
                 "layer {}: unexpected qkv/z projection shapes",
@@ -1840,18 +2758,24 @@ impl GpuRunner {
 
         let (conv, conv_pos, sstate) = &mut self.state.linear[state_idx];
         let pos_snapshot = *conv_pos;
+        let ring = indexed.and_then(|data| data.rings.get(&pos_snapshot));
         // Build the sequence [hist rows (oldest -> newest) | qkv rows].
-        let mut parts: Vec<Tensor> = Vec::with_capacity(hist + 1);
-        for j in 0..hist {
-            let row = conv
-                .narrow(0, (pos_snapshot + j) % hist, 1)
-                .ce()?
-                .contiguous()
-                .ce()?;
-            parts.push(row);
-        }
-        parts.push(qkv);
-        let seq = Tensor::cat(&parts, 0).ce()?;
+        let seq = if let Some(ring) = ring {
+            let prior = conv.index_select(&ring.read, 0).ce()?;
+            Tensor::cat(&[prior, qkv], 0).ce()?
+        } else {
+            let mut parts: Vec<Tensor> = Vec::with_capacity(hist + 1);
+            for j in 0..hist {
+                let row = conv
+                    .narrow(0, (pos_snapshot + j) % hist, 1)
+                    .ce()?
+                    .contiguous()
+                    .ce()?;
+                parts.push(row);
+            }
+            parts.push(qkv);
+            Tensor::cat(&parts, 0).ce()?
+        };
         // Window for chunk position t: seq[t .. t + kernel].
         let mut conv_out = seq
             .narrow(0, 0, k)
@@ -1902,10 +2826,14 @@ impl GpuRunner {
         // The conv state: the trailing `hist` rows of seq are the new window.
         let new_pos = (pos_snapshot + k) % hist;
         let window = seq.narrow(0, k, hist).ce()?.contiguous().ce()?;
-        for j in 0..hist {
-            let slot = (new_pos + j) % hist;
-            let row = window.narrow(0, j, 1).ce()?.contiguous().ce()?;
-            crate::fused::write_conv_row(conv, &row, slot)?;
+        if let Some(ring) = ring {
+            conv.scatter_set(&ring.write, &window, 0).ce()?;
+        } else {
+            for j in 0..hist {
+                let slot = (new_pos + j) % hist;
+                let row = window.narrow(0, j, 1).ce()?.contiguous().ce()?;
+                crate::fused::write_conv_row(conv, &row, slot)?;
+            }
         }
         *conv_pos = new_pos;
 
@@ -1922,6 +2850,10 @@ impl GpuRunner {
             .contiguous()
             .ce()?;
         let mut o_parts: Vec<Tensor> = Vec::with_capacity(k);
+        let initial_state = checkpoints.is_some().then(|| sstate.clone());
+        let mut updates = Vec::new();
+        #[cfg(test)]
+        let mut oracle_state = None;
         for i in 0..k {
             let q_i = q_all
                 .narrow(0, i, 1)
@@ -1958,10 +2890,28 @@ impl GpuRunner {
                 .ce()?
                 .contiguous()
                 .ce()?;
-            let (new_state, o_i) =
-                deltanet_step_all(sstate, &q_i, &k_i, &v_i, &g_i, &beta_i, nkh, nvh, kd, vd)?;
+            let (new_state, o_i, update) = deltanet_step_with_update(
+                sstate, &q_i, &k_i, &v_i, &g_i, &beta_i, nkh, nvh, kd, vd,
+            )?;
+            if initial_state.is_some() {
+                updates.push(update);
+                #[cfg(test)]
+                if self.verification_oracle_prefix == Some(i + 1) {
+                    oracle_state = Some(new_state.clone());
+                }
+            }
             *sstate = new_state;
             o_parts.push(o_i);
+        }
+        if let (Some(checkpoints), Some(initial_state)) = (checkpoints, initial_state) {
+            checkpoints.push(VerificationLayer {
+                conv_sequence: seq,
+                conv_start: pos_snapshot,
+                initial_state,
+                updates,
+                #[cfg(test)]
+                oracle_state,
+            });
         }
         let o_all = Tensor::cat(&o_parts, 0).ce()?.reshape((k, nvh, vd)).ce()?;
 
@@ -1983,7 +2933,11 @@ impl GpuRunner {
         let o_norm = crate::fused::gated_norm(&o2, &nw, &z2, eps)?
             .reshape((k, val_dim))
             .ce()?;
-        let y = w.linear_batch(&format!("layers.{}.linear_attn.out_proj", layer), &o_norm)?;
+        let y = w.linear_batch_with_tile(
+            &format!("layers.{}.linear_attn.out_proj", layer),
+            &o_norm,
+            tile,
+        )?;
         if y.dim(0).ce()? != k || y.dim(1).ce()? != cfg.hidden_size {
             return Err(format!("layer {}: unexpected out_proj shape", layer));
         }
@@ -2022,11 +2976,25 @@ impl GpuRunner {
                 .map_or(pos, |p| p.text_position(pos));
             (w.embedding(token, self.activation_dtype)?, rotary, None)
         };
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        trace_first_row(&mut self.layer_trace, "embedding", &x)?;
+        if self.mtp_layers != 0 {
+            let time = self.mtp_profile_start()?;
+            let previous = self.state.mtp_hidden.clone();
+            self.commit_mtp_kv(previous.as_ref(), &x, (rope_pos, vision_rope.as_ref()))?;
+            self.mtp_profile_end(MtpPhase::CommitDraft, time)?;
+        }
+        let time = self.mtp_profile_start()?;
         let mut full_idx = 0usize;
         for i in 0..cfg.num_layers {
             let (attn, next_full) = if w.is_full(i) {
                 (
-                    self.forward_full_attn(i, &x, full_idx, (rope_pos, vision_rope.as_ref()))?,
+                    self.forward_full_attn(
+                        &format!("layers.{i}"),
+                        &x,
+                        full_idx,
+                        (rope_pos, vision_rope.as_ref()),
+                    )?,
                     full_idx + 1,
                 )
             } else {
@@ -2043,12 +3011,22 @@ impl GpuRunner {
             let act = gate.silu().ce()?.mul(&up).ce()?;
             let mlp = w.linear(&format!("layers.{}.mlp.down_proj", i), &act)?;
             x = x.add(&mlp).ce()?;
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            trace_first_row(&mut self.layer_trace, "block output", &x)?;
         }
         self.state.position += 1;
-        if !need_logits {
+        if !need_logits && self.mtp_layers == 0 {
             return Ok(None);
         }
         let xf = w.rms_norm_with(&x, &w.norm1("norm.weight")?)?;
+        if self.mtp_layers != 0 {
+            self.state.mtp_hidden = Some(xf.clone());
+        }
+        self.mtp_profile_end(MtpPhase::EagerLayers, time)?;
+        if !need_logits {
+            return Ok(None);
+        }
+        let time = self.mtp_profile_start()?;
         let logits = w.linear("lm_head.weight", &xf)?.to_dtype(DType::F32).ce()?;
         if logits.dim(0).ce()? != cfg.vocab_size {
             return Err(format!(
@@ -2057,6 +3035,7 @@ impl GpuRunner {
                 cfg.vocab_size
             ));
         }
+        self.mtp_profile_end(MtpPhase::EagerLmHead, time)?;
         Ok(Some(logits))
     }
 }
@@ -2504,6 +3483,23 @@ pub(crate) fn deltanet_step_all(
     kd: usize,
     vd: usize,
 ) -> Result<(Tensor, Tensor), String> {
+    let (state, out, _) = deltanet_step_with_update(state, q, k, v, g, beta, nkh, nvh, kd, vd)?;
+    Ok((state, out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deltanet_step_with_update(
+    state: &Tensor,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    nkh: usize,
+    nvh: usize,
+    kd: usize,
+    vd: usize,
+) -> Result<(Tensor, Tensor, DeltaNetUpdate), String> {
     // Per-head L2 norm + key-head repetition in one kernel. The result is
     // (2, nvh, kd): row 0 = q_hat, row 1 = k_hat.
     let qk = crate::fused::deltanet_qk_norm(q, k, nkh, nvh, kd)?;
@@ -2511,9 +3507,8 @@ pub(crate) fn deltanet_step_all(
     let kh = qk.narrow(0, 1, 1).ce()?.reshape((nvh, kd)).ce()?;
 
     // exp(g) < 1 decays each head's recurrent state; broadcast over (kd, vd).
-    let s = state
-        .broadcast_mul(&g.exp().ce()?.reshape((nvh, 1, 1)).ce()?)
-        .ce()?;
+    let decay = g.exp().ce()?.reshape((nvh, 1, 1)).ce()?;
+    let s = state.broadcast_mul(&decay).ce()?;
     // (nvh, kd, 1)
     let kh_col = kh.unsqueeze(2).ce()?;
     // mem = S^T @ k_hat -> (nvh, vd)
@@ -2527,11 +3522,16 @@ pub(crate) fn deltanet_step_all(
         .broadcast_mul(&beta.unsqueeze(1).ce()?)
         .ce()?;
     // S' = S + k_hat (x) delta, then o = S'^T @ q_hat.
-    let s2 = s.add(&matmul_c(&kh_col, &delta.unsqueeze(1).ce()?)?).ce()?;
+    let update = DeltaNetUpdate {
+        decay,
+        key_column: kh_col,
+        delta_row: delta.unsqueeze(1).ce()?,
+    };
+    let s2 = update.add_to(&s)?;
     let o = matmul_c(&s2.transpose(1, 2).ce()?, &qh.unsqueeze(2).ce()?)?
         .squeeze(2)
         .ce()?;
-    Ok((s2, o.flatten_all().ce()?))
+    Ok((s2, o.flatten_all().ce()?, update))
 }
 
 // ── CUDA-graph decode step (feature `gpu-cuda`) ────────────────────────────
@@ -2570,6 +3570,455 @@ pub(crate) fn deltanet_step_all(
 struct SendGraph(candle_core::cuda_backend::cudarc::driver::CudaGraph);
 #[cfg(feature = "gpu-cuda")]
 unsafe impl Send for SendGraph {}
+
+/// Mutable inputs copied into existing storage before every target replay.
+#[cfg(feature = "gpu-cuda")]
+#[derive(Clone)]
+struct VerifyTargetInputs {
+    ids: Tensor,
+    positions: Tensor,
+    indexed: IndexedVerification,
+}
+
+#[cfg(feature = "gpu-cuda")]
+impl VerifyTargetInputs {
+    fn patch(&self, incoming: &Self) -> Result<(), String> {
+        let copy = |dst: &Tensor, src: &Tensor| dst.inplace_op2(src, &CopyVerifyInput).ce();
+        copy(&self.ids, &incoming.ids)?;
+        copy(&self.positions, &incoming.positions)?;
+        if let (Some(dst), Some(src)) = (&self.indexed.attention, &incoming.indexed.attention) {
+            copy(&dst.kv_rows, &src.kv_rows)?;
+            copy(&dst.mask, &src.mask)?;
+        }
+        // Every DeltaNet layer in an eligible runner uses the same ring
+        // phase. The captured lookup key stays fixed; its tensor contents vary.
+        if let (Some(dst), Some(src)) = (
+            self.indexed.rings.values().next(),
+            incoming.indexed.rings.values().next(),
+        ) {
+            copy(&dst.read, &src.read)?;
+            copy(&dst.write, &src.write)?;
+        }
+        Ok(())
+    }
+}
+
+/// One graph bound to the runner's current KV/conv allocations. Checkpoint
+/// tensors stay live until the pending block has been consumed or rolled back.
+#[cfg(feature = "gpu-cuda")]
+struct VerifyTargetGraph {
+    graph: SendGraph,
+    inputs: VerifyTargetInputs,
+    output: Tensor,
+    checkpoints: Vec<VerificationLayer>,
+    recurrent_outputs: Vec<Tensor>,
+    tile: Option<usize>,
+    #[cfg(test)]
+    replays: usize,
+}
+
+#[cfg(feature = "gpu-cuda")]
+impl Drop for VerifyTargetGraph {
+    fn drop(&mut self) {
+        // Request workers can change between calls. Cudarc's graph and
+        // device-slice destructors do not bind the owning context themselves.
+        if let Device::Cuda(dev) = self.inputs.ids.device() {
+            let stream = dev.cuda_stream();
+            let ctx = stream.context();
+            ctx.record_err(ctx.bind_to_thread());
+        }
+    }
+}
+
+#[cfg(feature = "gpu-cuda")]
+impl GpuRunner {
+    fn verify_target_extent(&self, rows: usize, tile: Option<usize>) -> Option<usize> {
+        let cfg = &self.weights.cfg;
+        let extent = cfg.context_size.min(256);
+        if crate::fused::mtp_target_graph_mode() == 0
+            || self.verify_target_failed
+            || self.weights.all_dense()
+            || (!cfg!(test) && !self.packed_verification_enabled())
+            || self.graph_decode
+            || self.mtp_profile.is_some()
+            || !self.weights.device.is_cuda()
+            || rows != 4
+            || tile.is_none()
+            || self.state.position.saturating_add(rows) > extent
+            || cfg.num_layers > 32
+            || cfg.hidden_size > 5120
+            || self.visual_prompt.is_some()
+        {
+            return None;
+        }
+        #[cfg(test)]
+        if self.verification_oracle_prefix.is_some() || self.layer_trace.is_some() {
+            return None;
+        }
+        if let Some((conv, slot, _)) = self.state.linear.first() {
+            if self
+                .state
+                .linear
+                .iter()
+                .any(|(c, p, _)| p != slot || c.shape() != conv.shape())
+            {
+                return None;
+            }
+        }
+        Some(extent)
+    }
+
+    fn forward_target_graphed(
+        &mut self,
+        ids: &[u32],
+        checkpoints: &mut Vec<VerificationLayer>,
+        tile: Option<usize>,
+        extent: usize,
+    ) -> Result<Tensor, String> {
+        let start = self.state.position;
+        let dev = self.weights.device.clone();
+        let Device::Cuda(cuda) = &dev else {
+            return Err("target graph needs CUDA".into());
+        };
+        let stream = cuda.cuda_stream();
+        let probe = crate::cuda_memory::TargetMemoryProbe::begin(&stream, start, extent);
+        let positions: Vec<_> = (start..start + ids.len()).map(|pos| pos as u32).collect();
+        let positions = Tensor::from_vec(positions, ids.len(), &dev).ce()?;
+        let inputs = VerifyTargetInputs {
+            ids: Tensor::from_slice(ids, ids.len(), &dev).ce()?,
+            indexed: IndexedVerification::new(&self.state, &positions, extent)?,
+            positions,
+        };
+        let _htod = cuda.enable_cuda_graph_htod_cache();
+        let reference = crate::fused::mtp_target_graph_mode() == 2;
+        #[cfg(test)]
+        let reference = reference || self.verify_target_reference;
+        // Defer capture until there is a second block to replay immediately.
+        // Dropping graph-allocated buffers before their first launch is invalid.
+        let mut captured_here = false;
+        if self.verify_target_warmed && !reference && self.verify_target_graph.is_none() {
+            match self.capture_verify_target(inputs.clone(), start, tile) {
+                Ok(g) => {
+                    self.verify_target_graph = Some(g);
+                    captured_here = true;
+                    if let Some(probe) = &probe {
+                        probe.sample("capture");
+                    }
+                    eprintln!(
+                        "[gpu] CUDA graph captured (MTP target layers, four rows, extent {extent})"
+                    );
+                }
+                Err(e) => {
+                    self.verify_target_failed = true;
+                    eprintln!("[gpu] MTP target graph disabled: {e}");
+                }
+            }
+        }
+        if let Some(g) = self.verify_target_graph.as_mut().filter(|g| g.tile == tile) {
+            if !captured_here {
+                g.inputs.patch(&inputs)?;
+            }
+            for (layer, (_, _, recurrent)) in g.checkpoints.iter().zip(&self.state.linear) {
+                layer
+                    .initial_state
+                    .inplace_op2(recurrent, &CopyVerifyInput)
+                    .ce()?;
+            }
+            // Once launched, this is a target mutation boundary: do not retry
+            // the decoder forward if the launch or subsequent copy fails.
+            g.graph
+                .0
+                .launch()
+                .map_err(|e| format!("MTP target graph replay at {start}: {e:?}"))?;
+            for ((conv, slot, recurrent), (output, layer)) in self
+                .state
+                .linear
+                .iter_mut()
+                .zip(g.recurrent_outputs.iter().zip(&g.checkpoints))
+            {
+                let mut checkpoint = layer.clone();
+                checkpoint.conv_start = *slot;
+                *slot = (*slot + ids.len()) % conv.dim(0).ce()?;
+                // No committed recurrent state may reference a graph output.
+                *recurrent = output.copy().ce()?;
+                checkpoints.push(checkpoint);
+            }
+            self.state.position += ids.len();
+            #[cfg(test)]
+            {
+                g.replays += 1;
+            }
+            let output = g.output.copy().ce()?;
+            if let Some(probe) = &probe {
+                probe.sample(if captured_here {
+                    "first-launch"
+                } else {
+                    "replay"
+                });
+            }
+            return Ok(output);
+        }
+
+        let output = self.forward_prepared_chunk(
+            &inputs.ids,
+            &ChunkPositions {
+                rows: &inputs.positions,
+                start,
+                indexed: Some(&inputs.indexed),
+            },
+            Some(checkpoints),
+            tile,
+        )?;
+        self.verify_target_warmed = true;
+        if let Some(probe) = &probe {
+            probe.sample("ungraphed");
+        }
+        Ok(output)
+    }
+
+    fn capture_verify_target(
+        &mut self,
+        inputs: VerifyTargetInputs,
+        start: usize,
+        tile: Option<usize>,
+    ) -> Result<VerifyTargetGraph, String> {
+        use candle_core::cuda_backend::cudarc::driver::sys;
+        let Device::Cuda(dev) = &self.weights.device else {
+            return Err("target graph needs CUDA".into());
+        };
+        let stream = dev.cuda_stream();
+        let ctx = stream.context();
+        let _lock = GRAPH_CAPTURE_LOCK.lock().map_err(|e| e.to_string())?;
+        // Share live KV and conv addresses; capture only records their writes.
+        // Host-side state changes and recurrent input storage are isolated.
+        let shadow = GpuState {
+            position: start,
+            full: self.state.full.clone(),
+            linear: self
+                .state
+                .linear
+                .iter()
+                .map(|(conv, slot, recurrent)| Ok((conv.clone(), *slot, recurrent.copy().ce()?)))
+                .collect::<Result<_, String>>()?,
+            logits: None,
+            mtp_hidden: None,
+        };
+        let tracked = ctx.is_event_tracking();
+        unsafe { ctx.disable_event_tracking() };
+        let result = (|| -> Result<_, String> {
+            stream
+                .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)
+                .map_err(|e| format!("begin_capture: {e:?}"))?;
+            let live = std::mem::replace(&mut self.state, shadow);
+            let mut checkpoints = Vec::new();
+            let output = self.forward_prepared_chunk(
+                &inputs.ids,
+                &ChunkPositions {
+                    rows: &inputs.positions,
+                    start,
+                    indexed: Some(&inputs.indexed),
+                },
+                Some(&mut checkpoints),
+                tile,
+            );
+            let shadow = std::mem::replace(&mut self.state, live);
+            let graph = stream.end_capture(
+                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+            );
+            let output = output?;
+            let graph = graph
+                .map_err(|e| format!("end_capture: {e:?}"))?
+                .ok_or("empty target graph")?;
+            graph
+                .upload()
+                .map_err(|e| format!("target graph upload: {e:?}"))?;
+            Ok(VerifyTargetGraph {
+                graph: SendGraph(graph),
+                inputs,
+                output,
+                checkpoints,
+                recurrent_outputs: shadow.linear.into_iter().map(|(_, _, s)| s).collect(),
+                tile,
+                #[cfg(test)]
+                replays: 0,
+            })
+        })();
+        if tracked {
+            unsafe { ctx.enable_event_tracking() };
+        }
+        result
+    }
+}
+
+/// A fixed-width, stateless portion of packed target verification. The graph
+/// owns no decoder state, so it remains valid after reset or snapshot restore.
+#[cfg(feature = "gpu-cuda")]
+struct VerifyTailGraph {
+    graph: SendGraph,
+    input: Tensor,
+    hidden: Tensor,
+    logits: Tensor,
+    // Keep the cast alive: the graph references its allocated device pointer.
+    _input_fp16: Tensor,
+    _norm: Tensor,
+    _weights: Arc<GpuWeights>,
+    tile: Option<usize>,
+    #[cfg(test)]
+    replays: usize,
+}
+
+#[cfg(feature = "gpu-cuda")]
+struct CopyVerifyInput;
+
+#[cfg(feature = "gpu-cuda")]
+impl candle_core::InplaceOp2 for CopyVerifyInput {
+    fn name(&self) -> &'static str {
+        "exllama_copy_verify_input"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &mut candle_core::CpuStorage,
+        _: &candle_core::Layout,
+        _: &candle_core::CpuStorage,
+        _: &candle_core::Layout,
+    ) -> candle_core::Result<()> {
+        candle_core::bail!("verification graph requires CUDA")
+    }
+
+    fn cuda_fwd(
+        &self,
+        dst: &mut candle_core::CudaStorage,
+        dl: &candle_core::Layout,
+        src: &candle_core::CudaStorage,
+        sl: &candle_core::Layout,
+    ) -> candle_core::Result<()> {
+        use candle_core::backend::BackendStorage;
+        if dl.shape() != sl.shape() || dl.start_offset() != 0 || !dl.is_contiguous() {
+            candle_core::bail!("verification graph input layout changed")
+        }
+        src.copy_strided_src(dst, 0, sl)
+    }
+}
+
+#[cfg(feature = "gpu-cuda")]
+impl GpuRunner {
+    fn score_verify_tail_graphed(
+        &mut self,
+        x: &Tensor,
+        tile: Option<usize>,
+    ) -> Option<(Tensor, Tensor)> {
+        if self.verify_tail_failed
+            || self.graph_decode
+            || x.dtype() != DType::F32
+            || x.dim(0).ok()? != 4
+            || x.elem_count() > 128 * 1024
+            || self.weights.cfg.vocab_size > 262_144
+            || self.weights.mat("lm_head.weight").is_some()
+            || !matches!(
+                self.weights.q("lm_head.weight"),
+                Some(QuantWeight::Packed { .. })
+            )
+        {
+            return None;
+        }
+        let result = if let Some(g) = self.verify_tail_graph.as_mut() {
+            if g.tile != tile || g.input.shape() != x.shape() {
+                return None;
+            }
+            (|| -> Result<_, String> {
+                g.input.inplace_op2(x, &CopyVerifyInput).ce()?;
+                g.graph
+                    .0
+                    .launch()
+                    .map_err(|e| format!("verification graph replay: {e:?}"))?;
+                #[cfg(test)]
+                {
+                    g.replays += 1;
+                }
+                // The committed row and pending rows must not alias buffers
+                // that the next launch overwrites.
+                Ok((g.hidden.copy().ce()?, g.logits.copy().ce()?))
+            })()
+        } else {
+            self.capture_verify_tail(x, tile)
+        };
+        match result {
+            Ok(output) => Some(output),
+            Err(e) => {
+                self.verify_tail_failed = true;
+                self.verify_tail_graph = None;
+                eprintln!("[gpu] MTP verification tail graph disabled: {e}");
+                // Only repeat the stateless head, never the target layers.
+                None
+            }
+        }
+    }
+
+    fn capture_verify_tail(
+        &mut self,
+        x: &Tensor,
+        tile: Option<usize>,
+    ) -> Result<(Tensor, Tensor), String> {
+        use candle_core::cuda_backend::cudarc::driver::sys;
+        let Device::Cuda(dev) = x.device() else {
+            return Err("verification graph needs CUDA".into());
+        };
+        let stream = dev.cuda_stream();
+        let ctx = stream.context();
+        let _lock = GRAPH_CAPTURE_LOCK.lock().map_err(|e| e.to_string())?;
+        let _htod = dev.enable_cuda_graph_htod_cache();
+        let input = x.copy().ce()?;
+        let norm = self.weights.norm1("norm.weight")?;
+        let forward = || -> Result<_, String> {
+            let hidden = self.weights.rms_norm_with(&input, &norm)?;
+            let input_fp16 = hidden.to_dtype(DType::F16).ce()?.contiguous().ce()?;
+            let logits =
+                self.weights
+                    .linear_batch_with_tile("lm_head.weight", &input_fp16, tile)?;
+            Ok((hidden, input_fp16, logits))
+        };
+        // Preload modules and settle dispatch before capture. The first call
+        // returns this ordinary scoring result; recording has no side effects.
+        let (warm_hidden, _warm_cast, warm_logits) = forward()?;
+        let tracked = ctx.is_event_tracking();
+        unsafe { ctx.disable_event_tracking() };
+        let capture = (|| -> Result<_, String> {
+            stream
+                .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)
+                .map_err(|e| format!("begin_capture: {e:?}"))?;
+            let output = forward();
+            let graph = stream.end_capture(
+                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+            );
+            let (hidden, input_fp16, logits) = output?;
+            let graph = graph
+                .map_err(|e| format!("end_capture: {e:?}"))?
+                .ok_or("empty verification graph")?;
+            graph
+                .upload()
+                .map_err(|e| format!("verification graph upload: {e:?}"))?;
+            Ok(VerifyTailGraph {
+                graph: SendGraph(graph),
+                input: input.clone(),
+                hidden,
+                logits,
+                _input_fp16: input_fp16,
+                _norm: norm.clone(),
+                _weights: self.weights.clone(),
+                tile,
+                #[cfg(test)]
+                replays: 0,
+            })
+        })();
+        if tracked {
+            unsafe { ctx.enable_event_tracking() };
+        }
+        self.verify_tail_graph = Some(capture?);
+        eprintln!("[gpu] CUDA graph captured (MTP verification tail, 4 rows)");
+        Ok((warm_hidden, warm_logits))
+    }
+}
 
 /// Persistent tensors + keep-alive set shared by warmup and capture.
 #[cfg(feature = "gpu-cuda")]
@@ -3424,6 +4873,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mtp_verification_policy_defaults_to_packed_batching_only() {
+        assert_eq!(mtp_verification_policy(None, None), (false, true));
+        assert_eq!(mtp_verification_policy(Some("1"), None), (true, true));
+        assert_eq!(mtp_verification_policy(Some("1"), Some("0")), (true, false));
+        assert_eq!(
+            mtp_verification_policy(Some("0"), Some("1")),
+            (false, false)
+        );
+        assert_eq!(mtp_verification_policy(None, Some("0")), (false, false));
+    }
+
+    #[test]
     fn cuda_decode_policy_picks_fast_paths_and_honors_overrides() {
         let dense = |graph| cuda_decode_policy(false, true, None, graph);
         assert_eq!(dense(None), (DType::F32, false));
@@ -3874,6 +5335,229 @@ mod tests {
         (gw.cfg.clone(), gw)
     }
 
+    fn with_tiny_mtp(mut weights: Arc<GpuWeights>) -> Arc<GpuWeights> {
+        let w = Arc::get_mut(&mut weights).unwrap();
+        let hidden = w.cfg.hidden_size;
+        let dev = &w.device;
+        for map in [&mut w.mats, &mut w.vecs] {
+            let draft: Vec<_> = map
+                .iter()
+                .filter_map(|(name, tensor)| {
+                    name.strip_prefix("layers.1.")
+                        .map(|name| (format!("mtp.layers.0.{name}"), tensor.clone()))
+                })
+                .collect();
+            map.extend(draft);
+        }
+        // The packed target fixture has no dense down projection to copy.
+        w.mats
+            .entry("mtp.layers.0.mlp.down_proj".into())
+            .or_insert_with(|| tiny_mat(dev, hidden, hidden));
+        w.mats
+            .insert("mtp.fc".into(), tiny_mat(dev, hidden, 2 * hidden));
+        for name in ["pre_fc_norm_embedding", "pre_fc_norm_hidden", "norm"] {
+            w.vecs
+                .insert(format!("mtp.{name}.weight"), tiny_vec(dev, hidden));
+        }
+        weights
+    }
+
+    fn tiny_mtp_weights(dev: &Device) -> Arc<GpuWeights> {
+        with_tiny_mtp(tiny_forward_weights(dev, 4, 8, 12))
+    }
+
+    #[test]
+    fn dense_batch_matches_single_rows_with_non_square_weights() {
+        let dev = Device::Cpu;
+        let w = tiny_mat(&dev, 7, 5);
+        let x = tiny_f32_mat(&dev, 5, 3).t().unwrap();
+        let batch = GpuWeights::matmul_b(&w, &x)
+            .unwrap()
+            .to_vec2::<f32>()
+            .unwrap();
+        for (i, row) in batch.iter().enumerate() {
+            let single = GpuWeights::matmul_w(&w, &x.get(i).unwrap())
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            for (&a, b) in row.iter().zip(single) {
+                assert!((a - b).abs() < 0.001, "{a} != {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn mtp_kv_only_commit_matches_full_draft_layers() {
+        let dev = Device::Cpu;
+        let mut weights = tiny_mtp_weights(&dev);
+        let w = Arc::get_mut(&mut weights).unwrap();
+        for map in [&mut w.mats, &mut w.vecs] {
+            let second: Vec<_> = map
+                .iter()
+                .filter_map(|(name, tensor)| {
+                    name.strip_prefix("mtp.layers.0.")
+                        .map(|name| (format!("mtp.layers.1.{name}"), tensor.clone()))
+                })
+                .collect();
+            map.extend(second);
+        }
+        for layers in [1, 2] {
+            let mut reference = GpuRunner::new(weights.clone()).unwrap();
+            reference.enable_mtp(layers, 3).unwrap();
+            let mut kv_only = reference.spawn().unwrap();
+            let mut previous = None;
+            for (pos, token) in [0, 3, 1, 2].into_iter().enumerate() {
+                reference.state.position = pos;
+                kv_only.state.position = pos;
+                let embedding = weights.embedding(token, DType::F32).unwrap();
+                let hidden = reference
+                    .mtp_step(previous.as_ref(), &embedding, (pos, None))
+                    .unwrap();
+                kv_only
+                    .commit_mtp_kv(previous.as_ref(), &embedding, (pos, None))
+                    .unwrap();
+                previous = Some(hidden);
+            }
+            for ((rk, rv), (ak, av)) in reference
+                .state
+                .full
+                .iter()
+                .rev()
+                .zip(kv_only.state.full.iter().rev())
+                .take(layers)
+            {
+                assert_eq!(rk.to_vec2::<f16>().unwrap(), ak.to_vec2::<f16>().unwrap());
+                assert_eq!(rv.to_vec2::<f16>().unwrap(), av.to_vec2::<f16>().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn device_mtp_preserves_target_logits_and_restores_draft_state() {
+        let weights = tiny_mtp_weights(&Device::Cpu);
+        let mut target = GpuRunner::new(weights.clone()).unwrap();
+        let mut mtp = GpuRunner::new(weights).unwrap();
+        mtp.enable_mtp(1, 3).unwrap();
+        mtp.reset().unwrap();
+        for runner in [&mut target, &mut mtp] {
+            runner.forward_loop(&[0, 1], false).unwrap();
+            runner.forward_logits(&[2], true).unwrap();
+        }
+        let snap = mtp.snapshot().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let draft = mtp.draft_mtp(3, 10, deadline).unwrap();
+        assert_eq!(draft.len(), 3);
+        assert_eq!(mtp.position(), 3);
+        let mut restored = mtp.spawn().unwrap();
+        restored.restore(&snap).unwrap();
+        assert_eq!(restored.draft_mtp(3, 10, deadline).unwrap(), draft);
+        assert_eq!(restored.draft_mtp(3, 1, deadline).unwrap().len(), 1);
+        let mut logits = Vec::new();
+        for runner in [&mut target, &mut mtp, &mut restored] {
+            // Commit a sequence regardless of what the draft proposed.
+            runner.forward_loop(&[3, 0], true).unwrap();
+            logits.push(
+                runner
+                    .state
+                    .logits
+                    .as_ref()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(logits[0], logits[1]);
+        assert_eq!(logits[1], logits[2]);
+        assert_eq!(
+            mtp.draft_mtp(2, 10, deadline).unwrap(),
+            restored.draft_mtp(2, 10, deadline).unwrap()
+        );
+    }
+
+    #[test]
+    fn compact_deltanet_updates_replay_every_prefix_exactly() {
+        let dev = Device::Cpu;
+        let initial = tiny_f32_mat(&dev, 4, 2).reshape((2, 2, 2)).unwrap();
+        let mut full = initial.clone();
+        let mut replayed = initial;
+        for i in 1..=4 {
+            let q = Tensor::from_slice(&[0.1 * i as f32, 0.2], 2, &dev).unwrap();
+            let k = Tensor::from_slice(&[0.3f32, 0.2 * i as f32], 2, &dev).unwrap();
+            let v = Tensor::from_slice(&[0.1f32, -0.5, 0.2, 0.4], 4, &dev).unwrap();
+            let g = Tensor::from_slice(&[-0.1f32, -0.5], 2, &dev).unwrap();
+            let b = Tensor::from_slice(&[0.2f32, 0.75], 2, &dev).unwrap();
+            let (next, _, update) =
+                deltanet_step_with_update(&full, &q, &k, &v, &g, &b, 1, 2, 2, 2).unwrap();
+            replayed = update.apply(&replayed).unwrap();
+            full = next;
+            assert_eq!(
+                full.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                replayed.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn device_mtp_verification_commits_only_the_matching_prefix() {
+        let weights = tiny_mtp_weights(&Device::Cpu);
+        for accepted in 0..=3 {
+            let mut eager = GpuRunner::new(weights.clone()).unwrap();
+            eager.enable_mtp(1, 3).unwrap();
+            eager.forward_loop(&[0, 1, 2, 1], true).unwrap();
+            let mut batch = eager.spawn().unwrap();
+            batch.batched_verify = true;
+            batch.restore(&eager.snapshot().unwrap()).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let draft = batch.draft_mtp(3, 3, deadline).unwrap();
+            assert_eq!(draft.len(), 3);
+            assert!(batch.begin_mtp_verification(3, &draft).unwrap());
+            eager.forward_loop(&[3], true).unwrap();
+            let compare = |batch: &GpuRunner, eager: &GpuRunner| {
+                assert_eq!(batch.position(), eager.position());
+                let a = batch
+                    .state
+                    .logits
+                    .as_ref()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                let b = eager
+                    .state
+                    .logits
+                    .as_ref()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                for (a, b) in a.into_iter().zip(b) {
+                    assert!((a - b).abs() < 0.006, "accepted={accepted}: {a} != {b}");
+                }
+            };
+            compare(&batch, &eager);
+            for &tok in draft.iter().take(accepted) {
+                batch.forward_logits(&[tok], true).unwrap();
+                eager.forward_loop(&[tok], true).unwrap();
+                compare(&batch, &eager);
+            }
+            // Exercise both mismatch entry points: rejection during decode,
+            // and rejection before a new draft (the usual generation loop).
+            let next = if accepted < draft.len() {
+                (draft[accepted] + 1) % 4
+            } else {
+                2
+            };
+            if accepted == 1 {
+                batch.draft_mtp(next, 2, deadline).unwrap();
+            }
+            batch.forward_logits(&[next], true).unwrap();
+            eager.forward_loop(&[next], true).unwrap();
+            assert!(batch.verification.is_none());
+            compare(&batch, &eager);
+            batch.forward_logits(&[0], true).unwrap();
+            eager.forward_loop(&[0], true).unwrap();
+            compare(&batch, &eager);
+        }
+    }
+
     fn tiny_forward_weights(
         dev: &Device,
         hidden: usize,
@@ -4057,6 +5741,633 @@ mod tests {
     fn cuda_packed_batched_prefill_matches_per_token() {
         if candle_core::utils::cuda_is_available() {
             check_packed_prefill(&Device::new_cuda(0).unwrap());
+        }
+    }
+
+    /// Force the same four inputs regardless of either sampler's choices.
+    /// A direct state retained at the chosen prefix inside that *same* packed
+    /// forward is the oracle; a separate eager pass would mix rounding
+    /// differences into the rollback check.
+    fn check_forced_mtp_prefixes(
+        r: &mut GpuRunner,
+        prompt: &[u32],
+        ids: [u32; 4],
+        replacement: u32,
+    ) {
+        assert!(!r.weights.all_dense());
+        assert!(r.weights.supports_packed_prefill());
+        assert!(r.mtp_layers > 0);
+        for accepted in 0..=3 {
+            let keep = accepted + 1; // includes the already committed first token
+            r.reset().unwrap();
+            // Deliberately keep the existing eager prompt path.
+            r.forward_loop(prompt, true).unwrap();
+            let start = r.position();
+            let mut conv_oracle: Vec<_> = r
+                .state
+                .linear
+                .iter()
+                .map(|(conv, pos, _)| (conv.to_vec2::<f32>().unwrap(), *pos))
+                .collect();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            // Compute the first draft KV row as normal; replace the sampled
+            // continuation with known proposals. Their KV rows must be repaired
+            // if accepted, exactly as with a real multi-token draft.
+            assert_eq!(r.draft_mtp(ids[0], 3, deadline).unwrap().len(), 3);
+            r.verification_oracle_prefix = Some(keep);
+            r.score_mtp_block(ids.to_vec(), GpuRunner::verification_tile(), true)
+                .unwrap();
+            r.verification_oracle_prefix = None;
+
+            let keep_kv = |runner: &GpuRunner| -> Vec<_> {
+                runner
+                    .state
+                    .full
+                    .iter()
+                    .take(runner.state.full.len() - runner.mtp_layers)
+                    .map(|(k, v)| {
+                        let rows = |x: &Tensor| {
+                            x.narrow(0, 0, start + keep)
+                                .unwrap()
+                                .to_vec2::<f16>()
+                                .unwrap()
+                        };
+                        (rows(k), rows(v))
+                    })
+                    .collect()
+            };
+            let expected_kv = keep_kv(r);
+            let scored = r.verification.as_ref().unwrap();
+            let expected_states: Vec<_> = scored
+                .linear
+                .iter()
+                .map(|layer| layer.oracle_state.clone().unwrap())
+                .collect();
+            for ((conv, slot), layer) in conv_oracle.iter_mut().zip(&scored.linear) {
+                let seq = layer.conv_sequence.to_vec2::<f32>().unwrap();
+                // Independent ring simulation: append each accepted new row
+                // to the original physical ring, rather than taking a window.
+                for row in &seq[conv.len()..conv.len() + keep] {
+                    conv[*slot].clone_from(row);
+                    *slot = (*slot + 1) % conv.len();
+                }
+            }
+            let expected_logits = scored.logits.clone();
+            let expected_hidden = scored.hidden.clone();
+            for (row, &token) in ids[..keep].iter().enumerate() {
+                if row != 0 {
+                    r.forward_logits(&[token], true).unwrap();
+                }
+                assert_eq!(r.position(), start + row + 1);
+                assert_eq!(
+                    r.state.logits.as_ref().unwrap().to_vec1::<f32>().unwrap(),
+                    expected_logits.get(row).unwrap().to_vec1::<f32>().unwrap()
+                );
+                assert_eq!(
+                    r.state
+                        .mtp_hidden
+                        .as_ref()
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap(),
+                    expected_hidden.get(row).unwrap().to_vec1::<f32>().unwrap()
+                );
+            }
+            if keep != ids.len() {
+                assert_ne!(ids[keep], replacement);
+                // Exercise the same mismatch dispatch as forward_logits, but
+                // inspect the exact state before feeding the replacement row.
+                assert!(!r.consume_verified_row(replacement).unwrap());
+            }
+            assert!(r.verification.is_none());
+            assert_eq!(r.position(), start + keep);
+            assert!(
+                keep_kv(r) == expected_kv,
+                "target KV changed at prefix {keep}"
+            );
+            for (layer, (((conv, slot, state), expected), (expected_conv, expected_slot))) in r
+                .state
+                .linear
+                .iter()
+                .zip(expected_states)
+                .zip(conv_oracle)
+                .enumerate()
+            {
+                assert_eq!(*slot, expected_slot, "layer {layer}, prefix {keep}");
+                assert_eq!(
+                    conv.to_vec2::<f32>().unwrap(),
+                    expected_conv,
+                    "layer {layer}, prefix {keep}"
+                );
+                let flat = |x: &Tensor| x.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                assert!(
+                    flat(state) == flat(&expected),
+                    "recurrent state differs at layer {layer}, prefix {keep}"
+                );
+            }
+            // Continue through the slots previously written by the rejected
+            // suffix and ensure the runner still produces finite logits.
+            r.forward_loop(&[replacement, ids[0], ids[1]], true)
+                .unwrap();
+            assert_eq!(r.position(), start + keep + 3);
+            assert!(r
+                .state
+                .logits
+                .as_ref()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .iter()
+                .all(|v| v.is_finite()));
+            eprintln!("[packed MTP parity] exact state after accepting {accepted}/3 proposals");
+        }
+    }
+
+    fn check_synthetic_packed_mtp(dev: &Device) {
+        let mut r = GpuRunner::new(with_tiny_mtp(tiny_packed_weights(dev, 16))).unwrap();
+        r.enable_mtp(1, 3).unwrap();
+        let prompt = [1, 2, 0, 3, 1];
+        check_forced_mtp_prefixes(&mut r, &prompt, [2, 1, 0, 3], 2);
+
+        // Same committed history, different rejected suffix. Keep both
+        // blocks four rows so this exercises causality, not GEMV/GEMM parity.
+        let mut continuations = Vec::new();
+        for block in [[2, 1, 0, 3], [2, 1, 3, 0]] {
+            r.reset().unwrap();
+            r.forward_loop(&prompt, true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            r.draft_mtp(block[0], 3, deadline).unwrap();
+            r.score_mtp_block(block.to_vec(), GpuRunner::verification_tile(), true)
+                .unwrap();
+            r.forward_logits(&[1], true).unwrap(); // accept the second row
+            r.forward_logits(&[2], true).unwrap(); // reject via normal dispatch
+            r.forward_logits(&[0], true).unwrap(); // overwrite another stale slot
+            continuations.push(r.state.logits.as_ref().unwrap().to_vec1::<f32>().unwrap());
+        }
+        assert_eq!(
+            continuations[0], continuations[1],
+            "rejected suffix affected continuation"
+        );
+    }
+
+    #[test]
+    fn packed_mtp_forced_prefix_parity_on_cpu_device() {
+        check_synthetic_packed_mtp(&Device::Cpu);
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_verify_tail_graph_replays_changed_hidden() {
+        let dev = Device::new_cuda(0).unwrap();
+        let mut weights = tiny_packed_weights(&dev, 16);
+        let w = Arc::get_mut(&mut weights).unwrap();
+        w.cfg.vocab_size = 128;
+        w.mats.remove("lm_head.weight").unwrap();
+        let packed = w.qhat.remove("layers.0.mlp.gate_proj").unwrap();
+        w.qhat.insert("lm_head.weight".into(), packed);
+        let mut r = GpuRunner::new(weights).unwrap();
+        let tile = Some(4);
+        let mut prev = None;
+        let mut retained = None;
+        for value in [0.25f32, -0.5, 0.125] {
+            let x = Tensor::full(value, (4, r.weights.cfg.hidden_size), &dev).unwrap();
+            let expected = r
+                .weights
+                .rms_norm_with(&x, &r.weights.norm1("norm.weight").unwrap())
+                .unwrap();
+            let expected_logits = r
+                .weights
+                .linear_batch_with_tile("lm_head.weight", &expected, tile)
+                .unwrap();
+            let (hidden, logits) = r
+                .score_verify_tail_graphed(&x, tile)
+                .expect("graph must handle the fixed shape");
+            assert_eq!(
+                hidden.to_vec2::<f32>().unwrap(),
+                expected.to_vec2::<f32>().unwrap()
+            );
+            let actual = logits.to_vec2::<f32>().unwrap();
+            assert_eq!(actual, expected_logits.to_vec2::<f32>().unwrap());
+            assert_ne!(prev.as_ref(), Some(&actual));
+            prev = Some(actual.clone());
+            if let Some((saved, values)) = retained.replace((logits, actual)) {
+                assert_eq!(
+                    saved.to_vec2::<f32>().unwrap(),
+                    values,
+                    "replay overwrote scored logits"
+                );
+            }
+        }
+        assert_eq!(r.verify_tail_graph.as_ref().unwrap().replays, 2);
+        let short = Tensor::zeros((3, r.weights.cfg.hidden_size), DType::F32, &dev).unwrap();
+        assert!(r.score_verify_tail_graphed(&short, tile).is_none());
+        assert_eq!(r.verify_tail_graph.as_ref().unwrap().replays, 2);
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_packed_mtp_forced_prefix_parity() {
+        check_synthetic_packed_mtp(&Device::new_cuda(0).unwrap());
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    fn check_target_graph_prefixes(
+        r: &mut GpuRunner,
+        prompt: &[u32],
+        ids: [u32; 4],
+        replacement: u32,
+    ) {
+        let mut reference = GpuRunner::new(r.weights.clone()).unwrap();
+        reference.enable_mtp(r.mtp_layers, 3).unwrap();
+        reference.verify_target_reference = true;
+        let tile = GpuRunner::verification_tile();
+        let flat = |x: &Tensor| x.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        for runner in [&mut *r, &mut reference] {
+            runner.reset().unwrap();
+            runner.forward_loop(prompt, true).unwrap();
+        }
+        for (step, accepted) in [0, 0, 1, 2, 3].into_iter().enumerate() {
+            let mut block = ids;
+            if step % 2 == 1 {
+                block.swap(2, 3);
+            }
+            for runner in [&mut *r, &mut reference] {
+                assert!(runner.verify_target_extent(4, tile).is_some());
+                runner
+                    .draft_mtp(ids[0], 3, Instant::now() + Duration::from_secs(30))
+                    .unwrap();
+                runner.score_mtp_block(block.to_vec(), tile, true).unwrap();
+            }
+            let scored = |runner: &GpuRunner| flat(&runner.verification.as_ref().unwrap().logits);
+            assert_eq!(
+                scored(r),
+                scored(&reference),
+                "target graph changed scored logits"
+            );
+            for runner in [&mut *r, &mut reference] {
+                for &token in &block[1..accepted + 1] {
+                    assert!(runner.consume_verified_row(token).unwrap());
+                }
+                assert!(!runner.consume_verified_row(replacement).unwrap());
+                runner.forward_logits(&[replacement], true).unwrap();
+            }
+            assert_eq!(r.position(), reference.position());
+            let kv_prefix = |x: &Tensor| {
+                x.narrow(0, 0, r.position())
+                    .unwrap()
+                    .to_vec2::<f16>()
+                    .unwrap()
+            };
+            for ((k, v), (expected_k, expected_v)) in r.state.full.iter().zip(&reference.state.full)
+            {
+                assert_eq!(kv_prefix(k), kv_prefix(expected_k));
+                assert_eq!(kv_prefix(v), kv_prefix(expected_v));
+            }
+            assert_eq!(
+                flat(r.state.logits.as_ref().unwrap()),
+                flat(reference.state.logits.as_ref().unwrap())
+            );
+            for ((conv, slot, state), (expected_conv, expected_slot, expected_state)) in
+                r.state.linear.iter().zip(&reference.state.linear)
+            {
+                assert_eq!(slot, expected_slot);
+                assert_eq!(flat(conv), flat(expected_conv));
+                assert_eq!(flat(state), flat(expected_state));
+            }
+        }
+        assert_eq!(
+            r.verify_target_graph
+                .as_ref()
+                .expect("target graph captured")
+                .replays,
+            4
+        );
+        let snapshot = r.snapshot().unwrap();
+        // Exercise server-style migration: restore (and destroy the graph)
+        // on a thread that has never bound the CUDA context.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    r.restore(&snapshot).unwrap();
+                    assert!(r.verify_target_graph.is_none());
+                    r.reset().unwrap();
+                })
+                .join()
+                .unwrap();
+        });
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_verify_target_graph_replays_forced_prefixes() {
+        if crate::fused::mtp_target_graph_mode() != 1 {
+            return;
+        }
+        let dev = Device::new_cuda(0).unwrap();
+        let mut runner = GpuRunner::new(with_tiny_mtp(tiny_packed_weights(&dev, 32))).unwrap();
+        runner.enable_mtp(1, 3).unwrap();
+        check_target_graph_prefixes(&mut runner, &[1, 2, 0], [2, 1, 0, 3], 2);
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    #[ignore = "requires EXLLAMA_TEST_PACKED_MTP_MODEL and a CUDA device with room for an oracle state"]
+    fn cuda_real_packed_mtp_forced_prefix_parity() {
+        let dir =
+            std::env::var("EXLLAMA_TEST_PACKED_MTP_MODEL").expect("set the checkpoint directory");
+        assert!(matches!(
+            crate::compute::init("gpu", 4),
+            crate::compute::Backend::Gpu
+        ));
+        let mut model = crate::model::load(
+            &dir,
+            128,
+            4,
+            "packed",
+            crate::model::GpuWeightMode::Packed,
+            Some(3),
+            crate::vision::Mode::Off,
+        )
+        .unwrap();
+        let tokenizer =
+            crate::tokenizer::Tokenizer::load(&format!("{dir}/tokenizer.json")).unwrap();
+        let prompt = tokenizer.encode("Write a fantasy story about a clockmaker who discovers that one of her clocks is counting backward.\nThe workshop was silent.").unwrap();
+        // Force a real checkpoint's token IDs, independent of any eager or
+        // packed greedy choice. The alternate must not match any proposal.
+        let ids = tokenizer
+            .encode("The dust motes danced through the workshop in the moonlight.")
+            .unwrap();
+        let ids: [u32; 4] = ids[..4].try_into().unwrap();
+        let replacement = tokenizer.encode(" rain").unwrap()[0];
+        assert!(!ids[1..].contains(&replacement));
+        let qwen = (&mut *model.decoder as &mut dyn std::any::Any)
+            .downcast_mut::<crate::model::qwen35::Qwen35>()
+            .unwrap();
+        let runner = qwen.cuda_runner_for_test();
+        check_forced_mtp_prefixes(runner, &prompt, ids, replacement);
+        if crate::fused::mtp_verify_graph_enabled() {
+            let graph = runner
+                .verify_tail_graph
+                .as_ref()
+                .expect("verification tail graph");
+            assert_eq!(graph.replays, 3);
+            let mut other_tail = ids;
+            other_tail.swap(2, 3);
+            let mut continuations = Vec::new();
+            // Shift the absolute position from the capture's position too.
+            let prompt = &prompt[..prompt.len() - 1];
+            for block in [ids, other_tail] {
+                runner.reset().unwrap();
+                runner.forward_loop(prompt, true).unwrap();
+                runner
+                    .draft_mtp(block[0], 3, Instant::now() + Duration::from_secs(30))
+                    .unwrap();
+                runner
+                    .score_mtp_block(block.to_vec(), GpuRunner::verification_tile(), true)
+                    .unwrap();
+                runner.forward_logits(&[block[1]], true).unwrap();
+                runner.forward_logits(&[replacement], true).unwrap();
+                continuations.push(
+                    runner
+                        .state
+                        .logits
+                        .as_ref()
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap(),
+                );
+            }
+            assert_eq!(
+                continuations[0], continuations[1],
+                "graph replay leaked a rejected token"
+            );
+            assert_eq!(runner.verify_tail_graph.as_ref().unwrap().replays, 5);
+        }
+        if crate::fused::mtp_target_graph_mode() == 1
+            && runner
+                .verify_target_extent(4, GpuRunner::verification_tile())
+                .is_some()
+        {
+            check_target_graph_prefixes(runner, &prompt, ids, replacement);
+        }
+    }
+
+    /// Localize the real 27B near-tie without conflating it with a different
+    /// sampled prefix. Force the first rejection and the same replacement,
+    /// then compare the states that predict the third output token.
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    #[ignore = "requires the 27B EXL3 checkpoint in EXLLAMA_TEST_PACKED_MTP_MODEL"]
+    fn cuda_real_packed_mtp_near_tie_trace() {
+        use crate::chat::{ChatFormat, Message};
+        let dir =
+            std::env::var("EXLLAMA_TEST_PACKED_MTP_MODEL").expect("set the checkpoint directory");
+        assert!(matches!(
+            crate::compute::init("gpu", 4),
+            crate::compute::Backend::Gpu
+        ));
+        let mut model = crate::model::load(
+            &dir,
+            128,
+            4,
+            "packed",
+            crate::model::GpuWeightMode::Packed,
+            Some(3),
+            crate::vision::Mode::Off,
+        )
+        .unwrap();
+        let tokenizer =
+            crate::tokenizer::Tokenizer::load(&format!("{dir}/tokenizer.json")).unwrap();
+        let prompt = ChatFormat::Qwen35.render(vec![Message {
+            role: "user".into(),
+            content: "Write a 500-word fantasy story about a clockmaker who discovers that one of her clocks is counting backward. Start directly with the story.".into(),
+            ..Default::default()
+        }], None, false);
+        let prompt = tokenizer.encode(&prompt).unwrap();
+        assert_eq!(prompt.len(), 42, "unexpected trace prompt tokenization");
+        assert_eq!(tokenizer.encode("The dust").unwrap(), [760, 15333]);
+        let r = (&mut *model.decoder as &mut dyn std::any::Any)
+            .downcast_mut::<crate::model::qwen35::Qwen35>()
+            .unwrap()
+            .cuda_runner_for_test();
+        let capture = |r: &mut GpuRunner, run: &dyn Fn(&mut GpuRunner)| {
+            r.layer_trace = Some(Vec::new());
+            run(r);
+            let trace: Vec<_> = r
+                .layer_trace
+                .take()
+                .unwrap()
+                .into_iter()
+                .map(|(label, x)| {
+                    (
+                        label,
+                        x.to_dtype(DType::F32).unwrap().to_vec1::<f32>().unwrap(),
+                    )
+                })
+                .collect();
+            let logits = r.state.logits.as_ref().unwrap().to_vec1::<f32>().unwrap();
+            let guess = crate::engine::argmax(&logits);
+            (trace, [logits[3724], logits[303]], guess)
+        };
+        let eager_first = |r: &mut GpuRunner| r.forward_logits(&[760], true).unwrap();
+        let eager_second = |r: &mut GpuRunner| r.forward_logits(&[15333], true).unwrap();
+        for dtype in [DType::F16, DType::F32] {
+            r.activation_dtype = dtype;
+            r.reset().unwrap();
+            r.forward_loop(&prompt, true).unwrap();
+            let reference = [capture(r, &eager_first), capture(r, &eager_second)];
+            for tile in [4, 5] {
+                r.reset().unwrap();
+                r.forward_loop(&prompt, true).unwrap();
+                r.draft_mtp(760, 3, Instant::now() + Duration::from_secs(30))
+                    .unwrap();
+                let batch_first = |r: &mut GpuRunner| {
+                    r.score_mtp_block(vec![760, 8598, 303, 279], Some(tile), true)
+                        .unwrap();
+                };
+                let batch = [capture(r, &batch_first), capture(r, &eager_second)];
+                assert!(r.verification.is_none());
+                for (step, ((ref_trace, ref_pair, ref_guess), (trace, pair, guess))) in
+                    reference.iter().zip(&batch).enumerate()
+                {
+                    assert_eq!(ref_trace.len(), trace.len());
+                    eprintln!("[near tie] eager={dtype:?} tile={tile} after_token={} eager_pair={ref_pair:?} batch_pair={pair:?} eager_argmax={ref_guess} batch_argmax={guess}", step + 1);
+                    for (i, ((label, expected), (name, actual))) in
+                        ref_trace.iter().zip(trace).enumerate()
+                    {
+                        assert_eq!(label, name);
+                        assert_eq!(expected.len(), actual.len());
+                        let (mut max, mut sq, mut norm, mut fp16_diff) = (0f32, 0f64, 0f64, 0usize);
+                        for (&a, &b) in expected.iter().zip(actual) {
+                            assert!(a.is_finite() && b.is_finite());
+                            max = max.max((a - b).abs());
+                            sq += (f64::from(a) - f64::from(b)).powi(2);
+                            norm += f64::from(a).powi(2);
+                            fp16_diff += usize::from(
+                                f16::from_f32(a).to_bits() != f16::from_f32(b).to_bits(),
+                            );
+                        }
+                        let relative = (sq / norm.max(f64::MIN_POSITIVE)).sqrt();
+                        eprintln!("[layer diff] eager={dtype:?} tile={tile} step={step} milestone={i} {label}: max_abs={max:.5e} relative_rms={relative:.5e} fp16_diff={fp16_diff}/{}", expected.len());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Same actual-weight, shape-weighted protocol as the upstream Python
+    /// harness. CUDA events include work between launches, not checkpoint load.
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    #[ignore = "requires EXLLAMA_TEST_PACKED_MTP_MODEL and a CUDA device"]
+    fn cuda_bench_packed_projection_rows() {
+        use candle_core::cuda_backend::cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT;
+        let dir =
+            std::env::var("EXLLAMA_TEST_PACKED_MTP_MODEL").expect("set the checkpoint directory");
+        assert!(matches!(
+            crate::compute::init("gpu", 4),
+            crate::compute::Backend::Gpu
+        ));
+        let mut model = crate::model::load(
+            &dir,
+            128,
+            4,
+            "packed",
+            crate::model::GpuWeightMode::Packed,
+            None,
+            crate::vision::Mode::Off,
+        )
+        .unwrap();
+        let runner = (&mut *model.decoder as &mut dyn std::any::Any)
+            .downcast_mut::<crate::model::qwen35::Qwen35>()
+            .unwrap()
+            .cuda_runner_for_test();
+        let w = &runner.weights;
+        let Device::Cuda(device) = &w.device else {
+            panic!("CUDA model required")
+        };
+        let stream = device.cuda_stream();
+        let mut groups = std::collections::BTreeMap::<_, Vec<&str>>::new();
+        for (name, q) in &w.qhat {
+            let QuantWeight::Packed {
+                layout, codebook, ..
+            } = q
+            else {
+                continue;
+            };
+            if name == "lm_head"
+                || name.starts_with("model.language_model.layers.")
+                || name.starts_with("model.layers.")
+            {
+                groups
+                    .entry((layout.k, layout.n, layout.words_per_tile, codebook.id()))
+                    .or_default()
+                    .push(name);
+            }
+        }
+        assert!(!groups.is_empty(), "no packed text projections");
+        let mut totals = [[0.0f64; 7]; 4];
+        let mut linears = 0;
+        let tiles = [None, Some(1), Some(2), Some(3), Some(4), Some(6)];
+        for ((k, n, words, cb), mut names) in groups {
+            names.sort_unstable();
+            // Rotate the same evenly spaced checkpoint tensors (up to a
+            // 128 MiB working set) as the upstream wheel microbenchmark.
+            let weight_bytes = (k / 16) * (n / 16) * words * 2;
+            let count = names
+                .len()
+                .min((128usize * 1024 * 1024).div_ceil(weight_bytes));
+            let selected: Vec<_> = (0..count).map(|i| names[i * names.len() / count]).collect();
+            let x = Tensor::randn(0f32, 1f32, (4, k), &w.device).unwrap();
+            let rows: Vec<_> = (0..4).map(|i| x.get(i).unwrap().copy().unwrap()).collect();
+            for (row_index, total) in totals.iter_mut().enumerate() {
+                let m = row_index + 1;
+                let batch = x.narrow(0, 0, m).unwrap();
+                let run = |leg: usize, i: usize| {
+                    let name = selected[i % count];
+                    if leg == 0 {
+                        for row in &rows[..m] {
+                            w.linear(name, row).unwrap();
+                        }
+                    } else {
+                        w.linear_batch_with_tile(name, &batch, tiles[leg - 1])
+                            .unwrap();
+                    }
+                };
+                for i in 0..count.max(8) {
+                    for leg in 0..total.len() {
+                        run(leg, i);
+                    }
+                }
+                stream.synchronize().unwrap();
+                let steps = 48usize.div_ceil(count) * count;
+                let mut timings: [Vec<f64>; 7] = std::array::from_fn(|_| Vec::new());
+                for rep in 0..timings.len() {
+                    for delta in 0..timings.len() {
+                        let leg = (rep + delta) % timings.len();
+                        let start = stream.record_event(Some(CU_EVENT_DEFAULT)).unwrap();
+                        for i in 0..steps {
+                            run(leg, i);
+                        }
+                        let end = stream.record_event(Some(CU_EVENT_DEFAULT)).unwrap();
+                        let us = f64::from(start.elapsed_ms(&end).unwrap()) * 1000.0 / steps as f64;
+                        timings[leg].push(us);
+                    }
+                }
+                let medians = timings.map(|mut times| {
+                    times.sort_by(f64::total_cmp);
+                    times[3]
+                });
+                for (sum, us) in total.iter_mut().zip(medians) {
+                    *sum += us * names.len() as f64 / 1000.0;
+                }
+                let [eager, s5, s1, s2, s3, s4, gemv] = medians;
+                eprintln!("[packed rows] {k}x{n} {}bpw cb={cb} rows={m} count={} cycled={count} eager={eager:.3}us s5={s5:.3}us s1={s1:.3}us s2={s2:.3}us s3={s3:.3}us s4={s4:.3}us gemv={gemv:.3}us", words as f64 / 16.0, names.len());
+            }
+            linears += names.len();
+        }
+        for (i, [eager, s5, s1, s2, s3, s4, gemv]) in totals.into_iter().enumerate() {
+            eprintln!("[packed rows] weighted {linears} linears rows={}: eager={eager:.3}ms s5={s5:.3}ms s1={s1:.3}ms s2={s2:.3}ms s3={s3:.3}ms s4={s4:.3}ms gemv={gemv:.3}ms", i + 1);
         }
     }
 
@@ -5067,6 +7378,112 @@ mod tests {
 mod graph_capture_tests {
     use super::*;
     use candle_core::cuda_backend::cudarc::driver::sys;
+
+    #[test]
+    fn cuda_verify_addressing_replays_at_changed_positions() {
+        let dev = Device::new_cuda(0).unwrap();
+        let Device::Cuda(cuda) = &dev else {
+            unreachable!()
+        };
+        let stream = cuda.cuda_stream();
+        let _lock = GRAPH_CAPTURE_LOCK.lock().unwrap();
+        let _htod = cuda.enable_cuda_graph_htod_cache();
+        let extent = verification_attention_extent(7, 64);
+        assert_eq!(extent, verification_attention_extent(16, 64));
+        assert_eq!(verification_attention_extent(33, 39), 39);
+        let cache_positions = Tensor::arange(0u32, extent as u32, &dev).unwrap();
+        let positions = Tensor::zeros(4, DType::U32, &dev).unwrap();
+        let kv_idx = Tensor::zeros((4, 2), DType::U32, &dev).unwrap();
+        let ring_read = Tensor::zeros(2, DType::U32, &dev).unwrap();
+        let ring_write = Tensor::zeros((2, 2), DType::U32, &dev).unwrap();
+        let cache = Tensor::zeros((extent, 2), DType::F16, &dev).unwrap();
+        let kv = Tensor::ones((4, 2), DType::F16, &dev).unwrap();
+        let conv = Tensor::zeros((2, 2), DType::F32, &dev).unwrap();
+        let conv_before = Tensor::new(&[[1f32, 2.], [3., 4.]], &dev).unwrap();
+        let conv_after = Tensor::new(&[[5f32, 6.], [7., 8.]], &dev).unwrap();
+        let forward = |keep: &mut Vec<Tensor>| {
+            let mask = verification_mask(&positions, &cache_positions, keep).unwrap();
+            cache.scatter_set(&kv_idx, &kv, 0).unwrap();
+            let prior = conv.index_select(&ring_read, 0).unwrap();
+            conv.scatter_set(&ring_write, &conv_after, 0).unwrap();
+            (mask, prior)
+        };
+        // Preload Candle modules; only test buffers are written by warmup.
+        drop(forward(&mut Vec::new()));
+        unsafe { stream.context().disable_event_tracking() };
+        stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)
+            .unwrap();
+        let mut keep = Vec::new();
+        let (mask, prior) = forward(&mut keep);
+        let graph = stream
+            .end_capture(
+                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+            )
+            .unwrap()
+            .unwrap();
+        unsafe { stream.context().enable_event_tracking() };
+        for (start, slot) in [(3u32, 1u32), (12, 0)] {
+            let ids = Tensor::arange(start, start + 4, &dev).unwrap();
+            positions.inplace_op2(&ids, &CopyVerifyInput).unwrap();
+            kv_idx
+                .inplace_op2(
+                    &ids.reshape((4, 1)).unwrap().repeat((1, 2)).unwrap(),
+                    &CopyVerifyInput,
+                )
+                .unwrap();
+            let ring = Tensor::new(&[slot, 1 - slot], &dev).unwrap();
+            ring_read.inplace_op2(&ring, &CopyVerifyInput).unwrap();
+            ring_write
+                .inplace_op2(
+                    &ring.reshape((2, 1)).unwrap().repeat((1, 2)).unwrap(),
+                    &CopyVerifyInput,
+                )
+                .unwrap();
+            conv.inplace_op2(&conv_before, &CopyVerifyInput).unwrap();
+            cache.const_set(Scalar::F16(f16::ZERO)).unwrap();
+            graph.launch().unwrap();
+            let got = mask.reshape((4, extent)).unwrap().to_vec2::<f32>().unwrap();
+            for (row, entries) in got.iter().enumerate() {
+                for (i, &v) in entries.iter().enumerate() {
+                    assert_eq!(
+                        v,
+                        if i <= start as usize + row {
+                            0.0
+                        } else {
+                            f32::NEG_INFINITY
+                        }
+                    );
+                }
+            }
+            let written = cache.to_vec2::<f16>().unwrap();
+            for (i, row) in written.iter().enumerate() {
+                assert_eq!(
+                    row,
+                    &vec![
+                        if (start as usize..start as usize + 4).contains(&i) {
+                            f16::ONE
+                        } else {
+                            f16::ZERO
+                        };
+                        2
+                    ]
+                );
+            }
+            let order =
+                |a: &[Vec<f32>]| vec![a[slot as usize].clone(), a[(1 - slot) as usize].clone()];
+            assert_eq!(
+                prior.to_vec2::<f32>().unwrap(),
+                order(&[vec![1., 2.], vec![3., 4.]])
+            );
+            assert_eq!(
+                conv.to_vec2::<f32>().unwrap(),
+                order(&[vec![5., 6.], vec![7., 8.]])
+            );
+        }
+        drop(graph);
+        drop(keep);
+    }
 
     #[test]
     fn cuda_packed_gemm_graph_replays_with_changed_input() {

@@ -84,4 +84,28 @@ Final: `x = RMSNorm(x)`; `logits = lm_head(x)`.
 - `g = -exp(A_log) * softplus(a + dt_bias)`; `beta = sigmoid(b)`.
 - State `S` shape `(value_heads, key_dim, value_dim)` = `(32, 128, 128)` in this example, zero-init. Per token: `S *= exp(g)`; `mem = Sᵀ @ k̂`; `S += k̂ ⊗ ((v - mem)*beta)`; `o = Sᵀ @ q̂` (uses UPDATED state).
 - Output: `RMSNormGated(o, z, norm.weight)` = `norm(o) * w * silu(z)` (weight init ones), then `out_proj: 4096→4096`.
-- MTP tensors skipped.
+
+## Vision tower
+
+`--vision` loads `model.visual.*` independently of the text weights. The
+checkpoint must provide a vision configuration and matching tokenizer marker
+IDs. Image preprocessing reads `preprocessor_config.json` when present.
+Merged vision embeddings replace image pad tokens; the text decoder uses
+separate temporal, height, and width rotary coordinates for image rows.
+
+### Multi-token prediction (MTP)
+
+`--mtp` requires a positive `mtp_num_hidden_layers` in the text config and
+`mtp.*` weights in the checkpoint or its `mtp.safetensors` sidecar. Dedicated
+MTP embeddings are not supported. The draft head normalizes and combines
+an accepted token's shared embedding with the preceding target hidden state
+through `mtp.fc`, applies the draft layers, then uses the shared language
+model head. Without `--mtp`, the draft weights are not loaded.
+
+For eligible CUDA packed models, explicit `--mtp` defaults to guarded batched
+verification and target graphs. Set `EXLLAMA_MTP_PACKED_VERIFY=0` for eager
+verification or `EXLLAMA_MTP_VERIFY_TARGET_GRAPH=0` for ungraphed packed
+verification. The memory guard and adaptive draft policy stay on; the original
+EXL3 weights are not requantized. See the
+[architecture guide](architecture.md#architecture-dispatch-and-weight-loading)
+for eligibility, runtime buffers and fallback rules.

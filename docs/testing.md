@@ -78,6 +78,95 @@ EXLLAMA_CHAT_TEMPLATE_FIXTURES="$root" cargo test --locked --features hf-chat-te
   real_chat_template_parity -- --ignored --nocapture
 ```
 
+### Vision and MTP regression tests
+
+```sh
+cargo test --locked vision_cpu_encodes_images_and_matches_split_qkv
+cargo test --locked --features gpu vision_device_encoder_matches_cpu
+cargo test --locked --features gpu vision_packed_batch_matches_folded_cpu_reference
+cargo test --locked mtp_restores_draft_cache_and_limits_proposals
+cargo test --locked --features gpu device_mtp_preserves_target_logits_and_restores_draft_state
+cargo test --locked --features gpu device_mtp_verification_commits_only_the_matching_prefix
+cargo test --locked --features gpu compact_deltanet_updates_replay_every_prefix_exactly
+```
+
+These synthetic tests need no checkpoint or physical GPU. For a real-model
+vision smoke test, follow the [image chat example](../README.md#still-image-input)
+with a multimodal checkpoint and verify that the server returns a completion.
+For MTP, compare the same checkpoint with and without `--mtp` separately on
+CPU and on a real CUDA or Metal device, using identical prompts, seeds and
+sampling settings within each backend. Check target output parity
+before comparing decode throughput; proposals accepted is not a speed metric.
+For dense GPU text, add a third leg with `--mtp` and
+`EXLLAMA_MTP_BATCHED_VERIFY=1`. Repeat with `EXLLAMA_MTP_ADAPTIVE=0` to
+compare adaptive and fixed batches without changing the configured draft
+limit. `EXLLAMA_DEBUG=1` reports accepted proposals, target batches, and
+cooldown steps; use the same logging settings in each measured leg. Include
+both a high-acceptance prompt and a low-acceptance prompt.
+For phase attribution, run separately with `EXLLAMA_MTP_PROFILE=1` and an
+explicit `--draft-tokens 3`. The server logs per-completion call counts and
+synchronized GPU wall times for the proposal layers, vocabulary projection,
+argmax/readback, verification, and draft cache updates. These measurements
+include launch and synchronization overhead; disable profiling for throughput
+comparisons.
+
+#### Packed MTP rollback on CUDA
+
+```sh
+cargo test --release --locked --features gpu-cuda cuda_packed_mtp_forced_prefix_parity \
+  -- --test-threads=1
+EXLLAMA_TEST_PACKED_MTP_MODEL=/path/to/packed-checkpoint \
+  cargo test --release --locked --features gpu-cuda cuda_real_packed_mtp_forced_prefix_parity \
+  -- --ignored --nocapture --test-threads=1
+```
+
+In PowerShell, set `$env:EXLLAMA_TEST_PACKED_MTP_MODEL` before running the
+second command. The real checkpoint needs MTP weights, a tokenizer, supported
+packed layouts, and enough VRAM for an extra test-only recurrence snapshot.
+The test uses eager prefill and forces a four-row block with zero, one, two,
+and three accepted proposals. It checks KV, DeltaNet, and the next-logits
+row against the same batch so an eager-vs-batched rounding difference cannot
+mask or mimic a rollback defect. This does not enable packed verification in
+the server, or promise matching greedy text across kernel paths.
+
+For a serving smoke test use `--mtp --gpu-weight-mode packed
+--instances 1 --draft-tokens 3`; packed verification and target graphs are
+on by default. Set `EXLLAMA_MTP_VERIFY_TARGET_GRAPH=reference` for an
+uncaptured packed comparison. For an eager MTP control, set
+`EXLLAMA_MTP_PACKED_VERIFY=0` and use the same eager prompt prefill. Dense-F16
+batching remains a separate opt-in (`EXLLAMA_MTP_BATCHED_VERIFY=1`). Check
+`[mtp-memory]` for admission or eager fallback and `[mtp]` (with
+`EXLLAMA_DEBUG=1`) for target batch counts. Run one checkpoint with ample
+VRAM and one that exhausts the local budget; an unknown budget must also
+defer. Confirm graph capture with `EXLLAMA_CUDA_GRAPH=0` so eager decoding
+is not confused with target verification graphs.
+
+### Compare upstream packed CUDA projections
+
+Use an isolated Python environment with an [ExLlamaV3 wheel](https://github.com/turboderp-org/exllamav3/releases/tag/v1.7.1)
+that matches the installed PyTorch and CUDA versions, plus `safetensors`:
+
+```sh
+python tests/bench_exl3_upstream_rows.py /path/to/packed-checkpoint --json upstream.json
+EXL3_INT8_GEMV=0 EXL3_GEMV=2 \
+  python tests/bench_exl3_upstream_rows.py /path/to/packed-checkpoint --json upstream-gemv.json
+
+EXLLAMA_TEST_PACKED_MTP_MODEL=/path/to/packed-checkpoint \
+  cargo test --release --locked --features gpu-cuda cuda_bench_packed_projection_rows \
+  -- --ignored --nocapture --test-threads=1
+```
+
+On Windows, set the corresponding PowerShell environment variables. The
+microbenchmarks group text projections (including `lm_head`) by packed shape
+and cycle actual tensors to reduce hot-cache bias. They time four eager rows
+and one four-row pass with CUDA events, then weight each shape's median by
+its frequency. The upstream script also measures the fastest sampled forced
+GEMM shape at the default grid and checks FP32 output differences against
+four eager rows. The Rust benchmark includes its Candle projection wrappers
+and FP16 activation conversion; the upstream wheel takes prepared FP16
+inputs. These are isolated projection comparisons, not end-to-end decode or
+an oracle for greedy text parity.
+
 ## Real-model benchmarks
 
 For a CPU throughput check, run the ignored Rust benchmark with the profile
@@ -157,6 +246,36 @@ isolate prefill, rather than measuring the combined server defaults:
 
 The 27B does not fit the folded FP16 weight mode on a 16 GiB GPU. FP16
 **activations** in the packed harness do not expand those weights.
+
+### Eager vs. packed MTP on Windows
+
+Use [`tests/bench_packed_mtp.ps1`](../tests/bench_packed_mtp.ps1) with a
+CUDA build and a checkpoint with MTP tensors. Run each mode in a fresh
+server process, e.g.:
+
+```powershell
+.\tests\bench_packed_mtp.ps1 -Model D:\models\qwen3.5_9B_mtp -Server .\target\release\exllama-server.exe -Mode eager -Prompt story
+.\tests\bench_packed_mtp.ps1 -Model D:\models\qwen3.5_9B_mtp -Server .\target\release\exllama-server.exe -Mode packed -Prompt story
+```
+
+Repeat with `-Prompt counting` and optionally `-Mode graph`. `-FixedDraft`
+disables packed verification's adaptive cooldown for a control. The script
+prints response hashes and retains responses, server logs, and 50 ms
+board-free VRAM samples.
+Check `[mtp-memory]` and target batch counts: a matching result after denied
+admission tests fallback, not batched numerical parity.
+
+### Packed MTP graph memory
+
+On a single-instance CUDA test server, run the same request with
+`EXLLAMA_MTP_VERIFY_TARGET_GRAPH=reference` and `=1`. Keep the packed MTP
+flags and tile selection the same. Add `EXLLAMA_MTP_GRAPH_MEMORY_PROFILE=1`
+to log graph and default-pool used/reserved MiB (`current/high`) and driver
+headroom before each eligible block, at capture, and after launch. This
+mode synchronizes the stream and resets device/pool-wide high-water marks;
+run it on an idle test GPU and turn it off for decode throughput comparisons.
+WDDM process budget, CUDA allocator counters, and board-wide free VRAM
+measure different things; report them separately.
 
 ### Reporting results
 

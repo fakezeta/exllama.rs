@@ -390,11 +390,6 @@ impl Qwen35 {
         };
         validate_model_config(&config)?;
 
-        #[cfg(feature = "gpu")]
-        if draft_tokens.is_some() && crate::compute::backend() == crate::compute::Backend::Gpu {
-            return Err("MTP requires a CPU backend (--compute blas or scalar)".into());
-        }
-
         let mtp_layers = cfg_num(tc, "mtp_num_hidden_layers", 0)?;
         let mtp_dedicated_embeddings = tc
             .get("mtp_use_dedicated_embeddings")
@@ -525,7 +520,11 @@ impl Qwen35 {
                 return Err("MTP with dedicated embeddings is unsupported".into());
             }
             instance.enable_mtp(mtp_layers, tokens)?;
-            eprintln!("[init] MTP enabled (up to {tokens} draft tokens)");
+            #[cfg(feature = "gpu")]
+            let placement = if instance.gpu.is_some() { "GPU" } else { "CPU" };
+            #[cfg(not(feature = "gpu"))]
+            let placement = "CPU";
+            eprintln!("[init] MTP enabled on {placement} (up to {tokens} draft tokens)");
         }
         let cfg = &instance.core.config;
         Ok(LoadedModel {
@@ -1449,6 +1448,15 @@ impl Qwen35 {
         let q = cfg.num_attention_heads * cfg.head_dim;
         let kv = cfg.num_key_value_heads * cfg.head_dim;
         let check_norm = |name: &str, width| {
+            #[cfg(feature = "gpu")]
+            let gpu = self.gpu.as_ref();
+            #[cfg(feature = "gpu")]
+            if let Some(gpu) = gpu {
+                if gpu.mtp_norm_width(name)? == width {
+                    return Ok(());
+                }
+                return Err(format!("invalid MTP norm width for {name}"));
+            }
             if self.vec(name)?.len() != width {
                 return Err(format!("invalid MTP norm width for {name}"));
             }
@@ -1459,6 +1467,11 @@ impl Qwen35 {
                 .w(name)
                 .map(|w| (w.cols, w.rows))
                 .or_else(|| self.ql(name).map(|w| (w.in_features(), w.out_features())));
+            #[cfg(feature = "gpu")]
+            let shape = self
+                .gpu
+                .as_ref()
+                .map_or(shape, |gpu| gpu.mtp_linear_shape(name));
             match shape {
                 Some((i, o)) if i == input && o > 0 && output.is_none_or(|n| o == n) => Ok(o),
                 _ => Err(format!("missing or invalid MTP projection {name}")),
@@ -1493,6 +1506,14 @@ impl Qwen35 {
             let mid = check_linear(&format!("{base}.mlp.gate_proj"), hidden, None)?;
             check_linear(&format!("{base}.mlp.up_proj"), hidden, Some(mid))?;
             check_linear(&format!("{base}.mlp.down_proj"), mid, Some(hidden))?;
+        }
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = &mut self.gpu {
+            gpu.enable_mtp(layers, draft_tokens)?;
+            Arc::get_mut(&mut self.core)
+                .expect("enable MTP before spawning instances")
+                .mtp_layers = layers;
+            return Ok(());
         }
         let core = Arc::get_mut(&mut self.core).expect("enable MTP before spawning instances");
         core.mtp_layers = layers;
@@ -1554,6 +1575,10 @@ impl Qwen35 {
         remaining: usize,
         deadline: std::time::Instant,
     ) -> Result<std::collections::VecDeque<u32>, String> {
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = &mut self.gpu {
+            return gpu.draft_mtp(token, remaining, deadline);
+        }
         let mut draft = std::collections::VecDeque::new();
         let count = self
             .core
@@ -1871,6 +1896,11 @@ impl Qwen35 {
         Ok(())
     }
 
+    #[cfg(all(test, feature = "gpu-cuda"))]
+    pub(crate) fn cuda_runner_for_test(&mut self) -> &mut GpuRunner {
+        self.gpu.as_mut().expect("test requires CUDA decoder")
+    }
+
     /// Finish queued device prefill before recording its time. No logits or
     /// cache tensors are copied to the host.
     pub(crate) fn synchronize_device(&self) -> Result<(), String> {
@@ -1967,6 +1997,48 @@ impl Decoder for Qwen35 {
         deadline: Option<std::time::Instant>,
     ) -> Result<Vec<u32>, String> {
         Qwen35::prepare_visual_prompt(self, sections, images, markers, deadline)
+    }
+
+    #[cfg(feature = "gpu")]
+    fn begin_mtp_verification(
+        &mut self,
+        token: u32,
+        proposals: &std::collections::VecDeque<u32>,
+    ) -> Result<bool, String> {
+        let Some(gpu) = &mut self.gpu else {
+            return Ok(false);
+        };
+        let started = gpu.begin_mtp_verification(token, proposals)?;
+        self.position = gpu.position();
+        Ok(started)
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    fn disable_packed_mtp_for_concurrency(&mut self) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.disable_packed_mtp_for_concurrency();
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    fn adaptive_mtp_limit(&self) -> Option<usize> {
+        self.gpu.as_ref()?.adaptive_mtp_limit()
+    }
+
+    #[cfg(feature = "gpu")]
+    fn begin_mtp_profile(&mut self) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.begin_mtp_profile();
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    fn finish_mtp_verification(&mut self) -> Result<(), String> {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.discard_unverified_suffix()?;
+            gpu.report_mtp_profile();
+        }
+        Ok(())
     }
 
     fn draft_mtp(

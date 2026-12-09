@@ -4,18 +4,24 @@ This is the source of truth for open priorities and acceptance criteria.
 For implementation details, see the [architecture guide](docs/architecture.md);
 for the historical checklist, see the [archive](docs/archive/todo.md).
 
-> **Status (v0.11.1):** Official builds enable Hugging Face tokenization and
-> checkpoint chat templates. Native decoder dispatch is extensible, but only
-> dense Qwen3.5 text inference is supported. CPU F32 prefill batches projections;
-> the server batches decode by default with multiple instances on supported
-> backends. CUDA packed prefill and eager FP16 remain the defaults; graph
-> replay is experimental.
+> **Status (v0.13.0):** Dense Qwen3.5 supports still-image chat and GPU-first
+> MTP with CPU fallback. Eligible explicit CUDA `--mtp` runs default to guarded
+> packed verification and target graphs, with eager verification opt-out.
+> Official builds retain Hugging Face tokenization and checkpoint
+> chat templates. Text-only CPU F32 prefill batches projections when eligible;
+> supported backends batch decode by default with multiple instances. CUDA
+> packed prefill and eager FP16 remain the defaults for eligible text paths;
+> graph replay is experimental.
 
 ## Current state
 
-- Branch `main`, release version `0.11.1`.
-- Tests: `cargo test` **141 passed / 12 ignored**;
-  `cargo test --features gpu` **179 passed / 12 ignored**. The 0c CUDA A/B
+- Branch `main`, release version `0.13.0`.
+- Default-feature validation: **148 passed / 12 ignored**; `gpu` (Candle CPU
+  device): **195 / 12**; both HF features: **154 / 14**. Serial CUDA tests:
+  **24 passed / 3 ignored**, including real-9B target-graph rollback. The
+  v0.13.0 CI and release build status are recorded on the tag after publication.
+  Building CUDA archives does not exercise a real device.
+- Earlier CUDA measurements: the 0c CUDA A/B
   passed on both 2B checkpoints and the packed 27B. The serial `cuda_` suite
   passed **15/15** on the RTX 5060 Ti (14 device tests and the decode-policy
   test), including both 0c parity tests. The v0.11.0 Windows release build
@@ -42,10 +48,11 @@ for the historical checklist, see the [archive](docs/archive/todo.md).
 
 ## Open priorities
 
-Execution order: **1 → 2 → 3**. See the [contributor guide](AGENTS.md) for
-project constraints.
+Execution order: **1 → 2 → 3**. Priority 1 still includes the cross-request
+validation gaps below; its packed MTP verification and graph work is complete
+for v0.13.0. See the [contributor guide](AGENTS.md) for project constraints.
 
-### Priority 1 — Batched / continuous inference across requests (PARTIAL)
+### Priority 1 — Batched / continuous inference across requests (PARTIAL; packed MTP verification and graphs complete for v0.13.0)
 
 **Implemented (2026-12-04):** [cross-request decode batching](docs/decode-batching.md)
 is the server default with at least two instances on supported backends.
@@ -88,6 +95,277 @@ on CUDA with actual two-row steps, and run the serial dense and packed CUDA
 parity test. CPU parity is established; the CPU timing is not evidence of a
 speedup. `gpu-cuda` compiles locally but no CUDA device was exercised.
 
+#### Packed MTP verification — completed for v0.13.0
+
+The [27B projection benchmark](#packed-mtp-verification-and-target-graphs-v0130)
+points to upstream's regular short-row GEMM shapes first. On the RTX 5060 Ti,
+our fixed 32-row tile took 71.06 ms across the weighted four-row projection
+set, versus 40.09 ms for upstream's best sampled regular GEMM shapes with
+INT8 off. Forcing upstream's dedicated small-row GEMV where eligible improved
+its heuristic by another 4.3%. These are projection timings, not end-to-end
+speedups or proof that tile shape accounts for the entire cross-runtime gap.
+
+1. Reuse upstream CUDA kernels and compatible-shape rules for packed
+   **verification only**. Benchmark the 16-row GEMM tiles against our fixed
+   32-row tile through the same Candle adapter, at one to four target rows
+   and on the actual 27B projection shapes. Keep packed prompt prefill and
+   eager decode unchanged as controls. Follow the [contributor guide](AGENTS.md):
+   prefer Candle equivalents for PyTorch tensor ops and require neither
+   Python nor PyTorch to build or run the server.
+2. Before promoting a new dispatch path, run matched end-to-end CUDA A/Bs on
+   high- and low-acceptance prompts, with `--draft-tokens 3`. Report prefill,
+   decode, acceptance, and sampled VRAM separately; confirm the memory guard
+   still falls back before target state is modified. Keep the forced-prefix
+   rollback tests passing and trace the first eager-vs-batched difference on
+   `The dust` layer by layer. Record numerical differences rather than
+   claiming bit-identical output from matching a few greedy completions.
+3. Adopt additional upstream dispatch logic incrementally where it improves
+   measured behavior or removes Rust-only maintenance. Treat small-row GEMV,
+   autotuning, workspace reuse, and graph support as separate changes so
+   regressions can be attributed. Packed verification and target graphs are
+   now default-on for eligible explicit CUDA `--mtp` runs, with the memory
+   guard and adaptive cooldown enabled. Eager verification remains available
+   via `EXLLAMA_MTP_PACKED_VERIFY=0`; broader architecture expansion is not
+   authorized by this policy change.
+
+**Stage 1–2 results:** Upstream 16-row shapes are now available through Candle
+for verification only. Shape 4 was the initial default within the packed opt-in;
+shape 5 remains the prefill tile, the compatibility fallback, and an A/B override.
+On the same Candle path, 401 packed 27B projections took 68.73 ms with shape 5
+vs. 42.77 ms with shape 4 at four rows; shapes 1/2/3 took 83.06/53.51/43.32 ms.
+
+Three-run 27B CUDA A/B (scratch admission bypass only, 256 tokens, three
+proposals): counting **26.92 → 32.85 tok/s**, story **17.42 → 18.01 tok/s**.
+Within each prompt, both tiles matched hashes and acceptance; prefill stayed
+1.79/2.21 s. Minimum sampled free VRAM was 360 MiB counting and 328 MiB story
+with shape 4 (366 MiB with shape 5). On guarded 0.8B, counting was 88.56 →
+91.24 tok/s and story 87.15 → 87.93 tok/s with matching hashes. The ordinary
+27B server still deferred before batching under WDDM. Real 27B rollback
+passed at all four accepted-prefix lengths with shape 4.
+
+The forced `The dust` trace found differences at layer 0's QKV projection
+before any rejection, even with identical F32 normalized inputs. With FP16
+eager activations, shape 4 preserved the observed tie where shape 5 shifted
+it; with F32 eager activations, shape 4 flipped the observed near-tie. Neither
+path guarantees eager output identity. v0.13.0 makes guarded packed
+verification default for eligible CUDA `--mtp` runs; the measurement and
+policy boundaries are recorded below.
+
+QTIP dispatch and verification CUDA graphs are tracked separately below.
+
+**Workspace reuse probe:** Mirrored upstream's reusable CUDA scratch for
+only the verification GEMM's rotated (Hadamard) input, capped at 256 KiB
+per device. All 20 serial CUDA tests passed with the probe on. On the
+packed 0.8B checkpoint, weighted four-row shape-4 time was 4.709 ms without
+reuse vs. 4.724 ms with reuse: no measured win. This was one matched pair,
+not a throughput confidence interval. A clean 27B retry used off/on/on/off order, with 16,039 MiB free before
+all four runs. Across 401 projections, shape-4 means (off → on) were
+42.675 → 42.942 ms at one row, 42.780 → 42.953 ms at two, 42.896 →
+43.018 ms at three, and 44.152 → 43.181 ms at four. The four-row off
+runs spanned 42.910–45.393 ms; the apparent gain is smaller than the
+baseline spread and not consistent across row counts. Retained the bounded
+workspace for upstream alignment, not as a throughput optimization. It is
+allocated lazily for packed verification only; larger requests keep transient
+scratch and outputs remain request-owned. Profile the larger verification
+buffers before extending reuse.
+
+**Verification autotuning:** `EXLLAMA_MTP_PACKED_TILE=auto` now times
+compatible regular GEMM shapes at a fixed cooperative grid policy and caches
+the winner per device, row count, and projection layout. The 20 serial CUDA
+tests and real 27B forced-prefix test passed with auto enabled. Auto is now
+the default within the packed opt-in; `EXLLAMA_MTP_PACKED_TILE=4` disables
+it.
+
+**Guarded cold/warm A/B (0.8B, RTX 5060 Ti):** One fresh process per
+prompt/tile, three subsequent requests, three proposals, 128-token cap.
+Fixed 4 → auto cold decode was 0.96 → 0.98 s (counting) and 1.64 → 1.68 s
+(story); cold prefill was 2.17 → 2.19 s and 2.28 → 2.24 s. Warm median
+decode was 92.11 → 89.90 tok/s and 86.25 → 84.05 tok/s respectively.
+Warm prefill medians were 0.32 → 0.34 s and 0.42 → 0.46 s. Hashes and
+acceptance matched (52/56 counting, 4/14 story). Minimum sampled free
+VRAM was 14,826 → 14,792 MiB and 14,858 → 14,856 MiB respectively.
+This sample shows no speedup on 0.8B; it does not isolate tuning overhead
+from run-to-run variance. An admitted 27B cold/warm comparison still needs
+a host with sufficient process VRAM budget.
+
+**QTIP GEMV probe:** Added `EXLLAMA_MTP_PACKED_TILE=gemv` for eligible
+half-integer Mul1 layouts. In the 401-linear 27B projection comparison,
+fixed shape 4 → GEMV (with shape-4 fallback) took 42.762 → 42.143 ms,
+42.778 → 42.240 ms, 42.884 → 42.264 ms, and 42.952 → 42.464 ms for 1–4
+rows. PTX assembled for sm_80, 20 serial CUDA tests passed, and real 27B
+forced-prefix state matched at every acceptance length. This ~1% projection
+gain does not establish an end-to-end benefit; leave it out of automatic
+dispatch until measured. Prompt prefill and eager decode are unchanged.
+
+The guarded 0.8B end-to-end A/B validated **fallback only**: its 151 measured
+target projections use integer 4/6 bpw, so none can launch the half-integer
+probe. Hashes and acceptance matched, and sampled minimum free VRAM was
+identical within each prompt (14,826 MiB counting, 14,858 MiB story). Decode
+variation in that comparison is not evidence for GEMV. To measure it with
+the guard active, use a small half-integer Mul1 checkpoint or a host that
+admits the existing 27B checkpoint.
+
+The local `qwen3.5_9B_3.5bpw` checkpoint also cannot provide that A/B:
+it declares an MTP layer but has neither MTP tensors nor a sidecar, and all
+201 measured projections use MCG (`cb=1`) at integer bitrates. Four-row
+projection times were 15.146 ms with shape 4 and 15.183 ms with `gemv`
+(which fell back to the same GEMM). Shape 3 took 14.913 ms. The local
+`qwen3.5_9B_4.0bpw` likewise has no MTP tensors or sidecar; its 201 measured
+projections are all integer MCG (4/6 bpw). Four-row shape 4 and `gemv`
+fallback took 14.670 and 14.669 ms respectively.
+
+`qwen3.5_9B_mtp` has an embedded MTP head. Using a staged copy with the
+sibling 9B tokenizer, WDDM admitted guarded verification (about 9.1 GiB
+available versus 324–325 MiB required). All 201 target projections were
+integer Mul1 (3/4/5/6 bpw), so `gemv` still used GEMM fallback: four-row
+projection time was 14.543 vs. 14.589 ms. Both modes matched hashes and
+acceptance over four 256-token requests per prompt (191/193 counting,
+42/81 story).
+
+**Integer Mul1 extension:** Added upstream's 2–4 bpw QTIP variants to
+`gemv` mode, making 199 of the 201 target projections eligible on the 9B MTP
+checkpoint. Weighted four-row projection time fell from 14.527 to
+13.175 ms (9.3%). With normal WDDM admission, warm median decode was 61.37 →
+62.52 tok/s for counting and 46.39 → 46.12 tok/s for story (fixed shape 4 →
+GEMV). Hashes and acceptance again matched. Warm median prefill was
+0.59 → 0.59 s and 0.73 → 0.74 s, and sampled minimum free VRAM was
+9,930 → 9,928 MiB and 9,994 → 9,960 MiB, respectively. All 20 serial CUDA
+tests passed. Keep GEMV experimental: one prompt improved slightly and the
+other did not.
+
+**CUDA QTIP dispatch implemented:** `auto` now applies the upstream
+heuristic and cached occupancy selection with the full FP32-output QTIP
+codebook/rate matrix for 1–4 verification rows. `gemm-auto` skips QTIP and
+keeps GEMM tuning. On guarded 9B MTP (gemm-auto → auto), warm median decode
+was 62.36 → 62.79 tok/s counting and 45.89 → 45.33 tok/s story; warm prefill
+medians were unchanged (0.59 s and 0.73 s). Cold decode was 4.35 → 5.04 s
+and 5.94 → 6.03 s (one cold run each); sampled minimum free VRAM was
+9,992 → 9,960 MiB and 9,992 → 9,992 MiB. Hashes and acceptance matched at
+191/193 and 42/81; no general speedup established. CUDA serial tests passed
+with shuffle and shared-memory extraction, and the 9B forced-prefix test
+matched exact state at all four acceptance lengths. INT8 and ROCm dispatch
+remain out of scope for this CUDA QTIP stage.
+
+**Verification CUDA graphs, first slice:** `EXLLAMA_MTP_VERIFY_GRAPH=1`
+captures the stateless four-row tail (final RMSNorm, FP16 cast, packed LM
+head) after warming dispatch. One graph is retained per runner, with stable
+input and scratch addresses and copied-out results. Admission adds 16 MiB
+before target writes. Other widths and incompatible heads run ungraphed;
+a tail error only falls back to the ordinary tail, never reruns target
+layers. The guarded 9B A/B used `auto` in both legs: warm median decode was
+64.42 → 61.95 tok/s counting and 46.10 → 45.64 tok/s story; warm prefill was
+0.60 → 0.60 s and 0.73 → 0.73 s. Cold decode was 4.40 → 4.34 s and
+5.90 → 5.93 s. Sampled minimum free VRAM was 9,992 → 9,960 MiB and
+9,960 → 9,960 MiB. Hashes and acceptance matched. Synthetic replay matched
+fresh inputs exactly without overwriting earlier logits; real 9B rollback
+matched at all four prefix lengths. Keep this slice opt-in; it demonstrated
+correctness, not a throughput benefit.
+
+**Target-layer graph preparation:** `EXLLAMA_MTP_VERIFY_INDEXED=1` gives
+four-row targets device KV destinations, a shared device causal mask, and
+DeltaNet ring gather/scatter indices. Attention runs at a 32-position
+bucket (capped by context); the VRAM guard charges that extent before target
+writes. A CUDA graph test replayed these operations at different KV
+positions and ring slots, and real 9B forced-prefix and rejected-suffix tests
+passed with indexed addressing and the tail graph enabled. In a separate
+guarded 9B A/B with the tail graph off, warm median decode was 62.87 →
+62.14 tok/s counting and 45.49 → 45.80 tok/s story; warm prefill was
+0.60 → 0.59 s and 0.73 → 0.73 s. Hashes and acceptance matched, and all
+four legs had 9,992 MiB minimum sampled free VRAM. A preliminary build
+using Candle `repeat` to materialize wide index matrices was much slower;
+broadcast plus one contiguous copy removed that regression. Keep the
+indexed path opt-in while the full target is not captured.
+
+**Target-layer CUDA graph implemented:** `EXLLAMA_MTP_VERIFY_TARGET_GRAPH=1`
+records the embedding and all target layers for four rows in one fixed
+attention extent (`min(context, 256)`, at most 32 layers and hidden size
+5,120). The first eligible block warms dispatch; the second captures and
+immediately launches. Patch tokens, positions, indices and recurrent inputs
+before replay. Copy the final hidden and recurrent outputs out, and retain
+compact checkpoints until the pending block is consumed or rolled back.
+LM-head scoring, admission, sampling and commit stay outside this graph.
+Reset/restore invalidates it and binds the owning CUDA context before
+teardown, including on a different HTTP worker thread. Narrower blocks or
+positions past the extent use ordinary verification. `reference` runs the
+same extent and dispatch without capturing.
+
+Guarded 9B A/B (`reference` → graph, 256 generated tokens, one cold and
+three subsequent requests): warm median decode **73.12 → 97.75 tok/s** for
+counting and **46.72 → 47.16 tok/s** for story. Cold decode was
+3.87 → 2.98 s and 5.88 → 5.73 s; warm prefill was unchanged at 0.59 s and
+0.73 s. Sampled minimum free VRAM was 9,960 → 9,792 MiB counting and
+9,992 → 9,792 MiB story. Output hashes and acceptance matched (191/193
+and 42/81). CUDA replay tests matched the uncaptured fixed-shape path
+exactly at changed positions and token rows for 0–3 accepted drafts on
+synthetic and real 9B inputs. The first server trial exposed a cross-thread
+teardown error; after binding the context, all repeated requests passed.
+Default-on policy follows below. Larger buckets and other GPUs need separate
+validation before extending it. Eager decode and prompt prefill are unchanged.
+
+**v0.13.0 graph VRAM calibration (9B, Windows RTX 5060 Ti):** CUDA high-water
+counters with two counting and two story requests per mode reported 96 MiB
+of graph memory reserved/used at peak, up to 50.1 MiB of new live default-pool
+memory through first launch, and 2.1 MiB at steady replay with no allocator
+reservation growth. The first cold capture reduced WDDM headroom by 104 MiB;
+whole-run board sampling saw 168–232 MiB less free across these runs.
+`EXLLAMA_MTP_GRAPH_MEMORY_PROFILE=1` enables the synchronized diagnostics.
+For the measured device and 9B-class shape envelope, admission now charges
+256 MiB plus two recurrent-state copies for capture, or 64 MiB plus one copy
+for an already-resident graph. The 9B totals dropped from 1,448 MiB to
+**680 MiB for capture / 440 MiB for replay**. Other configurations retain
+the original 1 GiB plus two copies. If only the graph fails admission, the
+post-draft recheck can still select ordinary packed verification without
+mutating target state first. Guarded follow-up requests matched hashes and
+acceptance; fallback under an artificially low budget is covered by the
+gate unit tests, not by the ample-headroom hardware runs.
+
+**Default-readiness A/B (Windows RTX 5060 Ti):** Ran greedy counting and
+story with `--mtp --draft-tokens 3 --instances 1`, context 512, and the
+standard guard. One fresh request, then three repeats per 0.8B/9B mode.
+Warm decode medians (tok/s); the adaptive policy applies to packed modes:
+
+| Checkpoint / prompt | Eager MTP | Packed MTP | Packed MTP + target graph |
+|---|---:|---:|---:|
+| 9B counting, 256 tokens | 46.37 | 63.12 | 97.47 |
+| 9B story, 256 tokens | 43.34 | 46.09 | 47.16 |
+| 0.8B counting, stopped at 71 tokens | 88.34 | 94.85 | — |
+| 0.8B story, 128 tokens | 79.30 | 85.93 | — |
+
+Hashes matched across every mode for each prompt. On 9B, warm prefill was
+0.59 s counting / 0.73 s story in all modes; sampled minimum free VRAM
+(eager / packed / graph) was 10,030 / 9,992 / 9,792 MiB for each prompt.
+On 0.8B, warm prefill (eager → packed) was 0.35 → 0.35 s counting and
+0.41 → 0.48 s story; minimum free VRAM was 14,896 → 14,824 MiB and
+14,896 → 14,856 MiB respectively. On the 9B story, packed adaptive reduced
+acceptance counts from 142/340 to 42/81 because it proposed less often; on
+0.8B story it went from 63/194 to 4/14. With fixed drafting, packed story
+matched eager's acceptance and hashes but slowed to 35.87 tok/s on 9B and
+46.60 tok/s on 0.8B: keep adaptive cooldown in any default policy.
+
+27B tested natural WDDM pressure: 0 MiB of process headroom vs 425 MiB
+required with 430 MiB minimum sampled board free. Both counting and story
+requests used the pre-draft eager fallback, ran no target batches, and
+matched explicit eager-MTP hashes (two 128-token runs per mode/prompt). This
+is not an admitted 27B parity test. Linux physical CUDA admission remains
+untested, and prior cross-kernel near-tie divergence still applies. These
+results support considering a scoped Windows default, not general eager
+output identity. Defaults were not changed during the test.
+
+**v0.13.0 default policy:** explicit CUDA `--mtp` with supported
+packed weights uses batched verification and target graphs by default,
+across Windows and Linux and for all eligible model sizes. The same shape,
+standard-kernel, single-instance and adaptive-policy checks apply. Packed
+admission uses `EXLLAMA_MTP_PACKED_VERIFY=0` for eager fallback; a graph-only
+shortfall uses ordinary packed verification. Dense-F16 batching remains a
+separate opt-in. `EXLLAMA_MTP_VERIFY_TARGET_GRAPH=0` selects ungraphed
+packed verification, and `reference` retains the comparison path.
+The CUDA follow-up passed 24 serial tests and real 9B forced-prefix rollback
+with the new defaults. A no-env-var 9B server captured its target graph and
+matched the earlier greedy hash; `EXLLAMA_MTP_PACKED_VERIFY=0` produced
+matching eager-MTP results on both 27B prompts. This is a default-policy
+change, not additional cross-platform hardware validation or proof of
+eager output identity.
+
 ### Priority 2 — GPU coverage in CI
 
 Real-GPU correctness and throughput are not exercised by CI (only candle CPU
@@ -97,7 +375,6 @@ repeatability before adding a GPU regression gate.
 
 ### Priority 3 — Feature exploration (optional, only after 1–2)
 
-- Vision tower inference for `Qwen3_5ForConditionalGeneration`.
 - Port more upstream text architectures. Dispatch, decoder state and weight
   selection are now separated from Qwen3.5; only dense Qwen3.5 is registered.
   Start by porting one dense full-attention architecture and checking its
@@ -112,6 +389,32 @@ repeatability before adding a GPU regression gate.
 ---
 
 ## Completed work
+
+### GPU-first MTP (v0.13.0)
+
+`--mtp` runs the draft head on the selected decoder backend: CUDA or Metal under `--compute auto`, otherwise CPU. Synthetic tests cover target-logit parity, draft bounds and snapshot restore. GPU vision validation is available only after compute initialization.
+
+On the RTX 5060 Ti 0.8B smoke test, GPU vision and combined image/MTP produced nonempty text. Combined output changed versus vision alone, and neither answer correctly described the synthetic image. Multimodal target parity and image correctness are not established. Text MTP off/on changed throughput without changing output hashes; these early measurements precede packed verification graphs.
+
+### Packed MTP verification and target graphs (v0.13.0)
+
+Eligible CUDA `--mtp` runs now default to guarded packed verification and target graphs. Packed projection dispatch uses upstream short-row GEMM, QTIP GEMV selection and bounded GEMM autotuning. Verification keeps its original EXL3 weights and compact DeltaNet rollback; prompt prefill and eager decode are unchanged.
+
+On guarded 9B counting, warm packed decode was 63.12 tok/s vs 46.37 for eager, rising to 97.47 with the target graph. Story was 46.09 / 47.16 vs 43.34. Both 0.8B prompts matched hashes and improved from 88.34 → 94.85 and 79.30 → 85.93 tok/s. Fixed drafting was slower on the story prompts, so adaptive cooldown remains enabled.
+
+Allocator measurements showed 96 MiB graph memory, up to 50.1 MiB new live pool memory at first launch and 2.1 MiB at steady replay on 9B. The measured Windows 9B-class reserve is 680 MiB for capture / 440 MiB for replay; other configurations retain the original extra 1 GiB plus two recurrent-state copies. These are admission estimates, not reservations. Linux admission and larger graphs still need device validation.
+
+The default-policy follow-up passed 24 serial CUDA tests and exact real-9B rollback for 0–3 accepted drafts. No-env-var serving matched the previous hash. Explicit and default low-budget fallback matched eager results on both 27B prompts. These checks do not establish eager/batch output identity or physical Linux admission. The [upstream comparison](docs/testing.md#compare-upstream-packed-cuda-projections) and [A/B harness](tests/bench_packed_mtp.ps1) remain optional development tools.
+
+### Qwen3.5 vision and CPU MTP (v0.12.0)
+
+Implemented still-image chat with an opt-in vision tower and CPU MTP draft
+proposals. Synthetic tests cover vision CPU/device parity, packed vision
+projections, and MTP cache restoration. Real-checkpoint vision parity and
+matched MTP throughput measurements have not been established by these tests.
+The original v0.12.0 CLI checked GPU vision availability before compute
+initialization. The v0.13.0 fix moves that check to startup after device
+initialization; versions through v0.12.0 still require `--vision cpu`.
 
 ### Shape-aware CPU dispatch and batched F32 prefill
 
