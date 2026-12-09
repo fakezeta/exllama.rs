@@ -1242,6 +1242,14 @@ impl Qwen35 {
         }
 
         let pos = self.position;
+        // Deepstack taps: image rows add their per-layer vectors to the
+        // residual after the first layers (upstream's DeepstackEmbed).
+        let deepstack = self
+            .visual_prompt
+            .as_ref()
+            .and_then(|p| p.image_deepstack(pos))
+            .map(<[Vec<f32>]>::to_vec)
+            .unwrap_or_default();
         let mut full_idx = 0usize;
         let mut linear_idx = 0usize;
         for i in 0..num_layers {
@@ -1259,6 +1267,11 @@ impl Qwen35 {
                 *dst += v;
             }
             self.apply_mlp(&layer, &mut x)?;
+            if let Some(tap) = deepstack.get(i) {
+                for (dst, &v) in x.iter_mut().zip(tap) {
+                    *dst += v;
+                }
+            }
         }
 
         self.position += 1;
@@ -1395,17 +1408,19 @@ impl Qwen35 {
                 remaining.saturating_sub(images.len() - i - 1),
                 deadline,
             )?;
-            remaining -= image.rows.len();
+            let vision::ImageEmbedding {
+                rows,
+                width,
+                height,
+                deepstack,
+            } = image;
+            remaining -= rows.len();
             ids.push(start);
             tokens.push(PromptToken::Text(position));
             position += 1;
             let half = self.core.rope_half;
-            for (j, embedding) in image.rows.into_iter().enumerate() {
-                let coordinates = [
-                    position,
-                    position + j / image.width,
-                    position + j % image.width,
-                ];
+            for (j, embedding) in rows.into_iter().enumerate() {
+                let coordinates = [position, position + j / width, position + j % width];
                 let (sin, cos) = (0..half)
                     .map(|d| {
                         let axis = d % 3;
@@ -1423,9 +1438,10 @@ impl Qwen35 {
                     embedding,
                     cos,
                     sin,
+                    deepstack: deepstack.iter().map(|layer| layer[j].clone()).collect(),
                 });
             }
-            position += image.width.max(image.height);
+            position += width.max(height);
             ids.push(end);
             tokens.push(PromptToken::Text(position));
             position += 1;
@@ -1647,9 +1663,24 @@ impl Qwen35 {
         let core = Arc::clone(&state.model(0).core);
         let hidden = core.config.hidden_size;
         let eps = core.config.rms_norm_eps;
+        // Image rows replace the token embedding and add deepstack taps after
+        // the first layers, exactly like the per-token forward. Decode lanes
+        // never carry image tokens (batched decode is gated off for them).
+        let prompt = state.model(0).visual_prompt.clone();
+        let row_taps: Vec<Option<&[Vec<f32>]>> = (0..rows)
+            .map(|row| {
+                let pos = state.position(row);
+                prompt.as_ref().and_then(|p| p.image_deepstack(pos))
+            })
+            .collect();
+        let any_taps = row_taps.iter().any(Option::is_some);
         let mut x = Vec::with_capacity(rows * hidden);
-        for &id in ids {
-            let embedding = state.model(0).embedding_row(id)?;
+        for (row, &id) in ids.iter().enumerate() {
+            let pos = state.position(row);
+            let embedding = match prompt.as_ref().and_then(|p| p.image(pos)) {
+                Some((emb, _, _)) => emb.to_vec(),
+                None => state.model(0).embedding_row(id)?,
+            };
             if embedding.len() != hidden {
                 return Err("embedding width does not match hidden size".into());
             }
@@ -1738,6 +1769,16 @@ impl Qwen35 {
             w.check_hidden_width(layer, "down_proj", down.len() / rows)?;
             for (dst, src) in x.iter_mut().zip(down) {
                 *dst += src;
+            }
+            if any_taps {
+                for (row, taps) in row_taps.iter().enumerate() {
+                    if let Some(tap) = taps.as_ref().and_then(|t| t.get(layer)) {
+                        let base = row * hidden;
+                        for (dst, &src) in x[base..base + hidden].iter_mut().zip(tap) {
+                            *dst += src;
+                        }
+                    }
+                }
             }
         }
         Ok(x)
@@ -2496,6 +2537,73 @@ mod tests {
         // A wrong prefix must fail loudly rather than mis-tokenize.
         m.core_mut().prefix = "model.".into();
         assert!(m.embedding_row(0).is_err());
+    }
+
+    #[test]
+    fn visual_prompt_swaps_image_rows_and_applies_deepstack_taps() {
+        let id = 7u32;
+        // Baseline: the token's own embedding row.
+        let mut plain = Qwen35::tiny();
+        let base = plain.forward_token(id, true).unwrap().unwrap();
+
+        let half = plain.core.rope_half;
+        let build = |embedding: Vec<f32>, deepstack: Vec<Vec<f32>>| {
+            let mut m = Qwen35::tiny();
+            m.set_visual_prompt(Some(Arc::new(vision::Prompt {
+                tokens: vec![vision::PromptToken::Image {
+                    embedding,
+                    cos: vec![1.0; half],
+                    sin: vec![0.0; half],
+                    deepstack,
+                }],
+                next_position: 1,
+            })));
+            m
+        };
+        let embedding = vec![0.5f32; 4];
+        let mut tapped = build(embedding.clone(), vec![vec![0.25f32; 4]]);
+        let got = tapped.forward_token(id, true).unwrap().unwrap();
+        let mut untapped = build(embedding.clone(), Vec::new());
+        let reference = untapped.forward_token(id, true).unwrap().unwrap();
+        assert_ne!(got, base); // the image embedding replaced the token row
+        assert_ne!(got, reference); // the deepstack tap changed the residual
+                                    // A zero tap must reproduce the untapped forward exactly.
+        let mut zero = build(embedding, vec![vec![0.0f32; 4]]);
+        assert_eq!(zero.forward_token(id, true).unwrap().unwrap(), reference);
+    }
+
+    #[test]
+    fn batched_prefill_matches_sequential_with_visual_prompt() {
+        let half = Qwen35::tiny().core.rope_half;
+        let image_row = |offset: f32| vision::PromptToken::Image {
+            embedding: vec![offset; 4],
+            cos: vec![1.0; half],
+            sin: vec![0.0; half],
+            deepstack: vec![vec![offset * 0.5; 4]],
+        };
+        let prompt = || {
+            let mut m = Qwen35::tiny();
+            m.set_visual_prompt(Some(Arc::new(vision::Prompt {
+                tokens: vec![
+                    image_row(0.3),
+                    image_row(-0.2),
+                    vision::PromptToken::Text(2),
+                ],
+                next_position: 3,
+            })));
+            m
+        };
+        let ids = [7u32, 7, 42];
+        // tiny() defaults to cpu_batch_prefill = true.
+        let mut batched = prompt();
+        let got = batched.forward_prefill(&ids, true).unwrap();
+        let mut sequential = prompt();
+        sequential.core_mut().cpu_batch_prefill = false;
+        let want = sequential.forward_prefill(&ids, true).unwrap();
+        assert_eq!(got.len(), want.len());
+        for (a, b) in got.iter().zip(&want) {
+            assert!((a - b).abs() < 1e-5, "{a} != {b}");
+        }
     }
 
     #[test]

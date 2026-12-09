@@ -725,6 +725,20 @@ impl Engine {
             return Err("empty prompt: no tokens to generate from".into());
         }
         model.reset();
+        Self::prefill_chunks(model, prompt_ids, deadline)
+    }
+
+    /// Prompt forward without the leading reset. Callers must reset first;
+    /// the multimodal path installs its visual prompt between the reset and
+    /// this call, and `Decoder::reset` clears it.
+    fn prefill_chunks(
+        model: &mut dyn Decoder,
+        prompt_ids: &[u32],
+        deadline: Option<Instant>,
+    ) -> Result<(Vec<f32>, f64), String> {
+        if prompt_ids.is_empty() {
+            return Err("empty prompt: no tokens to generate from".into());
+        }
         const PROMPT_BATCH: usize = 32;
         let prompt_start = std::time::Instant::now();
         let mut logits = Vec::new();
@@ -1232,7 +1246,8 @@ impl Engine {
         let mut model = self.acquire_model();
         model.reset();
         let ids = model.prepare_visual_prompt(sections, images, &markers, params.deadline)?;
-        let (logits, _) = Self::prefill(&mut **model, &ids, params.deadline)?;
+        // Not `Self::prefill`: its reset would clear the visual prompt.
+        let (logits, _) = Self::prefill_chunks(&mut **model, &ids, params.deadline)?;
         Ok(PrefillState {
             model: model.snapshot(),
             logits,
@@ -1701,6 +1716,93 @@ mod tests {
             assert_eq!(result.prompt_tokens, 33);
             assert_eq!(result.finish_reason, "stop");
         }
+    }
+
+    #[test]
+    fn image_prefill_keeps_the_visual_prompt_through_the_prompt_pass() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct VisualState {
+            visual: bool,
+            advanced_with_visual: bool,
+        }
+
+        #[derive(Clone, Default)]
+        struct VisualScripted(Arc<Mutex<VisualState>>);
+
+        impl crate::model::Decoder for VisualScripted {
+            fn spawn(&self) -> Model {
+                Box::new(Self(self.0.clone()))
+            }
+            fn context_size(&self) -> usize {
+                64
+            }
+            fn reset(&mut self) {
+                self.0.lock().unwrap().visual = false;
+            }
+            fn snapshot(&self) -> Snapshot {
+                Box::new(())
+            }
+            fn restore(&mut self, _: &Snapshot) -> Result<(), String> {
+                Ok(())
+            }
+            fn advance(&mut self, ids: &[u32], need_logits: bool) -> Result<Vec<f32>, String> {
+                let mut state = self.0.lock().unwrap();
+                if state.visual {
+                    state.advanced_with_visual = true;
+                }
+                drop(state);
+                if !need_logits {
+                    return Ok(Vec::new());
+                }
+                let _ = ids;
+                Ok(vec![0.0; 261])
+            }
+            fn prepare_visual_prompt(
+                &mut self,
+                _sections: Vec<Vec<u32>>,
+                images: &[String],
+                _markers: &[u32],
+                _: Option<std::time::Instant>,
+            ) -> Result<Vec<u32>, String> {
+                self.0.lock().unwrap().visual = true;
+                Ok((0..images.len() as u32 + 2).collect())
+            }
+            fn chat_format(&self) -> Option<crate::chat::ChatFormat> {
+                Some(crate::chat::ChatFormat::Qwen35)
+            }
+        }
+
+        let shared = Arc::new(Mutex::new(VisualState::default()));
+        let engine = Engine::new_with_instances(
+            Box::new(VisualScripted(shared.clone())),
+            Tokenizer::tiny(),
+            "visual".into(),
+            8,
+            false,
+            1,
+        );
+        let images = vec!["data:image/png;base64,AA==".to_string()];
+        let messages = vec![crate::chat::Message {
+            role: "user".into(),
+            content: format!("describe {}", crate::vision::IMAGE_MARKER),
+            reasoning_content: None,
+            tool_calls: None,
+            name: None,
+            #[cfg(feature = "hf-chat-template")]
+            tool_call_id: None,
+        }];
+        let params = Params {
+            temperature: 0.0,
+            ..Default::default()
+        };
+        engine
+            .prepare_image_chat_prefill(&messages, &images, &params)
+            .unwrap();
+        // The prompt pass must run with the visual prompt still installed:
+        // `Decoder::reset` clears it, so the prefill may not reset again.
+        assert!(shared.lock().unwrap().advanced_with_visual);
     }
 
     #[test]

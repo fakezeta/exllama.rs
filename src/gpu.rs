@@ -2976,6 +2976,19 @@ impl GpuRunner {
                 .map_or(pos, |p| p.text_position(pos));
             (w.embedding(token, self.activation_dtype)?, rotary, None)
         };
+        // Deepstack taps: image rows add their per-layer vectors to the
+        // residual after the first layers (upstream's DeepstackEmbed).
+        let taps: Vec<Tensor> = self
+            .visual_prompt
+            .as_ref()
+            .and_then(|p| p.image_deepstack(pos))
+            .map(|rows| {
+                rows.iter()
+                    .map(|t| Tensor::from_slice(t, t.len(), &w.device).ce())
+                    .collect::<Result<Vec<_>, String>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
         #[cfg(all(test, feature = "gpu-cuda"))]
         trace_first_row(&mut self.layer_trace, "embedding", &x)?;
         if self.mtp_layers != 0 {
@@ -3011,6 +3024,10 @@ impl GpuRunner {
             let act = gate.silu().ce()?.mul(&up).ce()?;
             let mlp = w.linear(&format!("layers.{}.mlp.down_proj", i), &act)?;
             x = x.add(&mlp).ce()?;
+            if let Some(tap) = taps.get(i) {
+                let tap = tap.to_dtype(x.dtype()).ce()?;
+                x = x.add(&tap).ce()?;
+            }
             #[cfg(all(test, feature = "gpu-cuda"))]
             trace_first_row(&mut self.layer_trace, "block output", &x)?;
         }

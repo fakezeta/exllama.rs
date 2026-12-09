@@ -1,4 +1,6 @@
-//! Dense Qwen3.5 image encoder. Patches are in spatial merger order.
+//! Dense Qwen-family image encoder (Qwen3-VL / Qwen3.5 / Qwen4 towers share
+//! this config-driven design, as upstream's Qwen3VLVisionModel does). Patches
+//! are in spatial merger order.
 use crate::exl3::VisionWeights;
 use crate::json::Json;
 use crate::tensor::Matrix;
@@ -15,10 +17,16 @@ pub(crate) enum Mode {
 
 pub(crate) const IMAGE_MARKER: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
+/// Deepstack tap vectors: `[layer][token][hidden]`.
+type DeepstackTaps = Vec<Vec<Vec<f32>>>;
+
 pub(crate) struct ImageEmbedding {
     pub rows: Vec<Vec<f32>>,
     pub width: usize,
     pub height: usize,
+    /// Deepstack taps in `deepstack_visual_indexes` order: `[layer][token]`
+    /// rows of `out_hidden_size` floats. Empty when the tower has none.
+    pub deepstack: DeepstackTaps,
 }
 
 struct Config {
@@ -38,16 +46,45 @@ struct Config {
     approximate_gelu: bool,
     split_qkv: Vec<bool>,
     marker_ids: [u32; 3],
+    deepstack: Vec<usize>,
 }
 
 impl Config {
     fn load(config: &Json, dir: &Path, text_hidden: usize) -> Result<Self, String> {
         let v = config.get("vision_config").ok_or("missing vision_config")?;
-        if v.get("deepstack_visual_indexes")
-            .and_then(Json::as_array)
-            .is_some_and(|a| !a.is_empty())
-        {
-            return Err("this vision tower requires a Qwen3.5 checkpoint without deepstack".into());
+        if let Some(model_type) = v.get("model_type").and_then(Json::as_str) {
+            const FAMILY: [&str; 12] = [
+                "qwen3_vl",
+                "qwen3_vl_moe",
+                "qwen3_5",
+                "qwen3_5_moe",
+                "qwen3_5_vision",
+                "qwen3_5_moe_vision",
+                "qwen4_exp",
+                "qwen4_exp_vision",
+                "qwen4",
+                "qwen4_vision",
+                "qwen4_moe",
+                "qwen4_moe_vision",
+            ];
+            if !FAMILY.contains(&model_type) {
+                return Err(format!("unsupported vision model_type {model_type}"));
+            }
+        }
+        let deepstack = match v.get("deepstack_visual_indexes") {
+            None => Vec::new(),
+            Some(values) => values
+                .as_array()
+                .ok_or("invalid vision_config.deepstack_visual_indexes")?
+                .iter()
+                .map(|x| crate::json::as_usize(x).ok_or("invalid deepstack visual index"))
+                .collect::<Result<Vec<usize>, &str>>()?,
+        };
+        let mut sorted = deepstack.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if sorted.len() != deepstack.len() {
+            return Err("duplicate deepstack visual index".into());
         }
         let size = |name| {
             v.get(name)
@@ -69,6 +106,7 @@ impl Config {
         let patch = size("patch_size")?;
         let merge = size("spatial_merge_size")?;
         let temporal = size("temporal_patch_size")?;
+        let depth = size("depth")?;
         if pos_side * pos_side != positions
             || !hidden.is_multiple_of(heads * 4)
             || out != text_hidden
@@ -76,7 +114,10 @@ impl Config {
             || merge > 8
             || temporal > 8
         {
-            return Err("incompatible Qwen3.5 vision dimensions".into());
+            return Err("incompatible Qwen vision dimensions".into());
+        }
+        if deepstack.iter().any(|&d| d >= depth) {
+            return Err("deepstack visual index outside the tower depth".into());
         }
         let file = dir.join("preprocessor_config.json");
         let prep = match std::fs::read_to_string(&file) {
@@ -113,7 +154,7 @@ impl Config {
         Ok(Self {
             hidden,
             heads,
-            depth: size("depth")?,
+            depth,
             intermediate: size("intermediate_size")?,
             out,
             patch,
@@ -152,6 +193,7 @@ impl Config {
                 "gelu" => false,
                 act => return Err(format!("unsupported vision activation {act}")),
             },
+            deepstack,
         })
     }
 
@@ -241,6 +283,14 @@ impl Config {
         norm("merger.norm")?;
         let merged = self.merged_width();
         linear("merger.linear_fc1", merged, merged)?;
+        for k in 0..self.deepstack.len() {
+            let prefix = format!("deepstack_merger_list.{k}");
+            // Deepstack mergers LayerNorm after the spatial shuffle.
+            bias(&format!("{prefix}.norm.weight"), merged, true)?;
+            bias(&format!("{prefix}.norm.bias"), merged, true)?;
+            linear(&format!("{prefix}.linear_fc1"), merged, merged)?;
+            linear(&format!("{prefix}.linear_fc2"), self.out, merged)?;
+        }
         linear("merger.linear_fc2", self.out, merged)
     }
 
@@ -260,10 +310,7 @@ impl Config {
         limits.max_image_height = Some(8192);
         limits.max_alloc = Some(96 << 20);
         reader.limits(limits);
-        let rgb = reader
-            .decode()
-            .map_err(|e| format!("invalid image: {e}"))?
-            .to_rgb8();
+        let rgb = matte_rgb(&reader.decode().map_err(|e| format!("invalid image: {e}"))?);
         let (w, h) = (rgb.width() as usize, rgb.height() as usize);
         let factor = self.patch * self.merge;
         let token_area = factor * factor;
@@ -348,6 +395,27 @@ impl Config {
             height: grid_h / self.merge,
         })
     }
+}
+
+/// Composite any transparency onto white and drop the alpha channel, matching
+/// upstream's `convert_to_rgb`. Opaque pixels pass through unchanged. The
+/// resize filter stays `CatmullRom`: the `image` crate has no bicubic, and
+/// Catmull-Rom is its cubic kernel (upstream uses PIL bicubic, resample=3).
+fn matte_rgb(img: &image::DynamicImage) -> image::RgbImage {
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut out = image::RgbImage::new(w, h);
+    for (src, dst) in rgba.pixels().zip(out.pixels_mut()) {
+        let [r, g, b, a] = src.0;
+        dst.0 = if a == 255 {
+            [r, g, b]
+        } else {
+            let af = a as f32 / 255.0;
+            let blend = |c: u8| (c as f32 * af + 255.0 * (1.0 - af)).round() as u8;
+            [blend(r), blend(g), blend(b)]
+        };
+    }
+    out
 }
 
 fn resize_grid(h: usize, w: usize, factor: usize, min: usize, max: usize) -> (usize, usize) {
@@ -443,7 +511,7 @@ impl Vision {
         deadline: Option<Instant>,
     ) -> Result<ImageEmbedding, String> {
         let patches = self.cfg.patches(url, max_tokens)?;
-        let rows = match &self.backend {
+        let (rows, deepstack) = match &self.backend {
             Backend::Cpu(cpu) => forward(cpu, &self.cfg, &patches, deadline)?,
             #[cfg(feature = "gpu")]
             Backend::Gpu(gpu) => forward(gpu, &self.cfg, &patches, deadline)?,
@@ -452,6 +520,7 @@ impl Vision {
             rows,
             width: patches.width,
             height: patches.height,
+            deepstack,
         })
     }
 }
@@ -472,6 +541,8 @@ trait Ops {
     fn add(&self, x: Self::Batch, y: Self::Batch) -> Result<Self::Batch, String>;
     fn gelu(&self, x: Self::Batch, approximate: bool) -> Result<Self::Batch, String>;
     fn merge(&self, x: Self::Batch, width: usize) -> Result<Self::Batch, String>;
+    /// One deepstack merger tap: shuffle, post-shuffle norm, fc1, gelu, fc2.
+    fn deepstack(&self, x: &Self::Batch, key: &str, cfg: &Config) -> Result<Self::Batch, String>;
     fn download(&self, x: Self::Batch) -> Result<Vec<Vec<f32>>, String>;
 }
 
@@ -480,8 +551,9 @@ fn forward<B: Ops>(
     cfg: &Config,
     p: &Patches,
     deadline: Option<Instant>,
-) -> Result<Vec<Vec<f32>>, String> {
+) -> Result<(Vec<Vec<f32>>, DeepstackTaps), String> {
     let mut x = b.patch_embed(p, cfg)?;
+    let mut deepstack: DeepstackTaps = (0..cfg.deepstack.len()).map(|_| Vec::new()).collect();
     for layer in 0..cfg.depth {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err("deadline exceeded in vision tower".into());
@@ -504,12 +576,17 @@ fn forward<B: Ops>(
         let activation = b.gelu(activation, cfg.approximate_gelu)?;
         let y = b.linear(&format!("{key}.mlp.linear_fc2"), &activation, cfg.hidden)?;
         x = b.add(x, y)?;
+        if let Some(k) = cfg.deepstack.iter().position(|&d| d == layer) {
+            let emb = b.deepstack(&x, &format!("deepstack_merger_list.{k}"), cfg)?;
+            deepstack[k] = b.download(emb)?;
+        }
     }
     let x = b.norm("merger.norm", &x)?;
     let x = b.merge(x, cfg.merged_width())?;
     let x = b.linear("merger.linear_fc1", &x, cfg.merged_width())?;
-    let x = b.gelu(x, false)?;
-    b.download(b.linear("merger.linear_fc2", &x, cfg.out)?)
+    let x = b.gelu(x, true)?;
+    let rows = b.download(b.linear("merger.linear_fc2", &x, cfg.out)?)?;
+    Ok((rows, deepstack))
 }
 
 impl Ops for VisionWeights {
@@ -673,6 +750,16 @@ impl Ops for VisionWeights {
 
     fn merge(&self, x: Matrix, width: usize) -> Result<Matrix, String> {
         Ok(Matrix::from_vec(x.data.len() / width, width, x.data))
+    }
+
+    fn deepstack(&self, x: &Matrix, key: &str, cfg: &Config) -> Result<Matrix, String> {
+        let tapped = Matrix::from_vec(x.rows, x.cols, x.data.clone());
+        let mut y = self.merge(tapped, cfg.merged_width())?;
+        y = self.norm(&format!("{key}.norm"), &y)?;
+        y = self.linear(&format!("{key}.linear_fc1"), &y, cfg.merged_width())?;
+        y = self.gelu(y, true)?;
+        y = self.linear(&format!("{key}.linear_fc2"), &y, cfg.out)?;
+        Ok(y)
     }
 
     fn download(&self, x: Matrix) -> Result<Vec<Vec<f32>>, String> {
@@ -854,6 +941,15 @@ impl Ops for DeviceWeights {
             .map_err(|e| e.to_string())
     }
 
+    fn deepstack(&self, x: &Tensor, key: &str, cfg: &Config) -> Result<Tensor, String> {
+        let mut y = self.merge(x.clone(), cfg.merged_width())?;
+        y = self.norm(&format!("{key}.norm"), &y)?;
+        y = self.linear(&format!("{key}.linear_fc1"), &y, cfg.merged_width())?;
+        y = self.gelu(y, true)?;
+        y = self.linear(&format!("{key}.linear_fc2"), &y, cfg.out)?;
+        Ok(y)
+    }
+
     fn download(&self, x: Tensor) -> Result<Vec<Vec<f32>>, String> {
         x.to_vec2::<f32>().map_err(|e| e.to_string())
     }
@@ -867,6 +963,9 @@ pub(crate) enum PromptToken {
         embedding: Vec<f32>,
         cos: Vec<f32>,
         sin: Vec<f32>,
+        /// Per-deepstack-layer tap vectors added to the decoder residual
+        /// after layer `k`; empty when the tower has no deepstack mergers.
+        deepstack: Vec<Vec<f32>>,
     },
 }
 
@@ -890,7 +989,15 @@ impl Prompt {
                 embedding,
                 cos,
                 sin,
+                ..
             }) => Some((embedding, cos, sin)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn image_deepstack(&self, slot: usize) -> Option<&[Vec<f32>]> {
+        match self.tokens.get(slot) {
+            Some(PromptToken::Image { deepstack, .. }) => Some(deepstack),
             _ => None,
         }
     }
@@ -900,16 +1007,25 @@ impl Prompt {
 mod tests {
     use super::*;
 
-    fn fixture(split: bool) -> (Config, VisionWeights) {
-        let config = crate::json::parse(
+    fn fixture(split: bool, deepstack: bool) -> (Config, VisionWeights) {
+        let config = crate::json::parse(if deepstack {
+            r#"{
+            "vision_config": {
+                "depth":1, "hidden_size":8, "num_heads":2, "intermediate_size":16,
+                "out_hidden_size":4, "patch_size":1, "temporal_patch_size":2,
+                "spatial_merge_size":2, "num_position_embeddings":4,
+                "deepstack_visual_indexes":[0]
+            }
+        }"#
+        } else {
             r#"{
             "vision_config": {
                 "depth":1, "hidden_size":8, "num_heads":2, "intermediate_size":16,
                 "out_hidden_size":4, "patch_size":1, "temporal_patch_size":2,
                 "spatial_merge_size":2, "num_position_embeddings":4
             }
-        }"#,
-        )
+        }"#
+        })
         .unwrap();
         let mut cfg = Config::load(&config, Path::new("tests"), 4).unwrap();
         cfg.min_pixels = 16;
@@ -922,7 +1038,7 @@ mod tests {
             Matrix::from_vec(rows, cols, data)
         };
         let mut weights = VisionWeights::default();
-        for (name, rows, cols) in [
+        let mut shapes: Vec<(&str, usize, usize)> = vec![
             ("patch_embed.proj.weight", 8, 6),
             ("pos_embed.weight", 4, 8),
             ("blocks.0.attn.proj.weight", 8, 8),
@@ -930,7 +1046,12 @@ mod tests {
             ("blocks.0.mlp.linear_fc2.weight", 8, 16),
             ("merger.linear_fc1.weight", 32, 32),
             ("merger.linear_fc2.weight", 4, 32),
-        ] {
+        ];
+        if deepstack {
+            shapes.push(("deepstack_merger_list.0.linear_fc1.weight", 32, 32));
+            shapes.push(("deepstack_merger_list.0.linear_fc2.weight", 4, 32));
+        }
+        for (name, rows, cols) in shapes {
             weights.matrices.insert(name.into(), init(name, rows, cols));
         }
         let qkv = init("qkv", 24, 8);
@@ -953,6 +1074,15 @@ mod tests {
                 .insert(format!("{name}.weight"), vec![1.0; 8]);
             weights.vectors.insert(format!("{name}.bias"), vec![0.0; 8]);
         }
+        if deepstack {
+            // The deepstack merger LayerNorms the shuffled (merged) width.
+            weights
+                .vectors
+                .insert("deepstack_merger_list.0.norm.weight".into(), vec![1.0; 32]);
+            weights
+                .vectors
+                .insert("deepstack_merger_list.0.norm.bias".into(), vec![0.0; 32]);
+        }
         cfg.validate_weights(&weights).unwrap();
         (cfg, weights)
     }
@@ -968,12 +1098,12 @@ mod tests {
 
     #[test]
     fn vision_cpu_encodes_images_and_matches_split_qkv() {
-        let (cfg, weights) = fixture(false);
+        let (cfg, weights) = fixture(false, false);
         let tower = Vision {
             cfg,
             backend: Backend::Cpu(weights),
         };
-        let (cfg, weights) = fixture(true);
+        let (cfg, weights) = fixture(true, false);
         let split = Vision {
             cfg,
             backend: Backend::Cpu(weights),
@@ -992,15 +1122,48 @@ mod tests {
             .is_err());
     }
 
+    #[test]
+    fn vision_cpu_encodes_deepstack_taps() {
+        let (cfg, weights) = fixture(true, true);
+        let tower = Vision {
+            cfg,
+            backend: Backend::Cpu(weights),
+        };
+        let encoded = tower.encode(&image(16), 4, None).unwrap();
+        assert_eq!((encoded.height, encoded.width), (2, 2));
+        assert_eq!(encoded.rows.len(), 4);
+        assert_eq!(encoded.deepstack.len(), 1);
+        assert_eq!(encoded.deepstack[0].len(), 4);
+        assert!(encoded.deepstack[0]
+            .iter()
+            .all(|r| r.len() == 4 && r.iter().all(|v| v.is_finite())));
+        // The taps must not disturb the main embedding path.
+        let (cfg, weights) = fixture(true, false);
+        let plain = Vision {
+            cfg,
+            backend: Backend::Cpu(weights),
+        };
+        let without = plain.encode(&image(16), 4, None).unwrap();
+        assert_eq!(encoded.rows, without.rows);
+        assert!(without.deepstack.is_empty());
+    }
+
     #[cfg(feature = "gpu")]
     #[test]
     fn vision_device_encoder_matches_cpu() {
-        let (cfg, weights) = fixture(true);
+        let (cfg, weights) = fixture(true, true);
         let patches = cfg.patches(&image(53), 4).unwrap();
-        let expected = forward(&weights, &cfg, &patches, None).unwrap();
+        let (expected, expected_deep) = forward(&weights, &cfg, &patches, None).unwrap();
         let device = DeviceWeights::load(weights, &Device::Cpu, false).unwrap();
-        let output = forward(&device, &cfg, &patches, None).unwrap();
+        let (output, output_deep) = forward(&device, &cfg, &patches, None).unwrap();
         for (x, y) in output.iter().flatten().zip(expected.iter().flatten()) {
+            assert!((x - y).abs() < 0.003, "{x} != {y}");
+        }
+        assert_eq!(output_deep.len(), expected_deep.len());
+        let got: Vec<f32> = output_deep.iter().flatten().flatten().copied().collect();
+        let want: Vec<f32> = expected_deep.iter().flatten().flatten().copied().collect();
+        assert_eq!(got.len(), want.len());
+        for (x, y) in got.iter().zip(&want) {
             assert!((x - y).abs() < 0.003, "{x} != {y}");
         }
     }
