@@ -21,6 +21,8 @@ use half::{f16, slice::HalfBitsSliceExt};
 use crate::exl3::{Checkpoint, Codebook, LoadMode, LoadedWeight, PackedLayout, WeightSelection};
 use crate::model::{qwen35::Qwen35Config, DeviceSample, SampleSpec};
 
+mod attention;
+
 trait CandleExt<T> {
     fn ce(self) -> Result<T, String>;
 }
@@ -1133,6 +1135,7 @@ pub(crate) struct GpuRunner {
     state: GpuState,
     /// Dtype of the eager per-token residual stream and projections.
     activation_dtype: DType,
+    flash_prefill: bool,
     mtp_layers: usize,
     draft_tokens: usize,
     batched_verify: bool,
@@ -1248,10 +1251,12 @@ impl GpuRunner {
             && weights.device.is_cuda()
             && GpuWeights::standard_packed_kernels()
             && weights.supports_packed_prefill();
+        let flash_prefill = attention::flash_prefill_enabled(&weights.device);
         let runner = Self {
             weights,
             state,
             activation_dtype,
+            flash_prefill,
             mtp_layers: 0,
             draft_tokens: 0,
             batched_verify,
@@ -2155,12 +2160,14 @@ impl GpuRunner {
         #[cfg(all(test, feature = "gpu-cuda"))]
         trace_first_row(&mut self.layer_trace, "embedding", &x)?;
         let num_layers = self.weights.cfg.num_layers;
+        // Verification (including graph capture) keeps the reference numerics.
+        let prefer_flash = self.flash_prefill && checkpoints.is_none();
         let mut full_idx = 0usize;
         for i in 0..num_layers {
             let is_full = self.weights.is_full(i);
             let (attn, next_full) = if is_full {
                 (
-                    self.forward_full_attn_batch(i, &x, full_idx, positions, tile)?,
+                    self.forward_full_attn_batch(i, &x, full_idx, positions, tile, prefer_flash)?,
                     full_idx + 1,
                 )
             } else {
@@ -2532,6 +2539,7 @@ impl GpuRunner {
         state_idx: usize,
         positions: &ChunkPositions<'_>,
         tile: Option<usize>,
+        prefer_flash: bool,
     ) -> Result<Tensor, String> {
         let start_pos = positions.start;
         let indexed = positions.indexed.and_then(|data| data.attention.as_ref());
@@ -2540,7 +2548,6 @@ impl GpuRunner {
         let hd = cfg.head_dim;
         let nh = cfg.num_attention_heads;
         let nkv = cfg.num_key_value_heads;
-        let groups = nh / nkv;
         let kv = nkv * hd;
         let k = x.dim(0).ce()?;
         let half = cfg.rope_half;
@@ -2614,56 +2621,22 @@ impl GpuRunner {
 
         let tlen = indexed.map_or(start_pos + k, |data| data.extent);
         let (kc, vc) = &self.state.full[state_idx];
-        let kmat = kc
-            .narrow(0, 0, tlen)
-            .ce()?
-            .reshape((tlen, nkv, hd))
-            .ce()?
-            .to_dtype(DType::F32)
-            .ce()?;
-        let vmat = vc
-            .narrow(0, 0, tlen)
-            .ce()?
-            .reshape((tlen, nkv, hd))
-            .ce()?
-            .to_dtype(DType::F32)
-            .ce()?;
-        let mask = if let Some(indexed) = indexed {
-            indexed.mask.clone()
-        } else {
-            // Legacy prefill and non-indexed verification keep the exact prefix.
-            let mut mask_rows = vec![f32::NEG_INFINITY; k * tlen];
-            for n in 0..k {
-                let max_t = start_pos + n + 1;
-                mask_rows[n * tlen..n * tlen + max_t].fill(0.0);
-            }
-            Tensor::from_vec(mask_rows, (k, 1, tlen), &self.weights.device).ce()?
-        };
-        let q3 = q_rot.reshape((k, nh, hd)).ce()?;
-        let gate3 = gate.reshape((k, nh, hd)).ce()?;
-        let mut out_parts: Vec<Tensor> = Vec::with_capacity(nkv);
-        for kh in 0..nkv {
-            let q_kh = q3.narrow(1, kh * groups, groups).ce()?;
-            let q_kh = q_kh.reshape((k * groups, hd)).ce()?;
-            let kmat_kh = kmat.narrow(1, kh, 1).ce()?.squeeze(1).ce()?;
-            let scores = matmul_c(&q_kh, &kmat_kh.t().ce()?)?
-                .affine(1.0 / (hd as f64).sqrt(), 0.0)
-                .ce()?;
-            let scores = scores
-                .reshape((k, groups, tlen))
-                .ce()?
-                .broadcast_add(&mask)
-                .ce()?;
-            let probs = softmax_last_dim(&scores, 2)?;
-            let vmat_kh = vmat.narrow(1, kh, 1).ce()?.squeeze(1).ce()?;
-            let out = matmul_c(&probs.reshape((k * groups, tlen)).ce()?, &vmat_kh)?
-                .reshape((k, groups, hd))
-                .ce()?;
-            out_parts.push(out);
-        }
-        let out = Tensor::cat(&out_parts, 1).ce()?;
-        let out = out.reshape((k, nh * hd)).ce()?;
-        let gate_f = gate3.reshape((k, nh * hd)).ce()?;
+        let kmat = kc.narrow(0, 0, tlen).ce()?.reshape((tlen, nkv, hd)).ce()?;
+        let vmat = vc.narrow(0, 0, tlen).ce()?.reshape((tlen, nkv, hd)).ce()?;
+        let mask = indexed.map_or(attention::Mask::CausalSuffix, |data| {
+            attention::Mask::Additive(&data.mask)
+        });
+        let out = attention::sdpa(
+            &q_rot.reshape((k, nh, hd)).ce()?,
+            &kmat,
+            &vmat,
+            mask,
+            1.0 / (hd as f64).sqrt(),
+            prefer_flash,
+        )?
+        .reshape((k, nh * hd))
+        .ce()?;
+        let gate_f = gate.reshape((k, nh * hd)).ce()?;
         let out = crate::fused::sigmoid_gate(&out, &gate_f)?;
         let y =
             w.linear_batch_with_tile(&format!("layers.{}.self_attn.o_proj", layer), &out, tile)?;

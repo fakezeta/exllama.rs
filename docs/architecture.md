@@ -177,11 +177,19 @@ see the [vendored-kernel guide](../third_party/exllamav3/README.md).
   DeltaNet recurrence and KV row writes still advance in order. Eligible packed
   CUDA models also use this path by default, with a 32-row trellis GEMM and
   fused Hadamards (no dense weight expansion). Unsupported layouts and alternate
-  packed kernels keep per-token prefill. Batched prefill uses the FP32 forward
-  independently of eager decode precision; prompt logits use the single-row
+  packed kernels keep per-token prefill. Batched prefill keeps the residual
+  stream in FP32 independently of eager decode precision; logits use the single-row
   head, only on the last token.
   `EXLLAMA_PACKED_BATCHED_PREFILL=0` disables batching for packed models only;
   `EXLLAMA_BATCHED_PREFILL=0` forces the per-token path for all GPU models.
+- **FlashAttention 2:** [`gpu/attention.rs`](../src/gpu/attention.rs) defaults
+  to Candle FA2 for the full-attention layers in batched text prefill on CUDA
+  compute capability 8.0+ (head dimensions divisible by 8, up to 256). It
+  reads the existing FP16 KV prefix and casts the queries to FP16; the causal
+  mask aligns the queries with the final rows of the prefix. Set
+  `EXLLAMA_FLASH_ATTN=0` to use the F32 reference without changing projection
+  batching. CPU, Metal, vision routing, decode, DeltaNet, and MTP verification
+  are unchanged.
 - **Tensor layouts:** Candle `mul` requires equal shapes; use `broadcast_mul`
   when intended. Norms reduce over the last dimension, Q/gate are interleaved
   by head, and partial RoPE must preserve the unrotated tail. Use `matmul_c`

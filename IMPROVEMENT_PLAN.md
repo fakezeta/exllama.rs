@@ -4,7 +4,7 @@ This is the source of truth for open priorities and acceptance criteria.
 For implementation details, see the [architecture guide](docs/architecture.md);
 for the historical checklist, see the [archive](docs/archive/todo.md).
 
-> **Status (v0.13.1):** Dense Qwen3.5 supports still-image chat through a
+> **Status (v0.14.0):** Dense Qwen3.5 supports still-image chat through a
 > config-driven Qwen-vision-family tower with deepstack taps and the
 > image-prefill reset fix, plus GPU-first MTP with CPU fallback. Eligible
 > explicit CUDA `--mtp` runs default to guarded packed verification and target
@@ -13,15 +13,18 @@ for the historical checklist, see the [archive](docs/archive/todo.md).
 > projections when eligible; supported backends batch decode by default with
 > multiple instances. CUDA packed prefill and eager FP16 remain the defaults
 > for eligible text paths; graph replay is experimental.
+> Eligible CUDA text prefill uses FlashAttention 2 by default for
+> full-attention layers. The [Windows CUDA A/B](#flashattention-2-for-cuda-text-prefill)
+> measured 2.7–4.1% higher median prefill throughput with matching greedy output
+> and unchanged sampled peak board VRAM.
 
 ## Current state
 
-- Branch `main`, release version `0.13.1`.
+- Branch `main`, release version `0.14.0`.
 - Default-feature validation: **152 passed / 12 ignored**; `gpu` (Candle CPU
-  device): **199 / 12**; both HF features: **158 / 14**. Serial CUDA tests:
-  **24 passed / 3 ignored**, including real-9B target-graph rollback. The
-  v0.13.1 CI and release build status are recorded on the tag after publication.
-  Building CUDA archives does not exercise a real device.
+  device): **200 / 12**; serial CUDA: **25 / 3** on the native Windows build.
+  The v0.13.1 checks also covered both HF features (**158 / 14**) and real-9B
+  target-graph rollback. Building CUDA archives does not exercise a real device.
 - Earlier CUDA measurements: the 0c CUDA A/B
   passed on both 2B checkpoints and the packed 27B. The serial `cuda_` suite
   passed **15/15** on the RTX 5060 Ti (14 device tests and the decode-policy
@@ -372,7 +375,10 @@ eager output identity.
 Real-GPU correctness and throughput are not exercised by CI (only candle CPU
 device tests). Keep `cuda_*` tests serial (per-device module cache) and use the
 [packed-mode benchmark](docs/testing.md#real-model-benchmarks) to establish
-repeatability before adding a GPU regression gate.
+repeatability before adding a GPU regression gate. FlashAttention 2 passed
+[the Windows CUDA A/B](#flashattention-2-for-cuda-text-prefill) with a native
+build. Confirm that the headless CUDA release artifact can launch FA2 on
+`sm_120` via its generic PTX.
 
 ### Priority 3 — Feature exploration (optional, only after 1–2)
 
@@ -390,6 +396,34 @@ repeatability before adding a GPU regression gate.
 ---
 
 ## Completed work
+
+### FlashAttention 2 for CUDA text prefill
+
+**Measured 2026-12-10:** RTX 5060 Ti (16,311 MiB, driver 621.14), native
+Windows CUDA 13 release build. Serial `cuda_` suite: **25 passed / 3 ignored**,
+including the FA2 cached-prefix masking and F32 reference comparison.
+
+[`prefill_ab.ps1 -FlashAttention`](docs/testing.md#windows-cuda-harnesses)
+compared `EXLLAMA_FLASH_ATTN=0` with the default on the same binary. One warmup
+and three measured requests per arm, 32 greedy completion tokens, seed 42,
+projection batching on and CUDA graphs off. Both arms pinned eager FP32
+activations to isolate prefill. The short and long contexts were 2,048 and
+8,192 respectively. Folded FP16 is the weight mode in the second row, not
+an eager activation override.
+
+| Checkpoint / weights | Prompt tokens | Prefill tok/s (off → on) | Change | Decode tok/s (off → on) | Warm-idle / sampled peak board MiB (both arms) |
+|---|---:|---:|---:|---:|---:|
+| `qwen3.5_2_4bpw` / packed | 1,401 | 278.3 → 285.9 | +2.7% | 40.31 → 40.45 | 2,277 / 2,277 |
+| `qwen3.5_2_4bpw` / folded FP16 | 1,401 | 258.1 → 265.0 | +2.7% | 63.25 → 63.74 | 4,835 / 4,835 |
+| `qwen3.8_27B_3bpw` / packed | 1,401 | 86.4 → 89.0 | +3.0% | 16.79 → 16.73 | 15,429 / 15,621 |
+| `qwen3.5_2_4bpw` / packed | 6,657 | 260.7 → 271.3 | +4.1% | 36.39 → 36.06 | 2,341 / 2,437 |
+
+All 24 measured requests matched the prompt/completion counts, finish reason,
+and greedy reasoning/content hash within their workload; this does not imply
+bit-identical logits. Decode medians moved by less than 1%. Warm-idle and peak
+board VRAM at 50 ms sampling were unchanged; this measurement does not resolve
+transient or per-process allocations. These are native-host measurements, not
+validation of the headless release artifact.
 
 ### Upstream-aligned vision tower, deepstack, and image-prefill reset fix (v0.13.1)
 

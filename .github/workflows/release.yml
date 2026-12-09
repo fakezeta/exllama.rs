@@ -11,6 +11,9 @@ env:
   # an explicit arch to generate PTX. sm_80 (Ampere) PTX is forward-compatible
   # and JIT-compiles on newer NVIDIA GPUs at runtime. Ignored by CPU builds.
   CUDA_COMPUTE_CAP: '80'
+  # FlashAttention is linked as a CUDA static library, so include generic PTX
+  # alongside its sm_80 cubins for GPUs with newer compute major versions.
+  NVCC_APPEND_FLAGS: '-gencode=arch=compute_80,code=compute_80'
 
 permissions:
   contents: read

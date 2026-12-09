@@ -247,6 +247,21 @@ isolate prefill, rather than measuring the combined server defaults:
 The 27B does not fit the folded FP16 weight mode on a 16 GiB GPU. FP16
 **activations** in the packed harness do not expand those weights.
 
+For FlashAttention 2, keep prefill batching enabled in both arms and compare
+`EXLLAMA_FLASH_ATTN=0` against the default. On an idle, single-GPU Windows
+host, the same harness records warm-idle and sampled peak **board-wide**
+VRAM (50 ms, measured requests including decode, excluding startup and warmup).
+This is not a per-process or allocator high-water mark. `summary.csv` reports
+median throughput and the memory measurements; `results.csv` retains the
+individual timings and greedy output hashes. Add `-BatchFirst` to run FA2
+before the reference, or pass `-PromptPath` with a matching `-ContextSize` for
+longer prompts.
+
+```powershell
+.\prefill_ab.ps1 -FlashAttention -Models qwen3.5_2_4bpw
+.\prefill_ab.ps1 -FlashAttention -Models qwen3.5_2_4bpw -GpuWeightMode f16 -BatchFirst
+```
+
 ### Eager vs. packed MTP on Windows
 
 Use [`tests/bench_packed_mtp.ps1`](../tests/bench_packed_mtp.ps1) with a

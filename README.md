@@ -95,9 +95,13 @@ Build with GPU support (off by default so CI stays portable):
 ```bash
 # macOS / Apple Silicon (Metal)
 cargo build --release --features gpu-metal
-# NVIDIA Linux/Windows (requires the CUDA toolkit)
+# NVIDIA Linux/Windows (requires the CUDA toolkit and Git for the CUTLASS build dependency)
 cargo build --release --features gpu-cuda
 ```
+For a headless, portable CUDA build, use the release workflow's
+`CUDA_COMPUTE_CAP=80` and `NVCC_APPEND_FLAGS=-gencode=arch=compute_80,code=compute_80`
+settings. This includes generic PTX as well as native code for FlashAttention;
+a native-only CUDA build is not portable across GPU generations.
 Then select at runtime: `--compute auto` (default) or force one with
 `--compute blas|scalar|gpu`. The chosen backend is printed at startup:
 ```
@@ -277,13 +281,15 @@ from eager verification; matching sampled completions does not guarantee
 bit-identical greedy output to eager kernels.
 
 Set these environment variables before starting the server. No variables are
-needed for the default CUDA profile: packed weights, batched prefill, and
-standard packed eager FP16 activations. Use `--gpu-weight-mode f16` to opt
+needed for the default CUDA profile: packed weights, batched prefill with
+[Candle FlashAttention 2 for eligible text prompts](docs/architecture.md#device-resident-qwen35-forward),
+and standard packed eager FP16 activations. Use `--gpu-weight-mode f16` to opt
 into folded weights on CUDA, or [see the other CLI options](#cli-options-and-memory).
 
 | Runtime setting | Effect |
 |---|---|
 | `EXLLAMA_BATCHED_PREFILL=0` | Disable all GPU prefill batching. |
+| `EXLLAMA_FLASH_ATTN=0` | Use the FP32 full-attention path for CUDA text prefill without disabling batching. |
 | `EXLLAMA_CPU_BATCHED_PREFILL=0` | Use per-token CPU prefill even for F32 weights. |
 | `EXLLAMA_PACKED_BATCHED_PREFILL=0` | Disable only packed CUDA prefill batching; folded FP16 still batches unless the global override is set. |
 | `EXLLAMA_PACKED_FP16_ACTIVATIONS=0` or `=1` | Select FP32 or FP16 for packed CUDA eager single-token forwards. Standard packed kernels default to FP16; batched prefill is unaffected by this override. |
