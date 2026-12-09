@@ -9,8 +9,10 @@ priorities or measured results change. Commit only when explicitly authorized.
 - This is a Rust EXL3 inference server for the **Qwen3.5 text decoder**.
   Other architectures are out of scope unless the user approves an expansion.
   Multimodal checkpoints are supported via `--vision cpu|gpu` (`src/vision.rs`,
-  chat `image_url` parts) and the MTP draft head via `--mtp` (GPU preferred,
-  CPU fallback with the selected decoder backend).
+  chat `image_url` parts); the vision tower is config-driven across the Qwen
+  vision family (Qwen3-VL / Qwen3.5 / Qwen4 towers, deepstack included —
+  expansion approved 2026-12-09). The MTP draft head runs via `--mtp` (GPU
+  preferred, CPU fallback with the selected decoder backend).
   See the [vision setup instructions](README.md#still-image-input) for device
   requirements and the startup fix in v0.13.0.
 - Keep HTTP, the default tokenizer/regex, PRNG, and dequantization std-only

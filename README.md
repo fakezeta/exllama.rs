@@ -26,7 +26,7 @@ The server uses `serde_json` for JSON and `matrixmultiply` for linear algebra (o
     and `config.json`. Release archives do not include this file.
 
 > [!IMPORTANT]
-> The shipped decoder supports **dense Qwen3.5** (`Qwen3_5ForConditionalGeneration` and `Qwen3_5ForCausalLM`). Still images can be enabled with `--vision cpu` or `--vision gpu` (chat `image_url` parts), and the MTP draft head with `--mtp` (GPU preferred, CPU fallback). The loader rejects other architectures; see [porting an upstream text architecture](docs/architecture.md#porting-an-upstream-text-architecture) for how to add one.
+> The shipped decoder supports **dense Qwen3.5** (`Qwen3_5ForConditionalGeneration` and `Qwen3_5ForCausalLM`). Still images can be enabled with `--vision cpu` or `--vision gpu` (chat `image_url` parts); the config-driven vision tower covers the Qwen vision family (Qwen3-VL / Qwen3.5 / Qwen4 towers) including deepstack checkpoints. The MTP draft head uses `--mtp` (GPU preferred, CPU fallback). The loader rejects other text architectures; see [porting an upstream text architecture](docs/architecture.md#porting-an-upstream-text-architecture) for how to add one.
 
 ## Quick start
 
@@ -363,12 +363,17 @@ request-wide deadline covers prefill and all choices.
 
 #### Still-image input
 
-Start the server with a multimodal Qwen3.5 checkpoint and `--vision cpu`.
-The CPU vision tower can also feed a GPU text decoder. To run the vision
-tower on GPU, use `--vision gpu` with a `gpu-cuda` or `gpu-metal` build and an
-available device. Vision placement is independent of `--compute`. On Metal,
-use `--gpu-weight-mode f16` rather than packed weights for a quantized tower.
-Versions through v0.12.0 require `--vision cpu` due to a startup bug; the v0.13.0 build validates availability after compute initialization.
+Start the server with a multimodal Qwen checkpoint and `--vision cpu`. The
+tower is config-driven across the Qwen vision family (Qwen3-VL, Qwen3.5 and
+Qwen4 vision configs); checkpoints with `deepstack_visual_indexes` are
+supported — the tower's deepstack taps are added to the decoder residual
+after the matching early layers. The CPU vision tower can also feed a GPU
+text decoder. To run the vision tower on GPU, use `--vision gpu` with a
+`gpu-cuda` or `gpu-metal` build and an available device. Vision placement is
+independent of `--compute`. On Metal, use `--gpu-weight-mode f16` rather than
+packed weights for a quantized tower. Versions through v0.12.0 require
+`--vision cpu` due to a startup bug; the v0.13.0 build validates availability
+after compute initialization.
 
 Send images as `image_url` parts in a user message. Use a base64-encoded PNG
 or JPEG data URL, not a remote URL or file path. Text and image parts are

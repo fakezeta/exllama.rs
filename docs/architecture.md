@@ -63,9 +63,14 @@ not aliases that run arbitrary models through the Qwen decoder.
   Quantized linears may omit `.weight`; plain tensors may be BF16.
 - For image chat, the engine splits the rendered prompt at image markers,
   interleaves encoded text with vision rows, and snapshots the prefilled state
-  before streaming or generating choices. KV slots advance per row; mRoPE
-  positions track image coordinates separately. Image prompts use eager
-  per-token text forwarding instead of GPU batched prefill or graph replay.
+  before streaming or generating choices. The visual prompt is installed after
+  the model reset and survives the prefill pass (`Engine::prefill_chunks`
+  never resets mid-prompt). KV slots advance per row; mRoPE positions track
+  image coordinates separately. Deepstack taps ride along with the image rows
+  and are added to the decoder residual after the matching early layers. GPU
+  image prompts use eager per-token text forwarding instead of batched
+  prefill or graph replay; CPU batched prefill swaps image-row embeddings and
+  applies the taps like the per-token path.
 - MTP runs on the target decoder's backend. The GPU runner keeps draft KV
   rows and hidden states on device and reads back only proposal token IDs.
   MTP keeps its draft KV rows and previous target hidden state in the decoder

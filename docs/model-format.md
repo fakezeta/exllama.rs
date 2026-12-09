@@ -91,7 +91,11 @@ Final: `x = RMSNorm(x)`; `logits = lm_head(x)`.
 checkpoint must provide a vision configuration and matching tokenizer marker
 IDs. Image preprocessing reads `preprocessor_config.json` when present.
 Merged vision embeddings replace image pad tokens; the text decoder uses
-separate temporal, height, and width rotary coordinates for image rows.
+separate temporal, height, and width rotary coordinates for image rows. The
+tower follows upstream's config-driven `Qwen3VLVisionModel` design across the
+Qwen vision family. `deepstack_visual_indexes` adds `deepstack_merger_list.N`
+taps (spatial shuffle, post-shuffle norm, tanh GELU); their rows are added to
+the decoder residual after the matching early layers.
 
 ### Multi-token prediction (MTP)
 

@@ -4,22 +4,23 @@ This is the source of truth for open priorities and acceptance criteria.
 For implementation details, see the [architecture guide](docs/architecture.md);
 for the historical checklist, see the [archive](docs/archive/todo.md).
 
-> **Status (v0.13.0):** Dense Qwen3.5 supports still-image chat and GPU-first
-> MTP with CPU fallback. Eligible explicit CUDA `--mtp` runs default to guarded
-> packed verification and target graphs, with eager verification opt-out.
-> Official builds retain Hugging Face tokenization and checkpoint
-> chat templates. Text-only CPU F32 prefill batches projections when eligible;
-> supported backends batch decode by default with multiple instances. CUDA
-> packed prefill and eager FP16 remain the defaults for eligible text paths;
-> graph replay is experimental.
+> **Status (v0.13.1):** Dense Qwen3.5 supports still-image chat through a
+> config-driven Qwen-vision-family tower with deepstack taps and the
+> image-prefill reset fix, plus GPU-first MTP with CPU fallback. Eligible
+> explicit CUDA `--mtp` runs default to guarded packed verification and target
+> graphs, with eager verification opt-out. Official builds retain Hugging Face
+> tokenization and checkpoint chat templates. Text-only CPU F32 prefill batches
+> projections when eligible; supported backends batch decode by default with
+> multiple instances. CUDA packed prefill and eager FP16 remain the defaults
+> for eligible text paths; graph replay is experimental.
 
 ## Current state
 
-- Branch `main`, release version `0.13.0`.
-- Default-feature validation: **148 passed / 12 ignored**; `gpu` (Candle CPU
-  device): **195 / 12**; both HF features: **154 / 14**. Serial CUDA tests:
+- Branch `main`, release version `0.13.1`.
+- Default-feature validation: **152 passed / 12 ignored**; `gpu` (Candle CPU
+  device): **199 / 12**; both HF features: **158 / 14**. Serial CUDA tests:
   **24 passed / 3 ignored**, including real-9B target-graph rollback. The
-  v0.13.0 CI and release build status are recorded on the tag after publication.
+  v0.13.1 CI and release build status are recorded on the tag after publication.
   Building CUDA archives does not exercise a real device.
 - Earlier CUDA measurements: the 0c CUDA A/B
   passed on both 2B checkpoints and the packed 27B. The serial `cuda_` suite
@@ -389,6 +390,31 @@ repeatability before adding a GPU regression gate.
 ---
 
 ## Completed work
+
+### Upstream-aligned vision tower, deepstack, and image-prefill reset fix (v0.13.1)
+
+The vision tower now mirrors upstream's config-driven `Qwen3VLVisionModel`
+across the Qwen vision family (`qwen3_vl`, `qwen3_5`, `qwen4*` vision model
+types); the text decoder remains dense Qwen3.5. Adopted upstream behavior:
+white-matte alpha compositing (`convert_to_rgb`), tanh GELU in the merger
+(was exact/erf), and `deepstack_visual_indexes` support — deepstack mergers
+tap block outputs (spatial shuffle, post-shuffle norm, tanh GELU) and the
+decoder adds the taps to the residual after the matching early layers, as
+upstream's `DeepstackEmbed` does. The resize filter stays `CatmullRom`: the
+`image` crate has no bicubic, and upstream uses PIL bicubic (`resample=3`).
+
+Fixed a latent image-prefill bug present since the v0.12.0 vision feature:
+`Engine::prefill` reset the model after `prepare_image_chat_prefill` had
+installed the visual prompt, and `Decoder::reset` clears it — image rows were
+forwarded as plain pad-token embeddings with text positions (plausibly the
+cause of the v0.13.0 smoke-test note that neither image answer described the
+synthetic image). The engine now splits the reset out (`prefill_chunks`),
+guarded by a scripted-decoder test. The CPU batched prefill path swaps
+image-row embeddings and applies deepstack taps like the per-token path
+(batched-vs-sequential parity test); GPU image prompts already forced the
+eager per-token path, and its `forward_token` applies the taps. Tests: 152
+default / 199 `gpu` / 158 both HF features. Real-checkpoint image correctness
+still needs a device A/B.
 
 ### GPU-first MTP (v0.13.0)
 
