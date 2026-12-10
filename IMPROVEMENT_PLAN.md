@@ -24,7 +24,8 @@ for the historical checklist, see the [archive](docs/archive/todo.md).
 - Default-feature validation: **152 passed / 12 ignored**; `gpu` (Candle CPU
   device): **200 / 12**; serial CUDA: **25 / 3** on the native Windows build.
   The v0.13.1 checks also covered both HF features (**158 / 14**) and real-9B
-  target-graph rollback. Building CUDA archives does not exercise a real device.
+  target-graph rollback. The v0.14.0 release workflow passed all six build
+  legs; building an archive does not exercise a real device.
 - Earlier CUDA measurements: the 0c CUDA A/B
   passed on both 2B checkpoints and the packed 27B. The serial `cuda_` suite
   passed **15/15** on the RTX 5060 Ti (14 device tests and the decode-policy
