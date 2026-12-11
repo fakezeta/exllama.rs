@@ -70,5 +70,8 @@ usual. Dropping a lease (including on error) returns the instance to the pool.
 Out of scope for this first scheduler: batching prefill across requests,
 continuous slot eviction between tokens, graph capture of dynamic batches,
 and fusing attention kernels across ragged caches. See the
-[improvement plan](../IMPROVEMENT_PLAN.md) for measured CPU results and pending
-CUDA validation.
+[improvement plan](../IMPROVEMENT_PLAN.md) for measured CPU and CUDA results.
+Priority 1's decode-only acceptance is complete: real-device dense/packed
+CUDA parity passed, and all 12 real-checkpoint A/B runs formed two-row steps
+and matched their sequential greedy references. This does not extend the
+scheduler scope above or establish bit-identical logits.

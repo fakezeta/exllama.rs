@@ -57,11 +57,12 @@ for the historical checklist, see the [archive](docs/archive/todo.md).
 
 ## Open priorities
 
-Execution order: **1 → 2 → 3**. Priority 1 still includes the cross-request
-validation gaps below; its packed MTP verification and graph work is complete
-for v0.13.0. See the [contributor guide](AGENTS.md) for project constraints.
+Priority 1 is complete within its decode-only scheduler scope; execution now
+continues with **2 → 3**. Cross-request prefill and continuous slot eviction
+remain outside that scope. See the [contributor guide](AGENTS.md) for project
+constraints.
 
-### Priority 1 — Batched / continuous inference across requests (PARTIAL; packed MTP verification and graphs complete for v0.13.0)
+### Priority 1 — Batched / continuous inference across requests (COMPLETE; CUDA acceptance validated 2026-12-11)
 
 **Implemented (2026-12-04):** [cross-request decode batching](docs/decode-batching.md)
 is the server default with at least two instances on supported backends.
@@ -75,9 +76,9 @@ prefill and slot eviction between tokens are not part of this scheduler.
 
 **Parity:** synthetic tests cover unequal positions, swapped lane order, and
 solo continuation on native CPU and Candle CPU (including packed weights).
-`multiple_instances_serve_concurrent_requests` still passes. Added a serial
-CUDA parity test for both dense and packed weights; real-device validation
-and a matched CUDA speed comparison remain open.
+`multiple_instances_serve_concurrent_requests` still passes. The serial
+CUDA parity test for both dense and packed weights passed on the RTX 5060 Ti;
+the matched real-checkpoint CUDA comparison below closes device acceptance.
 
 **Independent overlap (2026-11-30/12-01):** `threadpool::run()` no longer needs
 `RUN_LOCK`; each call tracks completion independently, including panicking
@@ -99,10 +100,49 @@ output and finish reasons matched for each request in all modes.
 | `auto` (scalar GEMV, BLAS GEMM) | 14.30 s | 12.30 s | 15.29 s | 14 | 0.80× |
 | `scalar` | 21.29 s | 19.09 s | 20.23 s | 15 | 0.94× |
 
-*Acceptance to close:* repeat the [two-request A/B](docs/testing.md#two-request-decode-ab)
-on CUDA with actual two-row steps, and run the serial dense and packed CUDA
-parity test. CPU parity is established; the CPU timing is not evidence of a
-speedup. `gpu-cuda` compiles locally but no CUDA device was exercised.
+**CUDA acceptance (2026-12-11):** Windows RTX 5060 Ti (16,311 MiB, driver
+621.14), i5-12600, Rust 1.100.0 native release build, v0.15.1 sources
+(`9504e43`), `gpu-cuda` without HF features. The serial `cuda_` suite passed
+**25 tests / 5 ignored**, including `cuda_ragged_decode_batch_matches_eager`
+for dense and packed weights (unequal positions, reordered lanes and solo
+continuation).
+
+The [two-request A/B](docs/testing.md#two-request-decode-ab) ran three fresh
+processes per checkpoint/weight mode, ten worker threads, context 4096, two
+instances, graph replay explicitly off, and all other policies at their
+defaults.
+Each process warmed both instances, then measured sequential, independent
+concurrent and batched concurrent pairs in that fixed order. Requests used
+26 and 16 prompt tokens, greedy sampling, seed 42, logprobs on, and a
+64-token per-request cap. The 4-bpw checkpoint generated 77 tokens per pair;
+the 8-bpw checkpoint generated 106. Pair wall times include prefill but
+exclude loading and warmup. Table entries are three-run medians; the final
+column divides the median independent time by the median batched time:
+
+| Checkpoint / GPU weights | Sequential pair | Independent concurrent | Batched concurrent | Batched pair tok/s | Two-row steps per run | Median independent ÷ batched |
+|---|---:|---:|---:|---:|---:|---:|
+| `qwen3.5_2_4bpw` / packed | 2.20 s | 2.17 s | 1.21 s | 63.40 | 35 | 1.79× |
+| `qwen3.8_2` (8 bpw) / packed | 3.32 s | 3.27 s | 1.89 s | 56.07 | 40–41 | 1.73× |
+| `qwen3.5_2_4bpw` / folded FP16 | 1.60 s | 1.52 s | 1.49 s | 51.60 | 35 | 1.02× |
+| `qwen3.8_2` (8 bpw) / folded FP16 | 2.13 s | 2.04 s | 1.97 s | 53.91 | 41 | 1.04× |
+
+Generated token IDs, visible text, reasoning text, completion counts and
+finish reasons matched each process's sequential reference in **all 12 runs**.
+Every batched run formed actual two-row steps. Packed batched wall-time ranges
+were 1.16–1.26 s (4 bpw) and 1.87–1.92 s (8 bpw), versus independent
+2.15–2.17 s and 3.21–3.29 s. Folded-FP16 gains are small; fixed arm order
+and three repeats do not establish a general throughput gain or a confidence
+interval. These measurements exercise the current explicit-stream policy,
+not the older independent-overlap implementation, and do not claim
+bit-identical logits or parity across weight modes. No VRAM peak benchmark
+was taken. Raw per-run logs are `priority1-*.log` under
+`C:\Users\fakez\exllama-ab\src-tree` on the GPU host; the first 4-bpw
+packed run is `priority1-4bpw-packed-1.log`.
+
+*Acceptance:* Met. CPU parity, real-device dense/packed CUDA parity, matched
+CUDA timings and actual grouped execution are recorded. The CPU timing is
+still not evidence of a speedup. Cross-request prefill and slot eviction
+remain separate future work.
 
 #### Packed MTP verification — completed for v0.13.0
 
@@ -472,8 +512,8 @@ Default on eligible layouts since v0.15.0. The
   delta between arms: 0.0198). Median prefill was **187.5 → 658.6 tok/s
   (3.51×)**, decode 20.78 → 20.79 tok/s, and sampled peak board VRAM
   6,437 MiB in both arms. These supersede the earlier mixed-validity timings
-  for the fixed build. CUDA concurrency throughput under the explicit-stream
-  policy has not been rebenchmarked.
+  for the fixed build. CUDA concurrency under the explicit-stream policy
+  was subsequently measured in the Priority 1 two-request A/B above.
 
   **Broader prompt suite, same RTX 5060 Ti and packed 9B:** the
   [HTTP harness](docs/testing.md#windows-cuda-harnesses) ran 13 cases twice per
