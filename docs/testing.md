@@ -288,6 +288,25 @@ python tests/check_fla_server_prompts.py --server .\target\release\exllama-serve
   --model D:\Apps\AI\llama-swap\exllama.rs\qwen3.5_9B_4.0bpw
 ```
 
+For a kernel-level FLA comparison against upstream, use
+[`tests/check_fla_aot_prefill.py`](../tests/check_fla_aot_prefill.py) in the
+same isolated Python environment as the upstream projection bench (an
+ExLlamaV3 wheel matching the installed PyTorch and CUDA versions, plus
+Triton). It runs the upstream prefill with a single AOT solver swap: the
+Triton-JIT GDN KKT solve is replaced by the repo's
+`third_party/exllamav3/fla/gdn_kkt_sm80.ptx` module (override with `--ptx`),
+and it reports the prefill time change, maximum logit delta, and greedy
+equality against either the autotuned JIT reference or `--fixed-jit`
+(BK=32, 4 warps, 2 stages, PTX 8.8). Use `--check-tiles` to compare solver
+output on each real activation instead of timing (mutually exclusive with
+`--benchmark-pairs`), `--beta-dtype fp32|bf16` to select the PTX beta ABI,
+and `--include-recurrent` (requires `--benchmark-pairs`) for a no-FLA arm.
+
+```powershell
+python tests/check_fla_aot_prefill.py D:\Apps\AI\llama-swap\exllama.rs\qwen3.5_9B_4.0bpw --check-tiles
+python tests/check_fla_aot_prefill.py D:\Apps\AI\llama-swap\exllama.rs\qwen3.5_9B_4.0bpw --benchmark-pairs 5 --include-recurrent
+```
+
 ### Eager vs. packed MTP on Windows
 
 Use [`tests/bench_packed_mtp.ps1`](../tests/bench_packed_mtp.ps1) with a
