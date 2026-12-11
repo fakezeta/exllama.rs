@@ -22,6 +22,10 @@ use crate::exl3::{Checkpoint, Codebook, LoadMode, LoadedWeight, PackedLayout, We
 use crate::model::{qwen35::Qwen35Config, DeviceSample, SampleSpec};
 
 mod attention;
+#[cfg(feature = "gpu-cuda")]
+mod fla;
+#[cfg(all(test, feature = "gpu-cuda"))]
+mod fla_aot_probe;
 
 trait CandleExt<T> {
     fn ce(self) -> Result<T, String>;
@@ -1011,7 +1015,9 @@ struct RingIndices {
 }
 
 struct ChunkPositions<'a> {
-    rows: &'a Tensor,
+    // Ordinary prefill uses the contiguous table slice at `start`. Captured
+    // verification still reads device indices so replay can change positions.
+    rows: Option<&'a Tensor>,
     start: usize,
     indexed: Option<&'a IndexedVerification>,
 }
@@ -1136,6 +1142,8 @@ pub(crate) struct GpuRunner {
     /// Dtype of the eager per-token residual stream and projections.
     activation_dtype: DType,
     flash_prefill: bool,
+    #[cfg(feature = "gpu-cuda")]
+    fla_prefill: bool,
     mtp_layers: usize,
     draft_tokens: usize,
     batched_verify: bool,
@@ -1252,11 +1260,23 @@ impl GpuRunner {
             && GpuWeights::standard_packed_kernels()
             && weights.supports_packed_prefill();
         let flash_prefill = attention::flash_prefill_enabled(&weights.device);
+        #[cfg(feature = "gpu-cuda")]
+        let fla_prefill = fla::enabled(
+            &weights.device,
+            (
+                weights.cfg.linear_num_key_heads,
+                weights.cfg.linear_num_value_heads,
+                weights.cfg.linear_key_head_dim,
+                weights.cfg.linear_value_head_dim,
+            ),
+        );
         let runner = Self {
             weights,
             state,
             activation_dtype,
             flash_prefill,
+            #[cfg(feature = "gpu-cuda")]
+            fla_prefill,
             mtp_layers: 0,
             draft_tokens: 0,
             batched_verify,
@@ -2079,11 +2099,10 @@ impl GpuRunner {
     }
 
     /// Batched prefill: the whole prompt chunk is processed with 2-D tensors
-    /// instead of one token per forward call. The linear-attention recurrence
-    /// and the depthwise conv are inherently sequential (the conv is vectorized
-    /// over the chunk; the recurrence still walks the chunk position by
-    /// position), but embeddings, norms, projections, MLP and attention
-    /// run as batched ops. The final norm and lm_head see only the last row.
+    /// instead of one token per forward call. The depthwise conv is vectorized
+    /// over the chunk; the Gated DeltaNet state advances either by recurrence
+    /// or, on eligible CUDA prefill, a chunked FLA scan. The final norm
+    /// and lm_head see only the last row.
     fn forward_chunk(&mut self, ids: &[u32], need_logits: bool) -> Result<(), String> {
         let x = self.forward_chunk_hidden(ids, None, None)?;
         self.state.logits = if need_logits {
@@ -2114,9 +2133,13 @@ impl GpuRunner {
         let n = ids.len();
         let start_pos = self.state.position;
         let ids_t = Tensor::from_slice(ids, (n,), &self.weights.device).ce()?;
-        // One u32 position per token; gathers the matching RoPE rows below.
-        let positions: Vec<u32> = (start_pos..start_pos + n).map(|p| p as u32).collect();
-        let positions_t = Tensor::from_slice(&positions, (n,), &self.weights.device).ce()?;
+        let positions: Option<Vec<u32>> = checkpoints
+            .is_some()
+            .then(|| (start_pos..start_pos + n).map(|p| p as u32).collect());
+        let positions_t = positions
+            .as_deref()
+            .map(|rows| Tensor::from_slice(rows, (n,), &self.weights.device).ce())
+            .transpose()?;
 
         #[cfg(feature = "gpu-cuda")]
         let indexed = if checkpoints.is_some()
@@ -2127,7 +2150,7 @@ impl GpuRunner {
         {
             Some(IndexedVerification::new(
                 &self.state,
-                &positions_t,
+                positions_t.as_ref().expect("verification positions"),
                 verification_attention_extent(start_pos + n, self.weights.cfg.context_size),
             )?)
         } else {
@@ -2136,7 +2159,7 @@ impl GpuRunner {
         #[cfg(not(feature = "gpu-cuda"))]
         let indexed = None;
         let positions = ChunkPositions {
-            rows: &positions_t,
+            rows: positions_t.as_ref(),
             start: start_pos,
             indexed: indexed.as_ref(),
         };
@@ -2592,8 +2615,17 @@ impl GpuRunner {
         let mut q_rot = qn.reshape((k, nh * hd)).ce()?;
         let mut k_rot = kn.reshape((k, kv)).ce()?;
         if half > 0 {
-            let cos = w.rope_cos.index_select(positions.rows, 0).ce()?;
-            let sin = w.rope_sin.index_select(positions.rows, 0).ce()?;
+            let (cos, sin) = if let Some(rows) = positions.rows {
+                (
+                    w.rope_cos.index_select(rows, 0).ce()?,
+                    w.rope_sin.index_select(rows, 0).ce()?,
+                )
+            } else {
+                (
+                    w.rope_cos.narrow(0, start_pos, k).ce()?,
+                    w.rope_sin.narrow(0, start_pos, k).ce()?,
+                )
+            };
             q_rot = self.rope_batched(&qn, &cos, &sin, hd, half)?;
             k_rot = self.rope_batched(&kn, &cos, &sin, hd, half)?;
         }
@@ -2646,9 +2678,9 @@ impl GpuRunner {
         Ok(y)
     }
 
-    /// Batched Gated DeltaNet linear-attention layer for a chunk. The conv is
-    /// vectorized over the chunk; the recurrence itself is sequential (one
-    /// `deltanet_step_all` per position, as in the decode path).
+    /// Batched Gated DeltaNet linear-attention layer. The conv is vectorized;
+    /// the CUDA FLA prefill scan replaces the per-position recurrence only
+    /// when the call does not need speculative rollback checkpoints.
     fn forward_linear_attn_batch(
         &mut self,
         layer: usize,
@@ -2796,6 +2828,37 @@ impl GpuRunner {
             .recip()
             .ce()?;
 
+        let q_all = conv_out.narrow(1, 0, key_dim).ce()?.contiguous().ce()?;
+        let k_all = conv_out
+            .narrow(1, key_dim, key_dim)
+            .ce()?
+            .contiguous()
+            .ce()?;
+        let v_all = conv_out
+            .narrow(1, 2 * key_dim, val_dim)
+            .ce()?
+            .contiguous()
+            .ce()?;
+
+        // The FLA scan takes and returns independent states. Pick and launch
+        // it before committing the convolution history for this layer.
+        #[cfg(feature = "gpu-cuda")]
+        let scanned = if self.fla_prefill
+            && k >= fla::MIN_ROWS
+            && checkpoints.is_none()
+            && indexed.is_none()
+            && tile.is_none()
+        {
+            let result = fla::prefill(&q_all, &k_all, &v_all, &g_all, &beta_all, sstate).ce()?;
+            static FIRST_FLA: std::sync::Once = std::sync::Once::new();
+            FIRST_FLA.call_once(|| eprintln!("[gpu] Flash Linear Attention prefill active"));
+            Some(result)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "gpu-cuda"))]
+        let scanned: Option<(Tensor, Tensor)> = None;
+
         // The conv state: the trailing `hist` rows of seq are the new window.
         let new_pos = (pos_snapshot + k) % hist;
         let window = seq.narrow(0, k, hist).ce()?.contiguous().ce()?;
@@ -2810,83 +2873,77 @@ impl GpuRunner {
         }
         *conv_pos = new_pos;
 
-        // Split the conv output and run the recurrence position by position.
-        let q_all = conv_out.narrow(1, 0, key_dim).ce()?.contiguous().ce()?;
-        let k_all = conv_out
-            .narrow(1, key_dim, key_dim)
-            .ce()?
-            .contiguous()
-            .ce()?;
-        let v_all = conv_out
-            .narrow(1, 2 * key_dim, val_dim)
-            .ce()?
-            .contiguous()
-            .ce()?;
-        let mut o_parts: Vec<Tensor> = Vec::with_capacity(k);
-        let initial_state = checkpoints.is_some().then(|| sstate.clone());
-        let mut updates = Vec::new();
-        #[cfg(test)]
-        let mut oracle_state = None;
-        for i in 0..k {
-            let q_i = q_all
-                .narrow(0, i, 1)
-                .ce()?
-                .squeeze(0)
-                .ce()?
-                .contiguous()
-                .ce()?;
-            let k_i = k_all
-                .narrow(0, i, 1)
-                .ce()?
-                .squeeze(0)
-                .ce()?
-                .contiguous()
-                .ce()?;
-            let v_i = v_all
-                .narrow(0, i, 1)
-                .ce()?
-                .squeeze(0)
-                .ce()?
-                .contiguous()
-                .ce()?;
-            let g_i = g_all
-                .narrow(0, i, 1)
-                .ce()?
-                .squeeze(0)
-                .ce()?
-                .contiguous()
-                .ce()?;
-            let beta_i = beta_all
-                .narrow(0, i, 1)
-                .ce()?
-                .squeeze(0)
-                .ce()?
-                .contiguous()
-                .ce()?;
-            let (new_state, o_i, update) = deltanet_step_with_update(
-                sstate, &q_i, &k_i, &v_i, &g_i, &beta_i, nkh, nvh, kd, vd,
-            )?;
-            if initial_state.is_some() {
-                updates.push(update);
-                #[cfg(test)]
-                if self.verification_oracle_prefix == Some(i + 1) {
-                    oracle_state = Some(new_state.clone());
+        let o_all = if let Some((output, final_state)) = scanned {
+            *sstate = final_state;
+            output
+        } else {
+            // Per-position recurrence also retains exact per-token rollback updates.
+            let mut o_parts: Vec<Tensor> = Vec::with_capacity(k);
+            let initial_state = checkpoints.is_some().then(|| sstate.clone());
+            let mut updates = Vec::new();
+            #[cfg(test)]
+            let mut oracle_state = None;
+            for i in 0..k {
+                let q_i = q_all
+                    .narrow(0, i, 1)
+                    .ce()?
+                    .squeeze(0)
+                    .ce()?
+                    .contiguous()
+                    .ce()?;
+                let k_i = k_all
+                    .narrow(0, i, 1)
+                    .ce()?
+                    .squeeze(0)
+                    .ce()?
+                    .contiguous()
+                    .ce()?;
+                let v_i = v_all
+                    .narrow(0, i, 1)
+                    .ce()?
+                    .squeeze(0)
+                    .ce()?
+                    .contiguous()
+                    .ce()?;
+                let g_i = g_all
+                    .narrow(0, i, 1)
+                    .ce()?
+                    .squeeze(0)
+                    .ce()?
+                    .contiguous()
+                    .ce()?;
+                let beta_i = beta_all
+                    .narrow(0, i, 1)
+                    .ce()?
+                    .squeeze(0)
+                    .ce()?
+                    .contiguous()
+                    .ce()?;
+                let (new_state, o_i, update) = deltanet_step_with_update(
+                    sstate, &q_i, &k_i, &v_i, &g_i, &beta_i, nkh, nvh, kd, vd,
+                )?;
+                if initial_state.is_some() {
+                    updates.push(update);
+                    #[cfg(test)]
+                    if self.verification_oracle_prefix == Some(i + 1) {
+                        oracle_state = Some(new_state.clone());
+                    }
                 }
+                *sstate = new_state;
+                o_parts.push(o_i);
             }
-            *sstate = new_state;
-            o_parts.push(o_i);
-        }
-        if let (Some(checkpoints), Some(initial_state)) = (checkpoints, initial_state) {
-            checkpoints.push(VerificationLayer {
-                conv_sequence: seq,
-                conv_start: pos_snapshot,
-                initial_state,
-                updates,
-                #[cfg(test)]
-                oracle_state,
-            });
-        }
-        let o_all = Tensor::cat(&o_parts, 0).ce()?.reshape((k, nvh, vd)).ce()?;
+            if let (Some(checkpoints), Some(initial_state)) = (checkpoints, initial_state) {
+                checkpoints.push(VerificationLayer {
+                    conv_sequence: seq,
+                    conv_start: pos_snapshot,
+                    initial_state,
+                    updates,
+                    #[cfg(test)]
+                    oracle_state,
+                });
+            }
+            Tensor::cat(&o_parts, 0).ce()?.reshape((k, nvh, vd)).ce()?
+        };
 
         // Gated norm + output projection (per position).
         let norm_w2 = w.vec(&format!("layers.{}.linear_attn.norm.weight", layer))?;
@@ -3298,6 +3355,12 @@ impl GpuRunner {
         let out = Tensor::cat(&parts, 0).ce()?.to_vec1::<f32>().ce()?;
         let token = out[0] as u32;
         let logprob = out[1];
+        if !logprob.is_finite() {
+            return Err(format!(
+                "non-finite device sampling logprob at position {}",
+                self.state.position
+            ));
+        }
         let top = (2..out.len())
             .step_by(2)
             .map(|i| (out[i] as u32, out[i + 1]))
@@ -3752,7 +3815,7 @@ impl GpuRunner {
         let output = self.forward_prepared_chunk(
             &inputs.ids,
             &ChunkPositions {
-                rows: &inputs.positions,
+                rows: Some(&inputs.positions),
                 start,
                 indexed: Some(&inputs.indexed),
             },
@@ -3804,7 +3867,7 @@ impl GpuRunner {
             let output = self.forward_prepared_chunk(
                 &inputs.ids,
                 &ChunkPositions {
-                    rows: &inputs.positions,
+                    rows: Some(&inputs.positions),
                     start,
                     indexed: Some(&inputs.indexed),
                 },
@@ -7137,6 +7200,26 @@ mod tests {
             }
         }
         assert_eq!(got.token, expect);
+    }
+
+    #[test]
+    fn device_sampler_rejects_nonfinite_logprobs() {
+        let spec = SampleSpec {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            logit_bias: Vec::new(),
+            top_n: 3,
+        };
+        for invalid in [f32::NAN, f32::NEG_INFINITY] {
+            let result = sampler_runner(&[invalid; 8]).sample(&spec, &[], 0.0);
+            assert!(result
+                .err()
+                .is_some_and(|e| e.contains("non-finite device sampling logprob")));
+        }
     }
 
     /// The compact logprobs returned from device must match the host's

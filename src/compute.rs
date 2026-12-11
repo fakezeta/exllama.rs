@@ -182,7 +182,12 @@ fn detect_gpu() -> Option<()> {
 fn detect_gpu() -> Option<candle_core::Device> {
     #[cfg(feature = "gpu-cuda")]
     if candle_core::utils::cuda_is_available() {
-        if let Ok(d) = candle_core::Device::new_cuda(0) {
+        // Candle's default CUDA device uses a per-thread stream. The server
+        // moves model leases between HTTP threads, and decode batching can
+        // also run on another thread. Submit to one explicit stream so
+        // outstanding kernels, stream-ordered frees and shared packed GEMM
+        // scratch stay ordered across those handoffs.
+        if let Ok(d) = candle_core::Device::new_cuda_with_stream(0) {
             return Some(d);
         }
     }

@@ -4,7 +4,7 @@ This is the source of truth for open priorities and acceptance criteria.
 For implementation details, see the [architecture guide](docs/architecture.md);
 for the historical checklist, see the [archive](docs/archive/todo.md).
 
-> **Status (v0.14.0):** Dense Qwen3.5 supports still-image chat through a
+> **Status (v0.15.0):** Dense Qwen3.5 supports still-image chat through a
 > config-driven Qwen-vision-family tower with deepstack taps and the
 > image-prefill reset fix, plus GPU-first MTP with CPU fallback. Eligible
 > explicit CUDA `--mtp` runs default to guarded packed verification and target
@@ -13,19 +13,21 @@ for the historical checklist, see the [archive](docs/archive/todo.md).
 > projections when eligible; supported backends batch decode by default with
 > multiple instances. CUDA packed prefill and eager FP16 remain the defaults
 > for eligible text paths; graph replay is experimental.
-> Eligible CUDA text prefill uses FlashAttention 2 by default for
-> full-attention layers. The [Windows CUDA A/B](#flashattention-2-for-cuda-text-prefill)
-> measured 2.7–4.1% higher median prefill throughput with matching greedy output
-> and unchanged sampled peak board VRAM.
+> Eligible CUDA text prefill defaults to FlashAttention 2 for full attention
+> and [Flash Linear Attention](#flash-linear-attention-for-cuda-text-prefill)
+> for the supported Gated DeltaNet layout. The broader packed 9B prompt suite
+> matched greedy tokens in all 13 cases and measured 3.45–3.61× faster
+> prefill on its two long prompts. The CUDA server uses an explicit stream
+> across request threads to keep GPU work ordered.
 
 ## Current state
 
-- Branch `main`, release version `0.14.0`.
-- Default-feature validation: **152 passed / 12 ignored**; `gpu` (Candle CPU
-  device): **200 / 12**; serial CUDA: **25 / 3** on the native Windows build.
-  The v0.13.1 checks also covered both HF features (**158 / 14**) and real-9B
-  target-graph rollback. The v0.14.0 release workflow passed all six build
-  legs; building an archive does not exercise a real device.
+- Branch `main`, release version `0.15.0`.
+- Release validation: default features **152 passed / 12 ignored**; `gpu`
+  (Candle CPU device) **201 / 12**; both HF features **158 / 14**. The native
+  Windows build on the RTX 5060 Ti passed **25 serial CUDA tests / 5 ignored**
+  and both targeted FLA tests. The v0.14.0 release workflow passed all six
+  build legs; building an archive does not exercise a real device.
 - Earlier CUDA measurements: the 0c CUDA A/B
   passed on both 2B checkpoints and the packed 27B. The serial `cuda_` suite
   passed **15/15** on the RTX 5060 Ti (14 device tests and the decode-policy
@@ -397,6 +399,97 @@ build. Confirm that the headless CUDA release artifact can launch FA2 on
 ---
 
 ## Completed work
+
+### Flash Linear Attention for CUDA text prefill
+
+Default on eligible layouts since v0.15.0. The
+  [Triton AOT port](third_party/exllamav3/fla/README.md) began with the upstream
+  fused intra-chunk solve. Independent offline compilations produced byte-identical generic PTX;
+  it assembled for `sm_80` and `sm_120`, and native `sm_120a` codegen also
+  compiled. On a Windows RTX 5060 Ti (driver 621.14), the isolated Candle test
+  passed against the FP64 solver. A separate direct launch of the same PTX
+  matched pinned upstream's JIT result bit for bit at 1 and 97 synthetic tokens.
+  The [real-model A/B](third_party/exllamav3/fla/README.md#real-model-end-to-end-ab)
+  then swapped just the solver inside upstream ExLlamaV3 prefill on Qwen3.5-9B.
+  The first artifact widened BF16 beta to FP32 before the launch; that changed
+  code generation and produced maximum logit deltas of 0.5752 and 0.6367 even
+  though greedy picks matched. With the upstream BF16-beta specialization,
+  the checked-in generic PTX (Triton 3.9.0) matched all 132,218,880 inspected
+  solve elements and all 32 decode logit rows at 513 and 2,177 prefill tokens.
+  The native Blackwell result also matched with controlled JIT launch options.
+  A/Bs across Triton 3.6.0 and 3.9.0 reproduced the difference when comparing
+  FP32-beta artifacts to the normal BF16-beta JIT; matched beta ABIs agreed.
+  Release Candle CUDA probe: **1 passed**; serial CUDA suite: **25 / 4 ignored**
+  (including the opt-in AOT probe among the ignored tests). Device validation
+  is on the RTX 5060 Ti. In a separate [warmed 9B throughput A/B](third_party/exllamav3/fla/README.md#warmed-throughput-ab),
+  this one-kernel swap was **0.66–0.89% slower** at 513, 2,177 and 6,657 prefill
+  tokens (six pairs per length), with exact output and unchanged peak Torch
+  allocation. A six-round rerun adding upstream's fused recurrent Gated
+  DeltaNet prefill showed **23.1–45.4% higher throughput with JIT FLA** than
+  without FLA. AOT remained 0.39–0.77% behind JIT. The recurrent arm matched
+  greedy picks at fixed decode prefixes, not logits. Those are upstream measurements.
+  The Rust server now packages WY, state scan, and output alongside the solver.
+  The full scan initially opted in on the packaged CUDA layout (16 key /
+  32 value heads, dimensions 128); other paths retained their previous dispatch. Direct AOT vs. upstream JIT matched output and final state
+  exactly at 32, 137, and 513 rows. Rust/Candle tests passed the solve and the
+  full scan, including repeatability, split prefill with nonzero state, and
+  continuation into decode. Serial CUDA regression suite: **25 / 5 ignored**;
+  the two targeted FLA tests passed separately.
+
+  **Rust-server A/B, RTX 5060 Ti, packed Qwen3.5-9B 4.0 bpw:** reverse-order
+  matched run, 1,401 prompt tokens, six measured 32-token requests per arm,
+  after warmup. FLA raised median prefill **213.15 → 682.75 tok/s (3.20×)**;
+  decode was 21.02 → 21.08 tok/s, and sampled peak board VRAM was 6,437 MiB in
+  both arms. Five of six requests per arm matched the ordinary output hash;
+  one in each arm instead produced 32 exclamation marks and null logprobs
+  starting at the first token. This reproduces a shared-path failure with FLA
+  off, not a clean parity A/B. The earlier bring-up had a CUDA index assertion;
+  ordinary batched RoPE now slices the contiguous position range directly,
+  leaving indexed verification unchanged. The rollout gate is broader
+  real-prompt validation on the existing CUDA host, not a second GPU architecture.
+
+  **Shared non-finite output investigation:** with FLA disabled, the 9B repro
+  failed 2/12 times with FA2 and 4/12 with FA2 disabled. The trace saw all
+  248,320 logits already NaN before sampling. The first bad tensor was the
+  layer-0 packed QKV projection of the first 32-token chunk, with finite
+  normalized input. CUDA used a per-thread stream even though HTTP workers and
+  the decode batcher hand off shared runners; returning a request does not
+  imply its last queued forward has finished. With no artificial gap, the
+  short-prompt control produced variable results including 1/24 invalid;
+  a 220 ms delay made 24/24 agree. Keeping one explicit CUDA stream made
+  24/24 short and 18/18 long requests identical within each length. This
+  supports a stream-ordering failure; the specific raced buffer was not
+  isolated. The server now uses the explicit stream and rejects a
+  non-finite device sampling result instead of returning token 0 with null
+  logprobs.
+
+  **Post-fix Rust-server A/B:** on the same host and checkpoint, with FA2
+  enabled in both arms, all 12 measured 1,401-token / 32-completion requests
+  matched greedy token IDs and output hashes. Logprobs were finite and
+  identical across repeats within each arm (maximum chosen-token logprob
+  delta between arms: 0.0198). Median prefill was **187.5 → 658.6 tok/s
+  (3.51×)**, decode 20.78 → 20.79 tok/s, and sampled peak board VRAM
+  6,437 MiB in both arms. These supersede the earlier mixed-validity timings
+  for the fixed build. CUDA concurrency throughput under the explicit-stream
+  policy has not been rebenchmarked.
+
+  **Broader prompt suite, same RTX 5060 Ti and packed 9B:** the
+  [HTTP harness](docs/testing.md#windows-cuda-harnesses) ran 13 cases twice per
+  arm (52 measured requests), with up to 48 decoded tokens. It confirmed exact
+  fallback at 31 tokens and FLA activation at 32; 33/63/64/65 exercised mixed
+  full and trailing chunks. Arithmetic, Rust code, structured output,
+  Italian/Japanese, fiction, and retrieval prompts up to 4,158 tokens all
+  matched greedy token IDs and finish reasons (**13/13**, 584 positions per
+  suite). All chosen logprobs were finite and repeatable within each arm;
+  maximum cross-arm chosen logprob delta was 0.0228. Both retrieval cases
+  returned the expected code. Median long-prompt prefill, recurrence → FLA:
+  **184.25 → 666.0 tok/s (3.61×)** at 1,218 tokens and **192.35 → 663.65 tok/s
+  (3.45×)** at 4,158. After this suite passed, FLA became the CUDA default for
+  eligible text prefill. `EXLLAMA_FLASH_LINEAR_ATTN=0` restores the FP32
+  recurrence without disabling FA2 or projection batching. The release-build
+  smoke on the same GPU confirmed default vs. opt-out at 31, 32, 33 and 1,218
+  tokens with matching greedy output. The unsupported 2B layout kept recurrence
+  with the flag unset.
 
 ### FlashAttention 2 for CUDA text prefill
 

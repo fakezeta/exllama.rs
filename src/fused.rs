@@ -5814,6 +5814,8 @@ impl CustomOp2 for FusedExllamaGemm {
 
         // The GEMM's k-slice barrier counters must start at zero and are reset
         // by the last block of each column. Keep one zeroed buffer per device.
+        // The host mutex only orders launch submission; reuse across server
+        // threads relies on the shared device's explicit CUDA stream.
         struct Workspace {
             locks: CudaSlice<u32>,
             rotated: Option<CudaSlice<u16>>,

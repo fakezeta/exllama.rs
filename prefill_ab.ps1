@@ -9,12 +9,16 @@ param(
     [ValidateRange(1, 10)] [int] $Runs = 3,
     [ValidateRange(512, 32768)] [int] $ContextSize = 2048,
     [switch] $BatchFirst,
-    [switch] $FlashAttention
+    [switch] $FlashAttention,
+    [switch] $FlashLinearAttention,
+    [switch] $CaptureLogprobs
 )
 $ErrorActionPreference = 'Stop'
-$flags = 'EXLLAMA_FLASH_ATTN', 'EXLLAMA_BATCHED_PREFILL', 'EXLLAMA_PACKED_BATCHED_PREFILL', 'EXLLAMA_CUDA_GRAPH', 'EXLLAMA_PACKED_EXACT', 'EXLLAMA_PACKED_INT8', 'EXLLAMA_PACKED_F16', 'EXLLAMA_PACKED_GEMV_CFG', 'EXLLAMA_DISABLE_FUSED', 'EXLLAMA_PACKED_DP4A', 'EXLLAMA_PACKED_FP16_ACTIVATIONS'
+if ($FlashAttention -and $FlashLinearAttention) { throw 'Select only one attention kernel comparison' }
+$matchedKernel = $FlashAttention -or $FlashLinearAttention
+$flags = 'EXLLAMA_FLASH_ATTN', 'EXLLAMA_FLASH_LINEAR_ATTN', 'EXLLAMA_BATCHED_PREFILL', 'EXLLAMA_PACKED_BATCHED_PREFILL', 'EXLLAMA_CUDA_GRAPH', 'EXLLAMA_PACKED_EXACT', 'EXLLAMA_PACKED_INT8', 'EXLLAMA_PACKED_F16', 'EXLLAMA_PACKED_GEMV_CFG', 'EXLLAMA_DISABLE_FUSED', 'EXLLAMA_PACKED_DP4A', 'EXLLAMA_PACKED_FP16_ACTIVATIONS'
 $saved = @{}
-$prefix = if ($FlashAttention) { 'flash-attn-ab-' } else { 'prefill-ab-' }
+$prefix = if ($FlashLinearAttention) { 'flash-linear-attn-ab-' } elseif ($FlashAttention) { 'flash-attn-ab-' } else { 'prefill-ab-' }
 $logDir = Join-Path $PSScriptRoot ($prefix + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 $null = New-Item -ItemType Directory -Path $logDir
 $rootUrl = "http://127.0.0.1:$Port"
@@ -26,13 +30,18 @@ $prompt = if ($PromptPath) {
     $paragraph = 'A bicycle transmits power from the pedals through a chain to the rear wheel. Changing gears adjusts the ratio between pedal rotation and wheel rotation. Brakes convert kinetic energy into heat, while tire pressure changes the contact patch. The frame, fork, steering geometry and rider position all affect stability, especially when climbing or carrying a load.'
     ((1..19 | ForEach-Object { "Observation ${_}: $paragraph" }) -join "`n") + "`nSummarize these observations in a practical maintenance guide."
 }
-$body = @{
+$request = @{
     messages = @(@{ role = 'user'; content = $prompt })
     max_tokens = 32
     enable_thinking = $false
     temperature = 0.0
     seed = 42
-} | ConvertTo-Json -Depth 5 -Compress
+}
+if ($CaptureLogprobs) {
+    $request.logprobs = $true
+    $request.top_logprobs = 3
+}
+$body = $request | ConvertTo-Json -Depth 5 -Compress
 [IO.File]::WriteAllText((Join-Path $logDir 'request.json'), $body)
 function Get-Median([double[]] $Values) {
     $sorted = @($Values | Sort-Object)
@@ -48,11 +57,14 @@ try {
     # Hold the decode lane fixed to reproduce the original prefill-only A/B.
     $env:EXLLAMA_CUDA_GRAPH = '0'
     $env:EXLLAMA_PACKED_FP16_ACTIVATIONS = '0'
-    $modes = if ($FlashAttention) {
+    # Preserve the original recurrence in unrelated prefill comparisons.
+    $env:EXLLAMA_FLASH_LINEAR_ATTN = '0'
+    $modes = if ($matchedKernel) {
         $smi = (Get-Command nvidia-smi.exe).Source
         & $smi --id=0 --query-gpu=name,driver_version,memory.total --format=csv |
             Set-Content (Join-Path $logDir 'gpu.csv')
-        if ($BatchFirst) { 'fa2', 'reference' } else { 'reference', 'fa2' }
+        $optimized = if ($FlashLinearAttention) { 'fla' } else { 'fa2' }
+        if ($BatchFirst) { $optimized, 'reference' } else { 'reference', $optimized }
     } elseif ($BatchFirst) { 'batched', 'eager' } else { 'eager', 'batched' }
     foreach ($model in $Models) {
         $path = Join-Path $ModelsRoot $model
@@ -62,6 +74,10 @@ try {
                 # Both arms use the same batched projections and eager decode.
                 if ($mode -eq 'reference') { $env:EXLLAMA_FLASH_ATTN = '0' }
                 else { Remove-Item Env:EXLLAMA_FLASH_ATTN -ErrorAction SilentlyContinue }
+            } elseif ($FlashLinearAttention) {
+                # Leave FA2 and projection batching enabled in both arms.
+                if ($mode -eq 'fla') { Remove-Item Env:EXLLAMA_FLASH_LINEAR_ATTN -ErrorAction SilentlyContinue }
+                else { $env:EXLLAMA_FLASH_LINEAR_ATTN = '0' }
             } elseif ($mode -eq 'batched') {
                 Remove-Item Env:EXLLAMA_BATCHED_PREFILL -ErrorAction SilentlyContinue
             } else {
@@ -83,7 +99,7 @@ try {
                 }
                 if (!$up) { throw "Server did not start: $errLog" }
                 $enabled = Select-String -Path $errLog -SimpleMatch 'packed batched prefill enabled' -Quiet
-                if ($enabled -ne ($GpuWeightMode -eq 'packed' -and ($FlashAttention -or $mode -eq 'batched'))) {
+                if ($enabled -ne ($GpuWeightMode -eq 'packed' -and ($matchedKernel -or $mode -eq 'batched'))) {
                     throw "Unexpected packed prefill mode: $errLog"
                 }
                 if (!(Select-String -Path $errLog -SimpleMatch 'device-resident forward active' -Quiet)) {
@@ -91,6 +107,9 @@ try {
                 }
                 for ($run = 0; $run -le $Runs; $run++) {
                     $resp = Invoke-RestMethod "$rootUrl/v1/chat/completions" -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 300
+                    if ($CaptureLogprobs) {
+                        $resp | ConvertTo-Json -Depth 20 | Set-Content -Encoding UTF8 (Join-Path $logDir "$model-$mode-$run.response.json")
+                    }
                     $choice = $resp.choices[0]
                     $promptTokens = $resp.usage.prompt_tokens
                     $generated = $resp.usage.completion_tokens
@@ -108,9 +127,10 @@ try {
                     if ($done -notmatch '\(([0-9.]+) tok/s\)') { throw "Missing decode timing: $errLog" }
                     $decodeTps = $Matches[1]
                     if ($run -eq 0) {
-                        if ($FlashAttention) {
-                            $active = Select-String -Path $errLog -SimpleMatch 'FlashAttention 2 prefill active' -Quiet
-                            if ($active -ne ($mode -eq 'fa2')) { throw "Unexpected attention backend: $errLog" }
+                        if ($matchedKernel) {
+                            $marker = if ($FlashLinearAttention) { 'Flash Linear Attention prefill active' } else { 'FlashAttention 2 prefill active' }
+                            $active = Select-String -Path $errLog -SimpleMatch $marker -Quiet
+                            if ($active -ne ($mode -eq $optimized)) { throw "Unexpected attention backend: $errLog" }
                             $idle = (& $smi --id=0 --query-gpu=memory.used --format=csv,noheader,nounits | Out-String).Trim()
                             if ($LASTEXITCODE -ne 0 -or $idle -notmatch '^\d+$') { throw 'Cannot sample warm idle VRAM' }
                             $idleMiB = [int]$idle
@@ -131,7 +151,7 @@ try {
                 Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
                 $null = Wait-Process -Id $proc.Id -Timeout 10 -ErrorAction SilentlyContinue
             }
-            if ($FlashAttention) {
+            if ($matchedKernel) {
                 $memory = @(Get-Content $vramLog | ForEach-Object { if ($_ -match '^\s*(\d+)\s*$') { [int]$Matches[1] } })
                 if (!$memory.Count) { throw "No GPU memory samples: $vramLog" }
                 $summary = [PSCustomObject]@{

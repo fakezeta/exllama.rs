@@ -262,6 +262,31 @@ longer prompts.
 .\prefill_ab.ps1 -FlashAttention -Models qwen3.5_2_4bpw -GpuWeightMode f16 -BatchFirst
 ```
 
+For the Rust server's Flash Linear Attention scan, use a 16-key/32-value-head
+Qwen3.5 checkpoint with 128-dimensional heads. This compares the CUDA default
+against `EXLLAMA_FLASH_LINEAR_ATTN=0`, keeping projection batching, FA2 and the
+32-token server chunk size fixed. The other modes of this harness keep FLA off.
+The harness checks that FLA actually launched and records greedy parity
+alongside speed and sampled board VRAM. Add `-CaptureLogprobs` for a diagnostic
+run that retains per-request response JSON and the top three logprobs.
+
+```powershell
+.\prefill_ab.ps1 -FlashLinearAttention -Models qwen3.5_9B_4.0bpw
+```
+
+For broader CUDA FLA validation, run the stdlib-only HTTP test against the
+release server. It calibrates exact 31/32/33 and 63/64/65-token prompts, then
+covers arithmetic, Rust code, structured output, multilingual requests,
+creative writing, and medium/long retrieval prompts. It checks repeatability
+and finite selected logprobs in each arm, verifies fallback/activation at
+31/32, and reports greedy divergence and logprob drift on the common decode
+prefix. Use `--require-greedy-parity` to fail on any cross-arm divergence.
+
+```powershell
+python tests/check_fla_server_prompts.py --server .\target\release\exllama-server.exe `
+  --model D:\Apps\AI\llama-swap\exllama.rs\qwen3.5_9B_4.0bpw
+```
+
 ### Eager vs. packed MTP on Windows
 
 Use [`tests/bench_packed_mtp.ps1`](../tests/bench_packed_mtp.ps1) with a

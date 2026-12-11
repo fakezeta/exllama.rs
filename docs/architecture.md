@@ -174,7 +174,9 @@ see the [vendored-kernel guide](../third_party/exllamav3/README.md).
 
 - **Prefill dispatch:** `forward_chunk` batches dense/folded-FP16 prompt
   chunks of at least two tokens. It batches projections and attention, but
-  DeltaNet recurrence and KV row writes still advance in order. Eligible packed
+  Gated DeltaNet is recurrent by default, and KV row writes still advance in
+  order. Ordinary prefill slices contiguous RoPE rows directly; graph replay
+  still gathers from device indices. Eligible packed
   CUDA models also use this path by default, with a 32-row trellis GEMM and
   fused Hadamards (no dense weight expansion). Unsupported layouts and alternate
   packed kernels keep per-token prefill. Batched prefill keeps the residual
@@ -189,7 +191,19 @@ see the [vendored-kernel guide](../third_party/exllamav3/README.md).
   mask aligns the queries with the final rows of the prefix. Set
   `EXLLAMA_FLASH_ATTN=0` to use the F32 reference without changing projection
   batching. CPU, Metal, vision routing, decode, DeltaNet, and MTP verification
-  are unchanged.
+  are unchanged by this option.
+- **Flash Linear Attention:** the [AOT Gated DeltaNet scan](../third_party/exllamav3/fla/README.md)
+  is on by default for CUDA text prefill chunks of at least 32 tokens on the
+  packaged 16-key / 32-value-head layout with 128-dimensional heads. It
+  requires compute capability 8.0+ and a driver that can load the packaged
+  PTX. Set `EXLLAMA_FLASH_LINEAR_ATTN=0` to keep the FP32 recurrence.
+  [`gpu/fla.rs`](../src/gpu/fla.rs) keeps the existing FP32 projections and
+  convolution, prepares Q/K and local
+  gate prefix sums with Candle, and launches the upstream solve, WY reconstruction,
+  state scan, and output kernels. The scan uses BF16 intermediates and commits
+  a separate FP32 recurrent state, so its outputs need not be bit-identical to
+  the per-token FP32 recurrence. Server chunking is unchanged. Decode, vision,
+  MTP, shorter chunks, and unsupported devices or layouts keep their current paths.
 - **Tensor layouts:** Candle `mul` requires equal shapes; use `broadcast_mul`
   when intended. Norms reduce over the last dimension, Q/gate are interleaved
   by head, and partial RoPE must preserve the unrotated tail. Use `matmul_c`
@@ -202,6 +216,13 @@ see the [vendored-kernel guide](../third_party/exllamav3/README.md).
   use Candle 0.11 `Tensor::cumsum` on a vocabulary vector: it creates an
   `n × n` triangular matrix (~246 GB for 248,320 FP32 values). Top-k is capped
   at 1024 because the fallback uses repeated argmax.
+- **CUDA stream ownership:** the server uses one explicit CUDA stream for the
+  shared Candle device, not CUDA's per-thread default stream. HTTP worker
+  threads and the decode batch collector can hand off the same runner before
+  the previous thread's GPU work completes. The explicit stream orders
+  outstanding launches, stream-ordered frees, and shared packed GEMM scratch
+  across the handoff. This also serializes device submissions from separate
+  instances; host request handling and decode batching are unchanged.
 - **CUDA decode defaults:** folded-FP16 models use eager decode. Standard
   packed models use eager FP16 activations
   (`EXLLAMA_PACKED_FP16_ACTIVATIONS=0` selects FP32). Recurrent state, reductions

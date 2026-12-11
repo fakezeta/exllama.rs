@@ -282,7 +282,8 @@ bit-identical greedy output to eager kernels.
 
 Set these environment variables before starting the server. No variables are
 needed for the default CUDA profile: packed weights, batched prefill with
-[Candle FlashAttention 2 for eligible text prompts](docs/architecture.md#device-resident-qwen35-forward),
+[FlashAttention 2 for eligible full-attention layers and Flash Linear Attention for
+supported Gated DeltaNet layouts](docs/architecture.md#device-resident-qwen35-forward),
 and standard packed eager FP16 activations. Use `--gpu-weight-mode f16` to opt
 into folded weights on CUDA, or [see the other CLI options](#cli-options-and-memory).
 
@@ -290,6 +291,7 @@ into folded weights on CUDA, or [see the other CLI options](#cli-options-and-mem
 |---|---|
 | `EXLLAMA_BATCHED_PREFILL=0` | Disable all GPU prefill batching. |
 | `EXLLAMA_FLASH_ATTN=0` | Use the FP32 full-attention path for CUDA text prefill without disabling batching. |
+| `EXLLAMA_FLASH_LINEAR_ATTN=0` | Use the FP32 Gated DeltaNet recurrence for CUDA text prefill without disabling batching or FlashAttention 2. |
 | `EXLLAMA_CPU_BATCHED_PREFILL=0` | Use per-token CPU prefill even for F32 weights. |
 | `EXLLAMA_PACKED_BATCHED_PREFILL=0` | Disable only packed CUDA prefill batching; folded FP16 still batches unless the global override is set. |
 | `EXLLAMA_PACKED_FP16_ACTIVATIONS=0` or `=1` | Select FP32 or FP16 for packed CUDA eager single-token forwards. Standard packed kernels default to FP16; batched prefill is unaffected by this override. |
