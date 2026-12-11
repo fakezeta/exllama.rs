@@ -68,6 +68,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--sm", type=int, choices=(80, 120), default=80)
     parser.add_argument("--kernel", choices=STAGES, default="solve")
+    parser.add_argument("--value-heads", type=int, choices=(16, 32, 48, 64), default=32)
     parser.add_argument("--compiler", choices=("3.6.0", TRITON), default=TRITON)
     parser.add_argument("--beta-dtype", choices=("fp32", "bf16"), default="bf16")
     parser.add_argument("--align-pointers", action=argparse.BooleanOptionalAction, default=True,
@@ -85,7 +86,7 @@ def main():
     load_function(args.checkout, "op.py", "exp2", env, from_else=True)
     file, name, warps, signature, extra = STAGES[args.kernel]
     load_function(args.checkout, file, name, env)
-    constants = dict(H=16, HV=32, K=128, BT=64, USE_G=True, IS_VARLEN=False, **extra)
+    constants = dict(H=16, HV=args.value_heads, K=128, BT=64, USE_G=True, IS_VARLEN=False, **extra)
     signature = dict(signature, T="i32")
     if args.kernel in ("solve", "wy"):
         signature["beta"] = f"*{args.beta_dtype}"

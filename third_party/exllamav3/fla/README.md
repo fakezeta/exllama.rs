@@ -8,6 +8,23 @@ The Rust launch path is default-on for eligible CUDA text prefill; use
 
 [upstream]: https://github.com/turboderp-org/exllamav3/tree/896a4f1213ce48138cc5837a6417d41cf5d4bf33/exllamav3/vendor/fla
 
+## Packaged layouts
+
+All bundles have 16 key heads and 128-dimensional key and value heads.
+Dispatch matches all four shape fields in the checkpoint config and loads
+only that layout's modules. The server still uses 32-token prefill chunks.
+
+| Value heads | Qwen3.5 layout |
+|---:|---|
+| 16 | 0.8B and 2B |
+| 32 | 4B and 9B |
+| 48 | 27B |
+| 64 | 122B-A10B and 397B-A17B geometry only |
+
+The 64-value-head bundle does not enable MoE checkpoints. The decoder still
+accepts only the existing dense architecture; for example, the 35B-A3B's
+32-value-head geometry is packaged too, but its decoder is out of scope.
+
 ## Regenerate
 
 On Linux, use a scratch virtual environment with `triton==3.9.0`. No GPU or
@@ -17,25 +34,29 @@ files. From the exllama.rs root:
 
 ```sh
 dir=third_party/exllamav3/fla
-for stage in solve wy state output; do
-  stem="$stage"
-  if [ "$stage" = solve ]; then stem=kkt; fi
-  python "$dir/generate_kkt_ptx.py" /path/to/exllamav3 \
-    "$dir/gdn_${stem}_sm80.ptx" --kernel "$stage"
-  ptxas -arch=sm_80 "$dir/gdn_${stem}_sm80.ptx" -o "/tmp/gdn_${stem}_sm80.cubin"
+for heads in 16 32 48 64; do
+  suffix="_hv${heads}"
+  if [ "$heads" = 32 ]; then suffix=""; fi  # retain the original bundle filenames
+  for stage in solve wy state output; do
+    stem="$stage"
+    if [ "$stage" = solve ]; then stem=kkt; fi
+    artifact="gdn_${stem}${suffix}_sm80"
+    python "$dir/generate_kkt_ptx.py" /path/to/exllamav3 \
+      "$dir/$artifact.ptx" --kernel "$stage" --value-heads "$heads"
+    ptxas -arch=sm_80 "$dir/$artifact.ptx" -o "/tmp/$artifact.cubin"
+  done
 done
 ```
 
 The generator checks the upstream source hashes and extracts the unchanged
 kernel and its `exp2` helper. It substitutes explicit compile-time choices for
 upstream's device discovery, autotuning, and PyTorch launch wrapper. The
-specialization is fixed-length grouped heads (16 key, 32 value), key dimension
-128, BF16 keys/beta/output, FP32 log2-prefix gates, 16-byte aligned pointers,
-and a runtime token count. The fixed tiles use two stages and no global or
-profiling scratch; the launch still passes two null scratch parameters in
-Triton 3.9's ABI. The checked-in PTX
-targets generic `sm_80` (PTX 8.6); passing
-`--sm 120` and a temporary output path probes native `sm_120a` codegen (PTX 8.8)
+specializations use grouped heads, BF16 keys/beta/output, FP32 log2-prefix
+gates, 16-byte aligned pointers, and a runtime token count. The fixed tiles
+use two stages and no global or profiling scratch; the launch still passes
+two null scratch parameters in Triton 3.9's ABI. The checked-in PTX targets
+generic `sm_80` (PTX 8.6); passing `--sm 120` and a temporary output path
+probes native `sm_120a` codegen (PTX 8.8)
 without adding another artifact to the Rust build.
 
 | Stage | Warps | Dynamic shared bytes | Grid (one request) |
@@ -55,18 +76,17 @@ Candle's CUDA stream; it does not import Python, PyTorch or Triton.
 cargo test --locked --release --features gpu-cuda cuda_fla -- --ignored --nocapture --test-threads=1
 ```
 
-One test checks the inverse against an independent FP64 triangular solve.
-The other compares the complete Candle scan with the existing FP32 recurrence,
-including a nonzero starting state, partial tiles, split prefill, and the first
-decode step. The RTX 5060 Ti run measured relative RMSE below 0.51% on these
-synthetic outputs and recurrent states. A separate direct CUDA launch of all
-four stages on normalized inputs matched upstream JIT outputs and final states
-bit for bit at 32, 137 and 513 rows. This latter check isolates the packaged
-kernels, not the Rust model's preprocessing.
+For each bundle, one test checks the inverse against an independent FP64
+triangular solve. The other compares the complete Candle scan with the
+existing FP32 recurrence, including a nonzero starting state, partial tiles,
+split prefill, and the first decode step. The tests reuse the CUDA device
+across layouts to exercise separate module cache keys. Both release tests
+passed on the Windows RTX 5060 Ti (driver 621.14). A separate direct CUDA
+launch of the 32-value-head bundle matched upstream JIT outputs and final
+states bit for bit at 32, 137 and 513 rows. This check uses normalized inputs
+to isolate the packaged kernels from the Rust model's preprocessing.
 
-The release Rust/Candle test passed on the Windows RTX 5060 Ti (driver 621.14).
-Separately, a direct
-CUDA driver launch of the same packaged PTX was compared with the pinned
+Separately, a direct CUDA launch of the same packaged solver was compared with the pinned
 upstream `chunk_gated_delta_rule_fwd_intra` JIT path (Triton 3.9.0, PyTorch
 2.14.1+cu130) on the same synthetic input tensors. All 2,048 BF16 elements
 at `T=1` and all 198,656 at `T=97` matched exactly. This does not imply

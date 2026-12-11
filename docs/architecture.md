@@ -194,8 +194,10 @@ see the [vendored-kernel guide](../third_party/exllamav3/README.md).
   are unchanged by this option.
 - **Flash Linear Attention:** the [AOT Gated DeltaNet scan](../third_party/exllamav3/fla/README.md)
   is on by default for CUDA text prefill chunks of at least 32 tokens on the
-  packaged 16-key / 32-value-head layout with 128-dimensional heads. It
-  requires compute capability 8.0+ and a driver that can load the packaged
+  packaged Qwen3.5 layouts (16 key heads, 16/32/48/64 value heads, both
+  dimensions 128). This covers all dense checkpoints; packaging 64 value
+  heads does not enable the MoE decoder. It requires compute capability 8.0+
+  and a driver that can load the packaged
   PTX. Set `EXLLAMA_FLASH_LINEAR_ATTN=0` to keep the FP32 recurrence.
   [`gpu/fla.rs`](../src/gpu/fla.rs) keeps the existing FP32 projections and
   convolution, prepares Q/K and local

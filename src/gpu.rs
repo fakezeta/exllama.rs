@@ -1143,7 +1143,7 @@ pub(crate) struct GpuRunner {
     activation_dtype: DType,
     flash_prefill: bool,
     #[cfg(feature = "gpu-cuda")]
-    fla_prefill: bool,
+    fla_prefill: Option<&'static fla::Bundle>,
     mtp_layers: usize,
     draft_tokens: usize,
     batched_verify: bool,
@@ -1261,7 +1261,7 @@ impl GpuRunner {
             && weights.supports_packed_prefill();
         let flash_prefill = attention::flash_prefill_enabled(&weights.device);
         #[cfg(feature = "gpu-cuda")]
-        let fla_prefill = fla::enabled(
+        let fla_prefill = fla::select(
             &weights.device,
             (
                 weights.cfg.linear_num_key_heads,
@@ -2843,15 +2843,17 @@ impl GpuRunner {
         // The FLA scan takes and returns independent states. Pick and launch
         // it before committing the convolution history for this layer.
         #[cfg(feature = "gpu-cuda")]
-        let scanned = if self.fla_prefill
-            && k >= fla::MIN_ROWS
-            && checkpoints.is_none()
-            && indexed.is_none()
-            && tile.is_none()
-        {
-            let result = fla::prefill(&q_all, &k_all, &v_all, &g_all, &beta_all, sstate).ce()?;
+        let scanned = if let Some(bundle) = self.fla_prefill.filter(|_| {
+            k >= fla::MIN_ROWS && checkpoints.is_none() && indexed.is_none() && tile.is_none()
+        }) {
+            let result =
+                fla::prefill(bundle, &q_all, &k_all, &v_all, &g_all, &beta_all, sstate).ce()?;
             static FIRST_FLA: std::sync::Once = std::sync::Once::new();
-            FIRST_FLA.call_once(|| eprintln!("[gpu] Flash Linear Attention prefill active"));
+            FIRST_FLA.call_once(|| {
+                eprintln!(
+                    "[gpu] Flash Linear Attention prefill active ({nkh} key/{nvh} value heads)"
+                );
+            });
             Some(result)
         } else {
             None

@@ -283,7 +283,7 @@ bit-identical greedy output to eager kernels.
 Set these environment variables before starting the server. No variables are
 needed for the default CUDA profile: packed weights, batched prefill with
 [FlashAttention 2 for eligible full-attention layers and Flash Linear Attention for
-supported Gated DeltaNet layouts](docs/architecture.md#device-resident-qwen35-forward),
+all dense Qwen3.5 Gated DeltaNet layouts](docs/architecture.md#device-resident-qwen35-forward),
 and standard packed eager FP16 activations. Use `--gpu-weight-mode f16` to opt
 into folded weights on CUDA, or [see the other CLI options](#cli-options-and-memory).
 

@@ -262,8 +262,9 @@ longer prompts.
 .\prefill_ab.ps1 -FlashAttention -Models qwen3.5_2_4bpw -GpuWeightMode f16 -BatchFirst
 ```
 
-For the Rust server's Flash Linear Attention scan, use a 16-key/32-value-head
-Qwen3.5 checkpoint with 128-dimensional heads. This compares the CUDA default
+For the Rust server's Flash Linear Attention scan, use a supported dense
+Qwen3.5 checkpoint (16 key heads, 16/32/48 value heads, head dimensions 128).
+This compares the CUDA default
 against `EXLLAMA_FLASH_LINEAR_ATTN=0`, keeping projection batching, FA2 and the
 32-token server chunk size fixed. The other modes of this harness keep FLA off.
 The harness checks that FLA actually launched and records greedy parity
