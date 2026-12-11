@@ -20,7 +20,10 @@ priorities or measured results change. Commit only when explicitly authorized.
   `serde_json`, `matrixmultiply`, `image` and `base64` (vision preprocessing);
   `candle-core` and `half` are optional for GPU, `tokenizers` via
   `hf-tokenizer`, and `hf-chat-template` via its namesake feature. Do not add
-  general-purpose dependencies without approval.
+  general-purpose dependencies without approval. `llguidance` (MIT) was
+  approved on 2026-12-11 for the Priority 4 G2 constrained-decoding work;
+  add it during implementation with `default-features = false` behind the
+  project's own constraint trait.
 - Treat [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3)
   as the reference for inference behavior, algorithms, and GPU kernels. Reuse
   upstream code where licensing and integration permit; otherwise port the same

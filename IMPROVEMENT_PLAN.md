@@ -60,7 +60,9 @@ for the historical checklist, see the [archive](docs/archive/todo.md).
 Priority 1 is complete within its decode-only scheduler scope; execution now
 continues with **2 → 3**. Cross-request prefill and continuous slot eviction
 remain outside that scope. See the [contributor guide](AGENTS.md) for project
-constraints.
+constraints. **Priority 4 — upstream gap closure** was adopted on
+2026-12-11 with its decisions D1–D4 resolved; G1 runs alongside Priority 2,
+then the Priority 4 sequencing applies (see its adoption decisions).
 
 ### Priority 1 — Batched / continuous inference across requests (COMPLETE; CUDA acceptance validated 2026-12-11)
 
@@ -437,6 +439,208 @@ build. Confirm that the headless CUDA release artifact can launch FA2 on
   protocols still need implementations and fixtures.
 - Dockerfile, crates.io publish, Anthropic `/v1/messages` endpoint.
 - Structured logging (`EXLLAMA_LOG`). (Dead-code cleanup was done in v0.9.0 — see Priority A.)
+
+### Priority 4 — Upstream gap closure (ADOPTED 2026-12-11; D1–D4 resolved)
+
+Drafted 2026-12-11 from a serving-layer comparison against upstream ExLlamaV3
+`896a4f1` (generator, cache, attention_fn, vendor/fla). It covers the recorded
+cons — determinism variability, the top-k cap, stochastic host copies, the CPU
+batching regression, missing constrained decoding, missing paged/quantized KV,
+missing loop detection / n-gram speculation / draft confidence — and the
+upstream pros: default-on graphs, AOT Triton attention blocks, larger batch
+ceilings, KV economics, and generation guards. Phases are sized S/M/L
+relative to Priority 1's scope.
+
+Constraints that bind every phase (from [AGENTS.md](AGENTS.md)): std-only
+apart from `serde_json` (the approved `llguidance` crate is the single
+exception, for G2); new default tests pass in a fresh clone with
+synthetic tensors; real-model tests are opt-in and serial on the CUDA host;
+PTX is validated with `ptxas -arch=sm_80`; performance changes are recorded as
+matched A/B with throughput and output parity; EXL3 weights are never
+requantized (G3a quantizes KV, which are new tensors, not weights); no
+Python or PyTorch at build or runtime.
+
+| Gap or upstream pro | Phase |
+|---|---|
+| 2B FP32 baseline SHA variability; top-k cap; stochastic vocab host copies; CPU batching regression | G1 |
+| Grammar-constrained decoding (formatron/llguidance) | G2 |
+| Quantized and paged KV cache; disk/CPU offload | G3 |
+| n-gram/SAM speculation, draft confidence, loop detection | G4 |
+| Default-on graphs, larger batch ceilings, AOT Triton attention | G5 |
+| Tensor-parallel multi-GPU; ROCm | Deferred (D2) |
+
+#### G1 — Determinism and sampling hygiene (S)
+
+1. Root-cause the FP32-activation baseline SHA variability recorded in
+   [packed FP16 activations](#packed-fp16-activations) (the baseline
+   reproduced one SHA in 3–4 of 6 runs on both 2B checkpoints while FP16
+   reproduced 6/6). Suspects: nondeterministic reduction order in the fused
+   pointwise/softmax ops, atomic accumulation, or uninitialized reads. Fix or
+document the source; determinism is a serving property.
+2. Raise `MAX_TOP_K` (1024, `src/params.rs`) by replacing the repeated-argmax
+   fallback with a real top-k (device-side partial selection or a host heap
+   over filtered logits).
+3. Shrink stochastic-sampling host copies: filter and rank on device with
+   custom ops, copy only the candidate set. Never use candle 0.11
+   `Tensor::cumsum` on a vocabulary vector (it materializes an n×n triangular
+   matrix); use a chunked or fused custom kernel instead.
+4. Remeasure CPU batched concurrency: the Priority 1 CPU A/B recorded 0.80×
+   and 0.94× against independent concurrent pairs. Fix the scheduler overhead
+   or gate batching to measured wins.
+
+*Acceptance:* six consecutive greedy runs produce one SHA on both 2B
+checkpoints; top-k 4096 matches a reference top-k on synthetic and real
+checkpoints with no 1024 regression; fixed-seed sampling keeps distribution
+parity with fewer transferred bytes; the CPU A/B rerun reaches ≥1.0× or the
+regression is documented with a gating rule.
+
+#### G2 — Constrained decoding (L; D1 resolved: llguidance approved)
+
+Upstream enforces grammars with formatron/llguidance filters; ours is a
+`json_object` prompt hint. Build a constrained sampler:
+
+- G2a: a tokenizer-aware vocabulary-mask automaton over a JSON-schema subset
+  (objects, arrays, strings, numbers, booleans, enums, required/properties/
+  items, anyOf/oneOf where feasible), served through OpenAI-style
+  `response_format: {"type": "json_schema", ...}` and tool-argument schemas.
+  Integrate with the existing SSE tool-call holdback so partial JSON is not
+  exposed mid-token.
+- G2b: choice/regex constraints (alternation grammar or EBNF-lite) for
+  enumerated outputs.
+
+D1 is resolved (see adoption decisions): `llguidance` is approved, so the
+crate route is primary and the in-house std-only engine is the fallback if
+the feature-trim or vocab-integration spike fails.
+
+*Acceptance:* 100% schema-valid output on a fixture corpus (synthetic,
+fresh-clone runnable); decode overhead measured and bounded (target ≤10%
+tok/s on packed 2B); zero output change when the feature is unused;
+streaming holdback verified for partial JSON.
+
+#### G3 — KV cache economics (L)
+
+Upstream pairs paged KV with a quantized-cache attention path (`qc`) and
+disk/CPU offload; we store FP16 KV in row-advancing slots.
+
+- G3a: quantized KV behind `--kv-cache-quant fp16|K[:V]`, default `fp16`
+  (today's behavior). K and V independently take 2–8 bits, mirroring
+  upstream's `CacheLayer_quant` scheme: 32-value groups rotated by H32,
+  absmax-scaled to [-1, 1] with FP16 group scales, bit-packed into uint32
+  words. Upstream's cubic companding (`compand_a`) stays at its default off;
+  expose it only if measurements justify it. Start with dequantize-then-attend
+  (upstream's `EXL3_QC_STAGING=2` equivalent); the direct `qc` attention path
+  can follow. Measure VRAM and maximum context on 9B/27B per selectable
+  level; document greedy drift per level like the FLA BF16 note — numerics
+  change is expected, parity is not promised.
+- G3b: paged KV for slot reuse and between-token eviction, extending the
+  "continuous slot eviction" Priority 1 excluded. Largest blast radius here:
+  engine state, snapshot/restore, decode-batching lanes and MTP rollback all
+  touch KV addressing.
+- G3c: RAM/SSD KV offload tiers, un-deferred 2026-12-11 and dependent on
+  G3b's paging. Mirrors upstream's `CPUPageCache`/`DiskPageCache`:
+  `--kv-offload-ram <MiB>` keeps evicted pages in pinned host memory with
+  stream-ordered push/restore on the server's explicit stream, so a restore
+  replaces a re-prefill with one H2D copy per layer tensor; `--kv-offload-disk
+  <dir>:<budgetGiB>` adds a persistent tier with upstream's fingerprint
+  discipline — model identity, cache layer, `--kv-cache-quant` level and a
+  format version — so stale pages can never be restored after a
+  requantization or a numerics change. Std-only: a simple file-based index
+  instead of upstream's sqlite3, and no new crates without approval.
+  Recurrent-state checkpointing stays out of scope (MTP rollback owns it).
+
+*Acceptance:* G3a ships the `--kv-cache-quant` option validating K and V
+against 2–8 bits like `--gpu-weight-mode` validates its modes, reports
+measured VRAM reduction and context extension at fixed VRAM per level, with
+a drift report; G3b preserves output parity under paging and serves more
+than 16 concurrent long-context requests with eviction; G3c restores an
+evicted page from RAM faster than re-prefilling it on a fixture prompt,
+survives a restart from the disk tier with fingerprint invalidation tested,
+and changes nothing while both tiers are off; synthetic tests cover all
+three without models.
+
+#### G4 — Speculation breadth and generation guards (M)
+
+- G4a: n-gram / SAM-style prompt-lookup speculation reusing the existing
+  packed target verification, rollback and adaptive machinery; target-driven
+  sampling is unchanged.
+- G4b: confidence-gated draft length — extend the adaptive pause policy with
+  per-proposal confidence from logits the target already computes (upstream's
+  `draft_confidence.py` concept).
+- G4c: streaming loop detection (upstream's `loop_detect.py` concept: exact
+  or near span repetition), host-side std-only; policy is a metadata flag or
+  an optional stop.
+
+*Acceptance:* G4a reports acceptance rate and a throughput A/B on
+retrieval-heavy prompts with unchanged greedy output when disabled; G4b A/Bs
+story and counting prompts against the current adaptive policy; G4c detects
+fixture loops with zero overhead on clean streams.
+
+#### G5 — Decode graphs, batch scale, and AOT attention (L)
+
+Upstream defaults CUDA graphs on and captures whole decode blocks from
+AOT-compiled Triton cubins (`bc_attn`, `bc_split`); our replay is opt-in and
+packed replay is broken.
+
+- G5a: fix packed graph replay per the
+  [graph entry](#cuda-graph-decode-path--implemented-2026-12-03): preallocated
+  workspaces to avoid graph allocation churn (27B measured 0.10 tok/s) and
+  the `CUDA_ERROR_INVALID_VALUE` replay failure at position 1,403 on the
+  folded-FP16 2B.
+- G5b: raise admission and decode-batch ceilings toward upstream scale
+  (generator 256, decode slots 32) behind the existing VRAM admission-guard
+  pattern; D4 decides whether dense replay becomes default (measured dense
+  gain is only +0.5–2.5%).
+- G5c: port upstream's Triton paged-attention decode/prefill kernels to AOT
+  PTX with the proven [FLA recipe](third_party/exllamav3/fla/README.md)
+  (hash-checked extraction, `ptxas` validation, Candle loader), including an
+  FP16-KV direct path and graph-capture compatibility. This also closes the
+  attention gap (FA2 prefill only versus paged decode kernels).
+
+*Acceptance:* G5a passes the recorded packed A/B acceptance (matching greedy
+SHA, repeated replay, peak VRAM, decode tok/s on 2B and 27B); G5b ceilings
+are VRAM-guarded with eager fallback; G5c matches the F32 reference bit-exact
+or with documented drift, validates on `sm_80` PTX, and reports a
+long-context decode throughput A/B.
+
+#### Deferred / out of scope
+
+- **Tensor-parallel multi-GPU and ROCm** (D2): the validation host is a
+  single RTX 5060 Ti; neither can be validated there and TP has a large
+  blast radius. Revisit only with hardware and approval.
+- New general-purpose dependencies without approval (AGENTS.md).
+- Requantizing EXL3 weights: prohibited without approval.
+
+#### Adoption decisions (resolved 2026-12-11)
+
+- **D1 (G2) — resolved 2026-12-11: `llguidance` approved.** The owner
+  approved the `llguidance` crate (MIT, guidance-ai — the same engine
+  upstream ExLlamaV3's filter imports), revising the earlier std-only
+  resolution. Integrate with `default-features = false` behind our own
+  constraint trait; fallback order is kbnf, then xgrammar-rs. Acceptance
+  additions: the feature-trim spike verifies which default features
+  JSON-schema support requires; the byte-level BPE (or hf-tokenizer) vocab
+  feeds its token parser; and mask placement relative to logprob
+  measurement (logprobs before temperature/top-k/top-p) is settled and
+  tested.
+- **D2 — resolved: TP and ROCm stay out of scope.** The validation host is a
+  single RTX 5060 Ti; neither path can be verified there. Revisit only with
+  hardware and explicit approval.
+- **D3 (G3a) — resolved 2026-12-11, refined same day: a CLI option
+  choosing among upstream's available KV quantizations.**
+  `--kv-cache-quant fp16|K[:V]` (K and V independently 2–8 bits, default
+  `fp16` = today's behavior) selects upstream's `CacheLayer_quant` scheme
+  (32-value groups, H32 rotation, absmax FP16 scales; cubic companding stays
+  at its upstream default off). Greedy drift is not promised as parity (FLA
+  BF16 precedent), so `fp16` remains the default and each level ships with a
+  measured VRAM/context/drift report.
+- **D4 (G5b) — resolved: dense graph replay stays opt-in.** The measured
+  dense gain is only +0.5–2.5% while packed replay is broken (0.10 tok/s on
+  27B; `CUDA_ERROR_INVALID_VALUE` at position 1,403). Revisit promotion only
+  after G5a lands packed parity.
+- **Sequencing — resolved:** G1 alongside Priority 2 (cheap and it improves
+  CUDA trust), then G2 (product value), then G3a and G4, then G5, G3b and
+  G3c (the offload tiers require G3b's paging first).
+  Priority 2 remains the current CI priority; G1 rides with it.
 
 ---
 
