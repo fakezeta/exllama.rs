@@ -446,10 +446,12 @@ Drafted 2026-12-11 from a serving-layer comparison against upstream ExLlamaV3
 `896a4f1` (generator, cache, attention_fn, vendor/fla). It covers the recorded
 cons — determinism variability, the top-k cap, stochastic host copies, the CPU
 batching regression, missing constrained decoding, missing paged/quantized KV,
-missing loop detection / n-gram speculation / draft confidence — and the
-upstream pros: default-on graphs, AOT Triton attention blocks, larger batch
-ceilings, KV economics, and generation guards. Phases are sized S/M/L
-relative to Priority 1's scope.
+missing loop detection / n-gram speculation / draft confidence, plus the
+Qwen3.5 decoder residuals — YaRN context extension, FP16 recurrent-state
+storage, external AR draft models and full CFG grammars — and the upstream
+pros: default-on graphs, AOT Triton attention blocks, larger batch ceilings,
+KV economics, and generation guards. Phases are sized S/M/L relative to
+Priority 1's scope.
 
 Constraints that bind every phase (from [AGENTS.md](AGENTS.md)): std-only
 apart from `serde_json` (the approved `llguidance` crate is the single
@@ -464,10 +466,12 @@ Python or PyTorch at build or runtime.
 |---|---|
 | 2B FP32 baseline SHA variability; top-k cap; stochastic vocab host copies; CPU batching regression | G1 |
 | Grammar-constrained decoding (formatron/llguidance) | G2 |
-| Quantized and paged KV cache; disk/CPU offload | G3 |
-| n-gram/SAM speculation, draft confidence, loop detection | G4 |
-| Default-on graphs, larger batch ceilings, AOT Triton attention | G5 |
+| Quantized and paged KV cache; disk/CPU offload; recurrent-state checkpoint | G3 |
+| n-gram/SAM speculation, draft confidence, loop detection, external AR draft models | G4 |
+| Default-on graphs, larger batch ceilings, AOT Triton attention (incl. `qc` direct path) | G5 |
+| YaRN/RoPE context extension; FP16 recurrent-state storage | G6 |
 | Tensor-parallel multi-GPU; ROCm | Deferred (D2) |
+| Video input; Qwen3.5 MoE variants | Tracked deferral |
 
 #### G1 — Determinism and sampling hygiene (S)
 
@@ -505,17 +509,20 @@ Upstream enforces grammars with formatron/llguidance filters; ours is a
   `response_format: {"type": "json_schema", ...}` and tool-argument schemas.
   Integrate with the existing SSE tool-call holdback so partial JSON is not
   exposed mid-token.
-- G2b: choice/regex constraints (alternation grammar or EBNF-lite) for
-  enumerated outputs.
+- G2b: full context-free grammars through the approved `llguidance` crate
+  (Lark-like syntax, as upstream's `LLGuidanceFilter` exposes), covering
+  choice/regex constraints for enumerated outputs as special cases and
+  using its trigger semantics for tool-call activation.
 
 D1 is resolved (see adoption decisions): `llguidance` is approved, so the
 crate route is primary and the in-house std-only engine is the fallback if
 the feature-trim or vocab-integration spike fails.
 
 *Acceptance:* 100% schema-valid output on a fixture corpus (synthetic,
-fresh-clone runnable); decode overhead measured and bounded (target ≤10%
-tok/s on packed 2B); zero output change when the feature is unused;
-streaming holdback verified for partial JSON.
+fresh-clone runnable); a fixture Lark CFG validates through the same mask
+path; decode overhead measured and bounded (target ≤10% tok/s on packed 2B);
+zero output change when the feature is unused; streaming holdback verified
+for partial JSON.
 
 #### G3 — KV cache economics (L)
 
@@ -529,7 +536,9 @@ disk/CPU offload; we store FP16 KV in row-advancing slots.
   words. Upstream's cubic companding (`compand_a`) stays at its default off;
   expose it only if measurements justify it. Start with dequantize-then-attend
   (upstream's `EXL3_QC_STAGING=2` equivalent); the direct `qc` attention path
-  can follow. Measure VRAM and maximum context on 9B/27B per selectable
+  (upstream's default level 1, online dequant inside the attention kernels)
+  lands with G5c's kernel port — dependency chain G3a storage → G3b paging →
+  G5c kernels. Measure VRAM and maximum context on 9B/27B per selectable
   level; document greedy drift per level like the FLA BF16 note — numerics
   change is expected, parity is not promised.
 - G3b: paged KV for slot reuse and between-token eviction, extending the
@@ -546,7 +555,9 @@ disk/CPU offload; we store FP16 KV in row-advancing slots.
   format version — so stale pages can never be restored after a
   requantization or a numerics change. Std-only: a simple file-based index
   instead of upstream's sqlite3, and no new crates without approval.
-  Recurrent-state checkpointing stays out of scope (MTP rollback owns it).
+  Recurrent/conv state is persisted alongside the KV pages under the same
+  fingerprint discipline (mirroring upstream's `EXL3RCS1` state records);
+  in-memory rewind stays owned by the MTP rollback.
 
 *Acceptance:* G3a ships the `--kv-cache-quant` option validating K and V
 against 2–8 bits like `--gpu-weight-mode` validates its modes, reports
@@ -555,10 +566,11 @@ a drift report; G3b preserves output parity under paging and serves more
 than 16 concurrent long-context requests with eviction; G3c restores an
 evicted page from RAM faster than re-prefilling it on a fixture prompt,
 survives a restart from the disk tier with fingerprint invalidation tested,
+round-trips a persisted recurrent state to an identical decode continuation,
 and changes nothing while both tiers are off; synthetic tests cover all
 three without models.
 
-#### G4 — Speculation breadth and generation guards (M)
+#### G4 — Speculation breadth and generation guards (L)
 
 - G4a: n-gram / SAM-style prompt-lookup speculation reusing the existing
   packed target verification, rollback and adaptive machinery; target-driven
@@ -569,11 +581,20 @@ three without models.
 - G4c: streaming loop detection (upstream's `loop_detect.py` concept: exact
   or near span repetition), host-side std-only; policy is a metadata flag or
   an optional stop.
+- G4d: external AR draft models driving the Qwen3.5 target through the
+  existing packed verification, rollback and adaptive machinery (upstream's
+  `draft_model` + `draft_cache` concept); drafter architectures limited to
+  registered decoders, Qwen3.5 dense first. Respect upstream's recorded
+  limits: recurrent MTP draft models are unsupported, and speculation with
+  many parallel jobs is likely not advantageous — guard the interaction
+  with decode batching.
 
 *Acceptance:* G4a reports acceptance rate and a throughput A/B on
 retrieval-heavy prompts with unchanged greedy output when disabled; G4b A/Bs
 story and counting prompts against the current adaptive policy; G4c detects
-fixture loops with zero overhead on clean streams.
+fixture loops with zero overhead on clean streams; G4d accepts drafts from
+an external AR drafter on fixture prompts with target-driven sampling
+unchanged and the batching guard exercised.
 
 #### G5 — Decode graphs, batch scale, and AOT attention (L)
 
@@ -592,15 +613,41 @@ packed replay is broken.
   gain is only +0.5–2.5%).
 - G5c: port upstream's Triton paged-attention decode/prefill kernels to AOT
   PTX with the proven [FLA recipe](third_party/exllamav3/fla/README.md)
-  (hash-checked extraction, `ptxas` validation, Candle loader), including an
-  FP16-KV direct path and graph-capture compatibility. This also closes the
-  attention gap (FA2 prefill only versus paged decode kernels).
+  (hash-checked extraction, `ptxas` validation, Candle loader), including the
+  FP16-KV and quantized-KV (`qc`, upstream `EXL3_QC_STAGING=1` equivalent)
+  direct paths and graph-capture compatibility. This also closes the
+  attention gap (FA2 prefill only versus paged decode kernels) and lands
+  G3a's online-dequant attention.
 
 *Acceptance:* G5a passes the recorded packed A/B acceptance (matching greedy
 SHA, repeated replay, peak VRAM, decode tok/s on 2B and 27B); G5b ceilings
 are VRAM-guarded with eager fallback; G5c matches the F32 reference bit-exact
 or with documented drift, validates on `sm_80` PTX, and reports a
 long-context decode throughput A/B.
+
+#### G6 — Decoder math and state parity (M)
+
+Qwen3.5 residuals that no other phase covers, verified against upstream
+`896a4f1`:
+
+- G6a: YaRN/RoPE context extension mirroring upstream's `util/rope.py`
+  (`yarn_get_mscale`, `mscale_all_dim` folding, the Qwen3.5 mrope-section
+  path). A CLI knob (e.g. `--rope-scale <factor>`, reading or overriding the
+  checkpoint's `rope_scaling`) applied to the partial-RoPE rotated dims
+  while preserving the unrotated tail. Validate cos/sin and the folded
+  softmax scale against upstream on fixtures; long-context greedy A/B on a
+  supported checkpoint.
+- G6b: FP16 recurrent-state storage behind `--recurrent-state-dtype
+  fp16|fp32`, default `fp32` (today's behavior), mirroring upstream's
+  `recurrent_dtype` (upstream defaults to half): conv rings and GDN state
+  stored in FP16 while scans still compute in FP32 with one rounding per
+  pass. Ship per-slot VRAM savings and a drift report; revisit the default
+  with data, citing upstream's documented distribution impact.
+
+*Acceptance:* G6a matches upstream's rope computation on fixtures (cos/sin
+and folded scale) and records a long-context A/B; G6b keeps FP32 as the
+default, reports FP16 drift and VRAM savings on 9B/27B, and synthetic tests
+cover both without models.
 
 #### Deferred / out of scope
 
@@ -609,6 +656,12 @@ long-context decode throughput A/B.
   blast radius. Revisit only with hardware and approval.
 - New general-purpose dependencies without approval (AGENTS.md).
 - Requantizing EXL3 weights: prohibited without approval.
+- **Tracked for a future plan (deferred 2026-12-11):** video input for
+  Qwen3.5-VL (upstream's `qwen3_vl.py` video path; still-image support
+  stays) and the Qwen3.5 MoE variants (`Qwen3_5MoeModel`,
+  `Qwen3_5VLMoeModel`, `Qwen3_5MoeMTPModel`). The AGENTS.md scope
+  expansion was recorded on 2026-12-11; each item still needs its own
+  parity fixtures before scheduling.
 
 #### Adoption decisions (resolved 2026-12-11)
 
@@ -618,8 +671,8 @@ long-context decode throughput A/B.
   resolution. Integrate with `default-features = false` behind our own
   constraint trait; fallback order is kbnf, then xgrammar-rs. Acceptance
   additions: the feature-trim spike verifies which default features
-  JSON-schema support requires; the byte-level BPE (or hf-tokenizer) vocab
-  feeds its token parser; and mask placement relative to logprob
+  JSON-schema and Lark-CFG support require; the byte-level BPE
+  (or hf-tokenizer) vocab feeds its token parser; and mask placement relative to logprob
   measurement (logprobs before temperature/top-k/top-p) is settled and
   tested.
 - **D2 — resolved: TP and ROCm stay out of scope.** The validation host is a
@@ -637,10 +690,11 @@ long-context decode throughput A/B.
   dense gain is only +0.5–2.5% while packed replay is broken (0.10 tok/s on
   27B; `CUDA_ERROR_INVALID_VALUE` at position 1,403). Revisit promotion only
   after G5a lands packed parity.
-- **Sequencing — resolved:** G1 alongside Priority 2 (cheap and it improves
-  CUDA trust), then G2 (product value), then G3a and G4, then G5, G3b and
-  G3c (the offload tiers require G3b's paging first).
-  Priority 2 remains the current CI priority; G1 rides with it.
+- **Sequencing — resolved, amended 2026-12-11:** G1 alongside Priority 2
+  (cheap and it improves CUDA trust), then G2 (product value, full CFG
+  included), then G3a, G4 and G6 (G4d after G4a/b), then G5 and G3b, then
+  G3c (the offload tiers require G3b's paging first; G5c lands G3a's `qc`
+  direct path). Priority 2 remains the current CI priority; G1 rides with it.
 
 ---
 

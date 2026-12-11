@@ -11,8 +11,13 @@ priorities or measured results change. Commit only when explicitly authorized.
   Multimodal checkpoints are supported via `--vision cpu|gpu` (`src/vision.rs`,
   chat `image_url` parts); the vision tower is config-driven across the Qwen
   vision family (Qwen3-VL / Qwen3.5 / Qwen4 towers, deepstack included —
-  expansion approved 2026-12-09). The MTP draft head runs via `--mtp` (GPU
-  preferred, CPU fallback with the selected decoder backend).
+  expansion approved 2026-12-09). Video input on the Qwen3.5-VL path and
+  the Qwen3.5 MoE decoder variants (`Qwen3_5MoeModel`,
+  `Qwen3_5VLMoeModel`, `Qwen3_5MoeMTPModel`) are approved scope
+  expansions (2026-12-11), tracked as future work in the Priority 4
+  deferrals of [IMPROVEMENT_PLAN.md](IMPROVEMENT_PLAN.md); each needs its
+  own parity fixtures before scheduling. The MTP draft head runs via
+  `--mtp` (GPU preferred, CPU fallback with the selected decoder backend).
   See the [vision setup instructions](README.md#still-image-input) for device
   requirements and the startup fix in v0.13.0.
 - Keep HTTP, the default tokenizer/regex, PRNG, and dequantization std-only
