@@ -58,12 +58,15 @@ for the historical checklist, see the [archive](docs/archive/todo.md).
 
 ## Open priorities
 
-Priority 1 is complete within its decode-only scheduler scope; execution now
-continues with **2 → 3**. Cross-request prefill and continuous slot eviction
-remain outside that scope. See the [contributor guide](AGENTS.md) for project
-constraints. **Priority 4 — upstream gap closure** was adopted on
-2026-12-11 with its decisions D1–D4 resolved; G1 runs alongside Priority 2,
-then the Priority 4 sequencing applies (see its adoption decisions).
+Priority 1 is complete within its decode-only scheduler scope. Priority 2 was
+resolved on 2026-12-12: the owner judged the documented manual GPU-host
+protocol adequate, so no CI GPU gate is added. Execution continues with
+**G1**, then the Priority 4 sequencing (G2 → G3a → G4 → G6 → G5 → G3b →
+G3c); Priority 3 stays optional. Cross-request prefill and continuous slot
+eviction remain outside the Priority 1 scheduler scope. See the
+[contributor guide](AGENTS.md) for project constraints. **Priority 4 —
+upstream gap closure** was adopted on 2026-12-11 with its decisions D1–D4
+resolved (see its adoption decisions).
 
 ### Priority 1 — Batched / continuous inference across requests (COMPLETE; CUDA acceptance validated 2026-12-11)
 
@@ -418,15 +421,24 @@ matching eager-MTP results on both 27B prompts. This is a default-policy
 change, not additional cross-platform hardware validation or proof of
 eager output identity.
 
-### Priority 2 — GPU coverage in CI
+### Priority 2 — GPU coverage in CI (RESOLVED 2026-12-12: manual protocol adequate)
 
-Real-GPU correctness and throughput are not exercised by CI (only candle CPU
-device tests). Keep `cuda_*` tests serial (per-device module cache) and use the
-[packed-mode benchmark](docs/testing.md#real-model-benchmarks) to establish
-repeatability before adding a GPU regression gate. FlashAttention 2 passed
-[the Windows CUDA A/B](#flashattention-2-for-cuda-text-prefill) with a native
-build. Confirm that the headless CUDA release artifact can launch FA2 on
-`sm_120` via its generic PTX.
+Owner decision 2026-12-12: the documented manual GPU-host protocol is
+adequate GPU coverage; no CI GPU regression gate is added (GitHub-hosted
+runners have no NVIDIA GPU, and a self-hosted runner on the 5060 Ti host was
+declined). The verification the task carried is satisfied by:
+
+- the serial `cuda_*` suite, ragged-decode-batch parity for dense and packed
+  weights, and the two-request A/B (CUDA acceptance, 2026-12-11; recorded
+  under Priority 1);
+- the [packed-mode benchmark](docs/testing.md#real-model-benchmarks)
+  repeatability protocol, run manually on the GPU host;
+- FA2 on `sm_120`: all bundles assemble for `sm_80`/`sm_120` via generic
+  PTX, and the v0.15.1 Windows CUDA release archive logged both FLA and FA2
+  activation on packed 9B/27B (spot check).
+
+Future GPU validation follows the manual protocol in
+[docs/testing.md](docs/testing.md).
 
 ### Priority 3 — Feature exploration (optional, only after 1–2)
 
@@ -482,13 +494,119 @@ Python or PyTorch at build or runtime.
    reproduced 6/6). Suspects: nondeterministic reduction order in the fused
    pointwise/softmax ops, atomic accumulation, or uninitialized reads. Fix or
 document the source; determinism is a serving property.
+
+   **Probe result (2026-12-12, `g1_determinism.ps1`, v0.15.2 host build):**
+   not reproduced. Eight timed 64-token greedy runs per arm on both 2B
+   checkpoints (eager packed path, context 1024, basalt stopped) produced one
+   SHA per arm, and the baseline and FP16 arms matched each other's greedy
+   output. All nine responses per arm are bit-identical in token IDs,
+   selected logprobs and top-3 entries, so no residual within-arm drift below
+   the argmax-flip threshold was observed. Cross-arm logprobs differ at 62 of
+   64 positions (max |delta| 0.023 nats on `qwen3.8_2`, 0.012 on
+   `qwen3.5_2_4bpw`) with zero token mismatches: FP16-activation noise stays
+   below tie margins on this prompt. The acceptance criterion (six
+   consecutive greedy runs, one SHA, both checkpoints) is met with margin;
+   the historical variability predates this build and is not bisected. Side
+   finding: `EXLLAMA_DISABLE_FUSED=1` on packed CUDA served health but
+   completed no request within 180 s (zero `[prompt]` log lines); the
+   fused-disabled A/B path needs its own investigation before it can serve
+   as a hypothesis probe.
 2. Raise `MAX_TOP_K` (1024, `src/params.rs`) by replacing the repeated-argmax
    fallback with a real top-k (device-side partial selection or a host heap
    over filtered logits).
+
+   **Implemented 2026-12-12 (local checks green; host validation pending):**
+   the device sampler no longer selects candidates on device. Stochastic
+   sampling copies the penalty-adjusted logits to the host once per token —
+   the same vocab-sized D2H the old inverse-CDF walk already needed — and
+   both samplers route through one shared core (`engine::sample_adjusted`:
+   O(n) partition + O(k log k) sort of the retained candidates), so
+   selection, tie order and nucleus semantics are identical by construction.
+   The repeated-argmax loop, the device nucleus threshold search and
+   `inverse_cdf` are removed; `MAX_TOP_K` is now 8192, bounding host work
+   per token instead of device memory. Local acceptance: top-k 4096 matches
+   an independent sorted reference on synthetic vocabs (8,192 and the full
+   248,320, bounded footprint), boundary ties are deterministic, and the
+   device plumbing matches the core at top-k 4096 on the CPU device;
+   fmt/clippy/tests pass (157 default / 207 `gpu`). Intentional divergence:
+   for top_k>0 or top_p<1 the device CDF walk changes from token-id order
+   to sorted order, so the same seed may select a different token than
+   v0.15.2 (distribution parity; per-build determinism kept; the default
+   top_k=0/top_p=1 path keeps token-id order).
+
+   **Host validation 2026-12-12 (RTX 5060 Ti; pre-G1.2 exe preserved as
+   `exllama-server-v0.15.2-pre-g12.exe`):** `gpu-cuda` release build clean;
+   serial `cuda_` suite **25 passed / 0 failed / 5 ignored**. The
+   `g12_topk_ab.ps1` A/B (5 timed runs per profile, eager solo decode,
+   temperature 0.8, seed 42) ran twice: **top_k=1024 improved 4.5–5.2×**
+   (old device repeated-argmax medians 7.0–7.2 tok/s vs new 31.1–37.9);
+   **top_k=4096 works** on the new build (31.3–38.3 tok/s, 5/5 identical
+   outputs); every build×profile was deterministic (shas 5/5). The k0
+   profile's outputs stayed byte-identical across builds; k1024 outputs
+   differed only from first_diff_idx=4 (the documented CDF-order change).
+   The default no-filter profile (top_k=0) measured ~2% below the old build
+   (pooled medians 0.982 / 0.976 across the two checkpoints; per-run ratios
+   0.96–1.01 straddle the 0.98 band): the vocabulary-sized exp work moved
+   from the GPU to the host critical path (~0.7 ms/token), partly offset by
+   removing four device kernels.
+
+   **Decision (2026-12-12): the no-filter fast path was restored.** The
+   default profile (top_k off, top_p >= 1) softmaxes on device and walks
+   the copied weights on the host again (v0.15.2 code verbatim), keeping
+   k0 byte-identical to v0.15.2 in behavior and performance; the shared
+   host core still owns all candidate selection (top_k > 0 / top_p < 1),
+   where the 4.5–5.2× win and the raised cap live. `inverse_cdf` and its
+   full-vocab test returned.
+
+   **Final A/B (2026-12-12, fast-path build):** serial `cuda_` suite
+   **25/0/5** on the final binary. k0 outputs are byte-identical to the
+   old build on both checkpoints (the restored path provably runs v0.15.2);
+   k0 timing ratios on that identical code ranged 0.96–1.01 across the
+   three A/B runs — the flagged 0.967 on `qwen3.5_2_4bpw` is a false
+   positive, as the 0.98 band is tighter than this host's ~±3% noise floor
+   on the ~26 ms-per-token k0 path. k1024 kept **4.6–5.1×** (old 7.0–7.2 vs
+   new 31–38 tok/s, stable across runs); k4096 ran 33–36 tok/s with 5/5
+   identical outputs; every build×profile deterministic (shas 5/5).
+   **G1.2 complete.**
 3. Shrink stochastic-sampling host copies: filter and rank on device with
    custom ops, copy only the candidate set. Never use candle 0.11
    `Tensor::cumsum` on a vocabulary vector (it materializes an n×n triangular
    matrix); use a chunked or fused custom kernel instead.
+
+   **Baseline measured 2026-12-12 (sandbox CPU, release, vocab 248,320; the
+   sandbox is noisy — unchanged code paths moved ±20–40% between process
+   runs, so in-process alternating A/Bs are the reference):** host
+   `sample_adjusted` per call ≈ 1.3–2.3 ms for k=1024…8192 (the k-sort
+   dominates). The k=0 fast path originally recomputed the vocab-sized f32
+   exp twice per token; the single-exp-pass scratch restructure
+   (thread-local; measured **0.75–0.88×** of the two-pass structure —
+   two-pass ~2.7–2.8 ms, scratch ~2.1–2.3 ms — with bit-identical draws
+   asserted in the A/B) is in. Device per-token overhead: filtered path ≈
+   copy (~0.2–0.3 ms for 1 MB) + host core (1.3–1.4 ms) ≈ **1.6–1.7 ms**;
+   k0 path ≈ device softmax + copy + weight walk ≈ 0.6–0.8 ms. CPU
+   per-lane sampling remains large relative to CPU decode speed — feeds the
+   G1.4 CPU-batching question.
+
+   **Design (G1.3a, filtered path — top_k active):** four histogram PTX
+   kernels do an exact MSD radix select of the k-th score value (monotone
+   f32→u32 bit map, 8-bit passes, 256-bin histograms D2H'd at 1 KB each for
+   host-side bucket arithmetic), then one compaction kernel writes
+   (idx, score) pairs for all scores ≥ the threshold into a 2k-capacity
+   buffer with an overflow flag; overflow (pathological ties) falls back to
+   the current full-copy path. Host finalizes deterministically: sort by
+   (score desc, idx asc), truncate to k, then the existing nucleus/CDF
+   logic. Bytes per token drop from ~1 MB to ~8 KB (k=1024) – 128 KB
+   (k=8192); est. overhead ~0.3–0.6 ms. Tie rule becomes lowest-index-first
+   on the device path (CPU `select_nth` stays unstable): tied weights are
+   equal, so distributions match and only token identity on exact boundary
+   ties can differ across paths — documented alongside the CDF-order
+   divergence. PTX follows the fused.rs fallback pattern (unavailable →
+   full-copy path) and `ptxas -arch=sm_80` validation.
+
+   **G1.3b (unfiltered k0 path, deferred):** one block-level chunked-scan
+   kernel replicating the current f32-exp/f64-accumulation/token-order walk
+   in-kernel would remove the 1 MB copy entirely (~0.6–0.8 ms → ~0.2–0.4
+   ms); scheduled after G1.3a proves the kernel pattern on this codebase.
 4. Remeasure CPU batched concurrency: the Priority 1 CPU A/B recorded 0.80×
    and 0.94× against independent concurrent pairs. Fix the scheduler overhead
    or gate batching to measured wins.
@@ -695,7 +813,9 @@ cover both without models.
   (cheap and it improves CUDA trust), then G2 (product value, full CFG
   included), then G3a, G4 and G6 (G4d after G4a/b), then G5 and G3b, then
   G3c (the offload tiers require G3b's paging first; G5c lands G3a's `qc`
-  direct path). Priority 2 remains the current CI priority; G1 rides with it.
+  direct path). Amended 2026-12-12: Priority 2 resolved by owner decision
+  (manual protocol adequate); G1 is the first active task, then the
+  sequencing above applies.
 
 ---
 
