@@ -227,6 +227,8 @@ executed over SSH.
 | [`packed_fp16_ab.ps1`](../packed_fp16_ab.ps1) | Eager packed FP32 vs FP16 activations | Warmup then three 64-token greedy requests per mode by default. Hashes both reasoning and content. Supports `-ModelsRoot`, `-Models`, `-Exe`, `-Port`, and `-Fp16First`. |
 | [`graph_ab.ps1`](../graph_ab.ps1) | Eager vs CUDA-graph decode | Run separately with `-Mode baseline` and `-Mode graph`. Verify capture in the log. Hashes visible content only. |
 | [`overlap_ab.ps1`](../overlap_ab.ps1) | Sequential vs concurrent request pairs | Compare pair wall-clock time, not per-request decode rate alone. Use a dedicated test host; the script can stop other `exllama-server` processes if startup fails. |
+| [`g1_determinism.ps1`](../g1_determinism.ps1) | Repeat-request determinism probe (G1.1) | One server per model/arm; warmup plus timed 64-token greedy requests with logprobs, then per-run SHA and first-divergence analysis. Arms `baseline`, `fp16` by default; `nofused` is opt-in because the fused-disabled packed path hung its warmup request on 2026-12-12. A failed arm does not abort the sweep. |
+| [`g12_topk_ab.ps1`](../g12_topk_ab.ps1) | Old-vs-new sampling A/B (G1.2) | One server per model×build; `k0`/`k1024` profiles on both builds, `k4096` on the new build only (the old parse rejects it). Warmup plus timed 64-token stochastic requests with logprobs; records median tok/s, SHA groups and cross-build first-divergence, with a new/old median ≥ 0.98 verdict band. Point `-OldExe` at the preserved pre-change binary. |
 
 For example, to test the packed 27B checkpoint in both orders:
 
