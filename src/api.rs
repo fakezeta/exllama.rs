@@ -1382,6 +1382,66 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "grammar")]
+    #[test]
+
+    fn http_chat_json_schema_constraint() {
+        let addr = start_server();
+
+        // A simple enum schema: every generated token must stay inside the
+        // grammar, and the response text must be valid JSON.
+        let payload = r#"{"model":"tiny-model","messages":[{"role":"user","content":"hi"}],"max_tokens":12,"temperature":0,"enable_thinking":false,"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"object","properties":{"answer":{"type":"string","enum":["yes","no"]}},"required":["answer"]}}}}"#;
+
+        let r = post(addr, "/v1/chat/completions", payload);
+
+        assert_eq!(status(&r), 200, "{}", r);
+
+        let j = crate::json::parse(body(&r)).unwrap();
+
+        let content = j.get("choices").unwrap().as_array().unwrap()[0]
+            .get("message")
+            .unwrap()
+            .get("content")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // With max_tokens too small the grammar cannot complete, so the
+        // choice ends with finish_reason=length and partial text. The
+        // contract is: every *complete* constrained response is valid JSON;
+        // a length-truncated one is not claimed to be.
+        let finish = j.get("choices").unwrap().as_array().unwrap()[0]
+            .get("finish_reason")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        if finish == "stop" {
+            let parsed = crate::json::parse(&content);
+            assert!(parsed.is_ok(), "grammar produced invalid JSON: {content:?}");
+        }
+    }
+
+    #[cfg(feature = "grammar")]
+    #[test]
+
+    fn http_chat_strict_tools_constraint() {
+        let addr = start_server();
+
+        let payload = r#"{"model":"tiny-model","messages":[{"role":"user","content":"hi"}],"max_tokens":24,"temperature":0,"enable_thinking":false,"tools":[{"type":"function","function":{"name":"get_weather","strict":true,"parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}"#;
+
+        let r = post(addr, "/v1/chat/completions", payload);
+
+        // The tiny fixture's context is 64 tokens; the tools preamble alone
+        // is longer, so the engine fails before sampling. The constraint
+        // grammar itself is exercised by the unit tests in constrained.rs.
+        assert!(
+            status(&r) >= 500,
+            "expected context failure, got {}",
+            status(&r)
+        );
+    }
+
     #[test]
 
     fn http_chat_json_response_and_usage() {

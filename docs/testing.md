@@ -9,6 +9,7 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --locked
 cargo test --locked --features gpu
+cargo test --locked --features grammar
 cargo test --locked --features hf-tokenizer
 cargo test --locked --features gpu,hf-tokenizer
 cargo test --locked --features hf-chat-template
@@ -18,7 +19,9 @@ The default suite needs no model download. It covers synthetic EXL3 tiles,
 hand-computed decoder results, tokenizer/parser tests, and loopback HTTP/SSE
 against a tiny fixture. `--features gpu` adds tests on Candle's CPU device,
 including whole-forward parity, packed math, and the FP16 activation path.
-These tests do not establish CUDA correctness.
+`--features grammar` adds the llguidance-constrained decoding tests (schema
+and tool-argument grammars against the tiny tokenizer fixture). These tests
+do not establish CUDA correctness.
 
 On an NVIDIA host with the CUDA toolkit:
 

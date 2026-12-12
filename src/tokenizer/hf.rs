@@ -16,7 +16,7 @@ pub(super) struct Tokenizer {
     inner: HfTokenizer,
     missing: Vec<ExtraToken>,
     literals: HashMap<u32, String>,
-    special: HashSet<u32>,
+    pub(super) special: HashSet<u32>,
     pub(super) vocab_size: usize,
     pub(super) eos_ids: Vec<u32>,
     pub(super) extra_eos_ids: Vec<u32>,
@@ -201,6 +201,18 @@ impl Tokenizer {
         }
         out.push_str(&self.decode_base(&span)?);
         Ok(out)
+    }
+
+    /// Raw bytes of one vocabulary entry, for the constrained-decoding
+    /// token trie (G2). Sidecar literals decode directly; base tokens go
+    /// through the incremental decoder with no pending prefix.
+    pub(super) fn token_bytes(&self, id: u32) -> Vec<u8> {
+        if let Some(text) = self.literals.get(&id) {
+            return text.as_bytes().to_vec();
+        }
+        self.decode_base(&[id])
+            .map(String::into_bytes)
+            .unwrap_or_default()
     }
 
     fn decode_base(&self, ids: &[u32]) -> Result<String, String> {

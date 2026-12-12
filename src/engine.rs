@@ -886,12 +886,42 @@ impl Engine {
         let mut decoder = self.tokenizer.stream();
         let mut output_stopped = false;
         let mut finish = String::from("length");
+        // Grammar-constrained decoding (G2): one matcher per choice, compiled
+        // against this server's tokenizer. MTP speculation stays off while a
+        // constraint is active — draft tokens bypass the target sampler, so
+        // they could never be grammar-checked before verification.
+        #[cfg(feature = "grammar")]
+        let mut constraint = params.constraint.clone();
+        #[cfg(feature = "grammar")]
+        let constrained = constraint.is_some();
+        #[cfg(feature = "grammar")]
+        if constrained {
+            if let Some(c) = constraint.as_mut() {
+                let mut eos = self.eos_token_ids.clone();
+                eos.extend_from_slice(self.tokenizer.eos_ids());
+                eos.extend_from_slice(self.tokenizer.extra_eos_ids());
+                c.start(&self.tokenizer, &eos)?;
+            }
+        }
+        // Without the grammar feature the constraint paths compile out and
+        // `constrained` stays false. The GPU sampling block reads it; the
+        // non-GPU block does not (its grammar branch is cfg-gated).
+        #[cfg(not(feature = "grammar"))]
+        #[cfg_attr(not(feature = "gpu"), allow(unused_variables))]
+        let constrained = false;
         // MTP draft queue: only target samples are emitted. The usual sampler
         // consumes one random draw per token, even with batched target logits.
         let mut draft = std::collections::VecDeque::new();
         let mut proposed_count = 0usize;
         let mut accepted_count = 0usize;
         let mut verification_batches = 0usize;
+        #[cfg(feature = "grammar")]
+        let mut adaptive_mtp = if constrained {
+            None
+        } else {
+            model.adaptive_mtp_limit().map(AdaptiveMtp::new)
+        };
+        #[cfg(not(feature = "grammar"))]
         let mut adaptive_mtp = model.adaptive_mtp_limit().map(AdaptiveMtp::new);
 
         #[cfg(feature = "gpu")]
@@ -949,57 +979,104 @@ impl Engine {
             }
             // On the device path the logits never leave the GPU: sample there
             // and receive only the token id (plus compact logprob info).
+            // With a grammar constraint active the device sampler is not used
+            // (masks live on the host); the logits are copied back instead.
             #[cfg(feature = "gpu")]
-            let (tok, lp_info) = if device_sampling {
-                let sampled =
-                    model.sample_device(&device_spec, &completion, rng.next_f64() as f32)?;
-                let info = params.logprobs.then(|| TokenLogprob {
-                    token: self.tokenizer.decode(&[sampled.token], false),
-                    token_id: sampled.token,
-                    logprob: sampled.logprob,
-                    top: sampled
-                        .top
-                        .into_iter()
-                        .map(|(id, lp)| Logprob {
-                            token: self.tokenizer.decode(&[id], false),
-                            token_id: id,
-                            logprob: lp,
-                        })
-                        .collect(),
-                });
-                (sampled.token, info)
-            } else {
-                let tok = sample(&logits, params, &mut rng, &completion);
-                (
-                    tok,
-                    params.logprobs.then(|| {
-                        logprob_info(
-                            &logits,
-                            params,
-                            &completion,
-                            tok,
-                            params.top_logprobs,
-                            &self.tokenizer,
-                        )
-                    }),
-                )
+            let (tok, lp_info) = {
+                if device_sampling && !constrained {
+                    let sampled =
+                        model.sample_device(&device_spec, &completion, rng.next_f64() as f32)?;
+                    let info = params.logprobs.then(|| TokenLogprob {
+                        token: self.tokenizer.decode(&[sampled.token], false),
+                        token_id: sampled.token,
+                        logprob: sampled.logprob,
+                        top: sampled
+                            .top
+                            .into_iter()
+                            .map(|(id, lp)| Logprob {
+                                token: self.tokenizer.decode(&[id], false),
+                                token_id: id,
+                                logprob: lp,
+                            })
+                            .collect(),
+                    });
+                    (sampled.token, info)
+                } else if constrained {
+                    #[cfg(feature = "grammar")]
+                    let (t, lp) = sample_constrained(
+                        &logits,
+                        params,
+                        &mut rng,
+                        &completion,
+                        constraint.as_mut().unwrap().sampler().unwrap(),
+                        &self.tokenizer,
+                    )?;
+                    #[cfg(not(feature = "grammar"))]
+                    let (t, lp) = (0, None);
+                    (t, lp)
+                } else {
+                    let tok = sample(&logits, params, &mut rng, &completion);
+                    (
+                        tok,
+                        params.logprobs.then(|| {
+                            logprob_info(
+                                &logits,
+                                params,
+                                &completion,
+                                tok,
+                                params.top_logprobs,
+                                &self.tokenizer,
+                            )
+                        }),
+                    )
+                }
             };
             #[cfg(not(feature = "gpu"))]
             let (tok, lp_info) = {
-                let tok = sample(&logits, params, &mut rng, &completion);
-                (
-                    tok,
-                    params.logprobs.then(|| {
-                        logprob_info(
-                            &logits,
-                            params,
-                            &completion,
-                            tok,
-                            params.top_logprobs,
-                            &self.tokenizer,
-                        )
-                    }),
-                )
+                #[cfg(feature = "grammar")]
+                if constrained {
+                    let (t, lp) = sample_constrained(
+                        &logits,
+                        params,
+                        &mut rng,
+                        &completion,
+                        constraint.as_mut().unwrap().sampler().unwrap(),
+                        &self.tokenizer,
+                    )?;
+                    (t, lp)
+                } else {
+                    let tok = sample(&logits, params, &mut rng, &completion);
+                    (
+                        tok,
+                        params.logprobs.then(|| {
+                            logprob_info(
+                                &logits,
+                                params,
+                                &completion,
+                                tok,
+                                params.top_logprobs,
+                                &self.tokenizer,
+                            )
+                        }),
+                    )
+                }
+                #[cfg(not(feature = "grammar"))]
+                {
+                    let tok = sample(&logits, params, &mut rng, &completion);
+                    (
+                        tok,
+                        params.logprobs.then(|| {
+                            logprob_info(
+                                &logits,
+                                params,
+                                &completion,
+                                tok,
+                                params.top_logprobs,
+                                &self.tokenizer,
+                            )
+                        }),
+                    )
+                }
             };
             if self.eos_token_ids.contains(&tok) || params.stop_tokens.contains(&tok) {
                 finish = "stop".into();
@@ -1056,6 +1133,23 @@ impl Engine {
                 output_stopped = true;
                 finish = "stop".into();
                 break;
+            }
+            // Grammar-constrained decoding (G2): commit the sampled token
+            // and finish when the grammar reports completion. The token is
+            // already emitted above; the stop here only ends the loop.
+            #[cfg(feature = "grammar")]
+            if constrained {
+                let done = constraint
+                    .as_mut()
+                    .unwrap()
+                    .sampler()
+                    .unwrap()
+                    .commit(tok)?;
+                if done {
+                    output_stopped = true;
+                    finish = "stop".into();
+                    break;
+                }
             }
             let mut verified = false;
             if !matched_draft {
@@ -1416,6 +1510,108 @@ pub(crate) fn sample(logits: &[f32], params: &Params, rng: &mut Rng, history: &[
     // each consumed exactly one draw before, so seed sequences are unchanged.
     let u = rng.next_f64();
     sample_adjusted(logits, temp, params.top_k, params.top_p as f64, u)
+}
+
+/// Grammar-constrained sampling step (G2). Applies penalties/logit bias, then
+/// the grammar mask, then the ordinary temperature/top-k/top-p selection and
+/// the same logprob measurement as the unconstrained path — so reported
+/// probabilities come from the masked distribution the token was drawn from.
+/// The committed token is *not* fed to the grammar here; the decode loop
+/// calls [`ConstrainedSampler::commit`] after streaming, so a client
+/// disconnect mid-token cannot desync the matcher from the emitted text.
+#[cfg(feature = "grammar")]
+pub(crate) fn sample_constrained(
+    logits: &[f32],
+    params: &Params,
+    rng: &mut Rng,
+    history: &[u32],
+    sampler: &mut dyn crate::constrained::ConstrainedSampler,
+    tokenizer: &Tokenizer,
+) -> Result<(u32, Option<TokenLogprob>), String> {
+    let mut buf = Vec::new();
+    let logits = prepare_logits(logits, params, history, &mut buf);
+    let allowed = sampler.allowed_tokens()?;
+    // Copy into a scratch buffer: prepare_logits may return the input slice
+    // unchanged, and masking must not corrupt the caller's logits (the next
+    // decode step reuses them for logprobs of other choices... and for
+    // determinism of the unconstrained path).
+    let mut masked = vec![0.0f32; logits.len()];
+    masked.copy_from_slice(logits);
+    crate::constrained::apply_mask(&mut masked, &allowed)?;
+
+    let temp = params.temperature;
+    let tok = if temp <= 0.0 {
+        argmax(&masked)
+    } else {
+        let u = rng.next_f64();
+        sample_adjusted(&masked, temp, params.top_k, params.top_p as f64, u)
+    };
+    let info = params
+        .logprobs
+        .then(|| logprob_info_masked(&masked, history, tok, params.top_logprobs, tokenizer));
+    Ok((tok, info))
+}
+
+/// Logprob measurement over an already-processed (penalized and masked)
+/// distribution. Same convention as `logprob_info`: max-subtracted softmax
+/// over the processed slice, bounded top-k alternatives, token text decoded
+/// through the server tokenizer.
+#[cfg(feature = "grammar")]
+fn logprob_info_masked(
+    p: &[f32],
+    _history: &[u32],
+    tok: u32,
+    top_n: usize,
+    tokenizer: &Tokenizer,
+) -> TokenLogprob {
+    let (max, sum) = if p.is_empty() {
+        (0.0f64, 1.0f64)
+    } else {
+        let max = p.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let max = if max.is_finite() { max } else { 0.0 };
+        let sum: f64 = p.iter().map(|&v| (v as f64 - max).exp()).sum();
+        (max, sum)
+    };
+    let lp = |v: f32| (v as f64 - max - sum.ln()) as f32;
+
+    let k = top_n.min(p.len());
+    let mut top: Vec<(usize, f32)> = Vec::with_capacity(k);
+    for (i, &v) in p.iter().enumerate() {
+        if !v.is_finite() {
+            continue;
+        }
+        if top.len() < k {
+            top.push((i, v));
+            if top.len() == k {
+                top.sort_unstable_by(|a, b| {
+                    b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+        } else if k > 0 && v > top[k - 1].1 {
+            top[k - 1] = (i, v);
+            let mut j = k - 1;
+            while j > 0 && top[j].1 > top[j - 1].1 {
+                top.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+    }
+    let top = top
+        .into_iter()
+        .map(|(id, v)| Logprob {
+            token: tokenizer.decode(&[id as u32], false),
+            token_id: id as u32,
+            logprob: lp(v),
+        })
+        .collect();
+
+    let id = (tok as usize).min(p.len().saturating_sub(1));
+    TokenLogprob {
+        token: tokenizer.decode(&[tok], false),
+        token_id: tok,
+        logprob: p.get(id).map(|&v| lp(v)).unwrap_or(f32::NEG_INFINITY),
+        top,
+    }
 }
 
 /// Shared stochastic-sampling core over penalty-adjusted logits (temperature

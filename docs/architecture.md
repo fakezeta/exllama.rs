@@ -257,8 +257,8 @@ see the [vendored-kernel guide](../third_party/exllamav3/README.md).
 |---|---|---|
 | JSON and HTTP | [`json.rs`](../src/json.rs), [`http.rs`](../src/http.rs) | `serde_json` keeps insertion order (important for chat schemas) and its default recursion limit. Duplicate keys take the last value. Keep the 8 MiB HTTP body limit and validate integer fields without a float conversion. Seeded parser smoke tests are in [`fuzz.rs`](../src/fuzz.rs). |
 | Tokenization | [`tokenizer/`](../src/tokenizer/), [`regex.rs`](../src/regex.rs) | Preserve the default regex work caps and Qwen's isolated splitting. With `hf-tokenizer`, honor the serialized normalizer and decoder, and test incremental output (e.g. Metaspace and split UTF-8 bytes). |
-| Sampling and stops | `params.rs`, `engine.rs`, [`rng.rs`](../src/rng.rs) | Keep chat and completion validation in sync where appropriate. Logprobs are measured before temperature/top-k/top-p; stop strings and reasoning can span chunk boundaries. |
-| Chat and streaming | `chat.rs`, `api.rs`, `sse.rs` | Preserve generated prompt formatting, malformed tool-parameter tolerance, withheld incomplete calls, and disconnect handling. `json_object` is a prompt hint, not a grammar. |
+| Sampling and stops | `params.rs`, `engine.rs`, [`rng.rs`](../src/rng.rs) | Keep chat and completion validation in sync where appropriate. Logprobs are measured before temperature/top-k/top-p; stop strings and reasoning can span chunk boundaries. With the `grammar` feature, the mask is applied after penalties/logit bias and before temperature/top-k/top-p, and logprobs use the masked distribution. |
+| Chat and streaming | `chat.rs`, `api.rs`, `sse.rs` | Preserve generated prompt formatting, malformed tool-parameter tolerance, withheld incomplete calls, and disconnect handling. `json_object` is a prompt hint, not a grammar; `json_schema` and strict tools go through [`constrained.rs`](../src/constrained.rs). |
 
 For an API parameter, update `Params` and its defaults, the relevant parsers,
 the engine or handler, and [`testutil.rs`](../src/testutil.rs)-backed API tests.

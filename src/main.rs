@@ -8,6 +8,7 @@ mod chat;
 #[cfg(feature = "hf-chat-template")]
 mod chat_template;
 mod compute;
+mod constrained;
 #[cfg(feature = "gpu-cuda")]
 mod cuda_memory;
 mod engine;

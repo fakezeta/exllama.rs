@@ -681,6 +681,24 @@ D1 is resolved (see adoption decisions): `llguidance` is approved, so the
 crate route is primary and the in-house std-only engine is the fallback if
 the feature-trim or vocab-integration spike fails.
 
+**First increment (2026-12-12):** the `grammar` feature embeds llguidance
+1.9.1 with `default-features = false, features = ["lark"]` (the feature-trim
+spike passed: JSON-schema compilation uses the built-in resolver, local
+`#/...` `$ref` only; no rayon/ahash/referencing). `response_format:
+json_schema` and OpenAI `tools` with `strict: true` compile through
+`src/constrained.rs` behind the `ConstrainedSampler` trait; the tool grammar
+uses llguidance's `%json` embed inside a Qwen `<tool_call>` Lark grammar
+(free text until `<function=`, schema-constrained arguments after — D1
+trigger semantics). Mask placement is settled and tested: after
+penalties/logit bias, before temperature/top-k/top-p; logprobs use the
+masked distribution (vLLM convention). MTP speculation is disabled while a
+constraint is active; constrained requests require `n = 1`. Without the
+feature, schema/strict-tools requests are 400 and all other paths are
+byte-identical (default suite unchanged at 165 passed). Remaining before
+acceptance: the fixture corpus (100% schema-valid), the Lark CFG fixture
+through the same mask path, the packed-2B overhead measurement, and the
+streaming-holdback check for partial JSON.
+
 *Acceptance:* 100% schema-valid output on a fixture corpus (synthetic,
 fresh-clone runnable); a fixture Lark CFG validates through the same mask
 path; decode overhead measured and bounded (target ≤10% tok/s on packed 2B);

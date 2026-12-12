@@ -66,6 +66,29 @@ impl Tokenizer {
         }
     }
 
+    /// Decoded bytes of one vocabulary entry, for the constrained-decoding
+    /// token trie (G2). Special tokens keep their literal text; callers mark
+    /// them with llguidance's special-token marker themselves.
+    #[allow(dead_code)] // grammar-feature wiring only
+    pub(crate) fn token_bytes(&self, id: u32) -> Vec<u8> {
+        match &self.0 {
+            #[cfg(any(not(feature = "hf-tokenizer"), test))]
+            Backend::ByteBpe(t) => t.decode_token_bytes(id),
+            #[cfg(feature = "hf-tokenizer")]
+            Backend::Hf(t) => t.token_bytes(id),
+        }
+    }
+
+    #[allow(dead_code)] // grammar-feature wiring only
+    pub(crate) fn is_special(&self, id: u32) -> bool {
+        match &self.0 {
+            #[cfg(any(not(feature = "hf-tokenizer"), test))]
+            Backend::ByteBpe(t) => t.is_special(id),
+            #[cfg(feature = "hf-tokenizer")]
+            Backend::Hf(t) => t.special.contains(&id),
+        }
+    }
+
     pub(crate) fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
         match &self.0 {
             #[cfg(any(not(feature = "hf-tokenizer"), test))]

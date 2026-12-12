@@ -450,10 +450,17 @@ processed in order; image tokens count toward context and prompt usage.
   waiting); further requests receive HTTP 429.
 - `user` is accepted and validated but otherwise ignored (OpenAI uses it for
   abuse monitoring).
-- `response_format` accepts `{"type": "text"}` (default) and
-  `{"type": "json_object"}`. JSON mode adds a "respond with a single JSON object"
-  hint to the prompt; it is **best-effort** — there is no constrained decoding or
-  output validation, and `json_schema` is rejected with a 400.
+- `response_format` accepts `{"type": "text"}` (default),
+  `{"type": "json_object"}`, and — with the `grammar` feature —
+  `{"type": "json_schema", "json_schema": {"schema": {...}}}`. JSON mode
+  adds a "respond with a single JSON object" hint to the prompt; it is
+  **best-effort** — there is no output validation. `json_schema` mode
+  compiles the schema with llguidance and masks every sampled token, so
+  the output is guaranteed schema-valid (streaming holdback included);
+  `n` must be 1 and `$ref` is limited to local `#/...` pointers. OpenAI
+  `tools` with `"strict": true` functions constrain the tool arguments the
+  same way; free text around the calls stays unconstrained. Without the
+  `grammar` feature, `json_schema` and strict tools are rejected with a 400.
 
 ### Completions
 

@@ -12,6 +12,11 @@ pub enum ResponseFormat {
     #[default]
     Text,
     JsonObject,
+    /// OpenAI-style `json_schema` mode. The schema itself is carried by the
+    /// request-level `Constraint` (see [`crate::constrained`]); this variant
+    /// only marks that a real constraint is active, so the `json_object`
+    /// prompt hint does not apply.
+    JsonSchema,
 }
 
 #[derive(Clone)]
@@ -37,6 +42,10 @@ pub struct Params {
     /// OpenAI abuse-monitoring field. Accepted and validated, otherwise unused.
     pub user: Option<String>,
     pub response_format: ResponseFormat,
+    /// Grammar constraint for this request (G2). `None` leaves decoding
+    /// untouched. Only present with the `grammar` feature.
+    #[cfg(feature = "grammar")]
+    pub constraint: Option<crate::constrained::Constraint>,
     /// Include per-token log probabilities in the response.
     pub logprobs: bool,
     /// Number of alternative tokens reported per position (top_logprobs for
@@ -67,6 +76,8 @@ impl Default for Params {
             n: 1,
             user: None,
             response_format: ResponseFormat::Text,
+            #[cfg(feature = "grammar")]
+            constraint: None,
             logprobs: false,
             top_logprobs: 0,
             deadline: None,
@@ -92,6 +103,9 @@ const JSON_HINT: &str =
 
 /// JSON mode is best-effort: we strengthen the prompt but cannot constrain the
 /// decoder without a grammar engine. No output validation/retry is attempted.
+/// With the `grammar` feature a real constraint replaces the hint; callers
+/// pass `ResponseFormat::JsonSchema` (or a tools constraint) in that case and
+/// this function stays out of the way.
 pub(crate) fn apply_response_format_text<'a>(
     prompt: &'a str,
     fmt: ResponseFormat,
@@ -374,12 +388,15 @@ fn parse_params_inner(body: &Json, engine: &Engine, chat: bool) -> Result<Params
                 .get("type")
                 .and_then(|t| t.as_str())
                 .ok_or_else(|| bad("response_format.type must be a string"))?;
+            // `json_schema` is validated and compiled by
+            // `crate::constrained::parse`; here it only records the marker.
             p.response_format = match ty {
                 "text" => ResponseFormat::Text,
                 "json_object" => ResponseFormat::JsonObject,
+                "json_schema" => ResponseFormat::JsonSchema,
                 other => {
                     return Err(bad(&format!(
-                        "unsupported response_format type '{}' (supported: text, json_object)",
+                        "unsupported response_format type '{}' (supported: text, json_object, json_schema)",
                         other
                     )))
                 }
@@ -418,7 +435,30 @@ fn parse_params_inner(body: &Json, engine: &Engine, chat: bool) -> Result<Params
             p.top_logprobs = v as usize;
         }
     }
-    Ok(p)
+    // Constrained-decoding request validation (G2). Runs after the plain
+    // parameter parse so its 400s take precedence over generation defaults.
+    #[cfg(feature = "grammar")]
+    {
+        let (constraint, fmt) = match crate::constrained::parse(body, chat)? {
+            Some(pair) => pair,
+            None => return Ok(p),
+        };
+        if p.n > 1 {
+            return Err(bad("constrained decoding requires n = 1"));
+        }
+        p.constraint = Some(constraint);
+        p.response_format = fmt;
+        Ok(p)
+    }
+    #[cfg(not(feature = "grammar"))]
+    {
+        // Without the feature, a schema/tools request is a 400 reported by
+        // the parser; json_object stays the best-effort prompt hint.
+        if crate::constrained::parse(body, chat)?.is_some() {
+            return Err(bad(crate::constrained::UNAVAILABLE));
+        }
+        Ok(p)
+    }
 }
 
 pub(crate) fn want_stream(body: &Json) -> bool {
@@ -667,6 +707,29 @@ mod tests {
             assert!(parse_params(&j, &engine).is_err(), "body={}", body);
         }
 
+        // A complete `json_schema` request is accepted only with the
+        // `grammar` feature; without it the parser rejects it as
+        // unavailable (and never reaches the n = 1 check).
+        let j = crate::json::parse(
+            r#"{"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"object"}}}}"#,
+        )
+        .unwrap();
+        let parsed = parse_params(&j, &engine);
+        #[cfg(feature = "grammar")]
+        assert_eq!(parsed.unwrap().response_format, ResponseFormat::JsonSchema);
+        #[cfg(not(feature = "grammar"))]
+        assert!(parsed.is_err());
+
+        // Constrained decoding with n > 1 is rejected before generation.
+        #[cfg(feature = "grammar")]
+        {
+            let j = crate::json::parse(
+                r#"{"n":2,"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"object"}}}}"#,
+            )
+            .unwrap();
+            assert!(parse_params(&j, &engine).is_err());
+        }
+
         let j = crate::json::parse(r#"{"logprobs":21}"#).unwrap();
 
         assert!(parse_completion_params(&j, &engine).is_err());
@@ -718,6 +781,15 @@ mod tests {
 
         let with_tools = crate::json::parse(r#"{"tools":[{"type":"function"}]}"#).unwrap();
 
+        // A tool entry without `function` is skipped by the constraint
+        // parser (it only inspects well-formed strict tools) and stays a
+        // prompt-only passthrough, as before.
+        #[cfg(feature = "grammar")]
+        assert!(parse_params(&with_tools, &tiny_engine())
+            .unwrap()
+            .tools
+            .is_some());
+        #[cfg(not(feature = "grammar"))]
         assert!(parse_params(&with_tools, &tiny_engine())
             .unwrap()
             .tools
