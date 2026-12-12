@@ -204,8 +204,10 @@ see the [vendored-kernel guide](../third_party/exllamav3/README.md).
   gate prefix sums with Candle, and launches the upstream solve, WY reconstruction,
   state scan, and output kernels. The scan uses BF16 intermediates and commits
   a separate FP32 recurrent state, so its outputs need not be bit-identical to
-  the per-token FP32 recurrence. Server chunking is unchanged. Decode, vision,
-  MTP, shorter chunks, and unsupported devices or layouts keep their current paths.
+  the per-token FP32 recurrence. `--prefill-batch-size` controls server prompt
+  chunking (default 32). Decode, vision, short chunks, and unsupported devices
+  or layouts do not use FLA. Eligible MTP text prefill uses the same fast paths
+  and then populates the draft KV cache in token order.
 - **Tensor layouts:** Candle `mul` requires equal shapes; use `broadcast_mul`
   when intended. Norms reduce over the last dimension, Q/gate are interleaved
   by head, and partial RoPE must preserve the unrotated tail. Use `matmul_c`

@@ -46,6 +46,7 @@ use params::json_error;
 struct Cli {
     model: String,
     context_size: usize,
+    prefill_batch_size: std::num::NonZeroUsize,
     host: String,
     port: u16,
     tokenizer: Option<String>,
@@ -62,6 +63,7 @@ struct Cli {
     compute: String,
     /// Number of decoding instances sharing the loaded weights.
     instances: usize,
+    decode_batch_size: usize,
     independent_concurrency: bool,
     /// Enable the Qwen3.5 MTP draft head on the selected decoder backend.
     mtp: bool,
@@ -81,6 +83,7 @@ fn print_usage() {
          OPTIONS:\n\
            -m, --model <PATH>        Path to the EXL3 model directory (required)\n\
            -c, --context-size <N>    Maximum context size in tokens (default 4096)\n\
+               --prefill-batch-size <N>  Prompt tokens per chunk (1..=2048, default 32)\n\
            -p, --port <PORT>         Listen port (default 8080)\n\
                --host <HOST>         Bind address (default 0.0.0.0)\n\
                --tokenizer <PATH>    Path to tokenizer.json (default: next to model)\n\
@@ -91,6 +94,7 @@ fn print_usage() {
                --gpu-weight-mode <M> packed (CUDA default) | f16 (other GPU default)\n\
                --compute <BACKEND>   auto (best, default) | blas | gpu | scalar\n\
                --instances <N>       Concurrent decoding instances (default 1)\n\
+               --decode-batch-size <N>  Maximum requests per decode batch (1..=64, default 8)\n\
                --independent-concurrency  Run each instance independently instead of batching decode\n\
                -mtp, --mtp              Enable Qwen3.5 MTP drafting (GPU preferred)\n\
                --draft-tokens <N>   Maximum MTP draft tokens per round (default 3)\n\
@@ -103,6 +107,8 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     let mut cli = Cli {
         model: String::new(),
         context_size: 4096,
+        prefill_batch_size: std::num::NonZeroUsize::new(engine::DEFAULT_PREFILL_BATCH_SIZE)
+            .unwrap(),
         host: "0.0.0.0".into(),
         port: 8080,
         tokenizer: None,
@@ -115,6 +121,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         gpu_weight_mode: GpuWeightMode::Default,
         compute: "auto".into(),
         instances: 1,
+        decode_batch_size: engine::DEFAULT_DECODE_BATCH_SIZE,
         independent_concurrency: false,
         mtp: false,
         draft_tokens: 3,
@@ -124,6 +131,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     // `i` both inside a value closure and after each match arm — easy to
     // break when adding a flag.
     const MAX_CONTEXT_SIZE: usize = 1_000_000;
+    const MAX_PREFILL_BATCH_SIZE: usize = 2048;
     const MAX_THREADS: usize = 1024;
     const MAX_INSTANCES: usize = 64;
     let mut iter = args.iter().skip(1);
@@ -141,6 +149,15 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             "-m" | "--model" => cli.model = value()?,
             "-c" | "--context-size" => {
                 cli.context_size = value()?.parse().map_err(|_| "invalid --context-size")?
+            }
+            "--prefill-batch-size" => {
+                cli.prefill_batch_size = value()?
+                    .parse::<std::num::NonZeroUsize>()
+                    .ok()
+                    .filter(|n| n.get() <= MAX_PREFILL_BATCH_SIZE)
+                    .ok_or_else(|| {
+                        format!("--prefill-batch-size must be in 1..={MAX_PREFILL_BATCH_SIZE}")
+                    })?;
             }
             "-p" | "--port" => cli.port = value()?.parse().map_err(|_| "invalid --port")?,
             "--host" => cli.host = value()?,
@@ -171,6 +188,13 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             }
             "--instances" => {
                 cli.instances = value()?.parse().map_err(|_| "invalid --instances")?;
+            }
+            "--decode-batch-size" => {
+                cli.decode_batch_size = value()?
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=MAX_INSTANCES).contains(n))
+                    .ok_or_else(|| format!("--decode-batch-size must be in 1..={MAX_INSTANCES}"))?;
             }
             "--independent-concurrency" => cli.independent_concurrency = true,
             "--vision" => {
@@ -311,11 +335,14 @@ fn main() -> ExitCode {
         model.default_enable_thinking,
         cli.instances,
     );
+    engine.set_prefill_batch_size(cli.prefill_batch_size);
+    eprintln!("[init] prefill batch size: {}", cli.prefill_batch_size);
     if cli.instances > 1 {
-        if cli.independent_concurrency {
+        if cli.independent_concurrency || cli.decode_batch_size == 1 {
             eprintln!("[init] independent concurrency enabled");
-        } else if engine.enable_decode_batching() {
-            eprintln!("[init] cross-request decode batching enabled");
+        } else if engine.enable_decode_batching(cli.decode_batch_size) {
+            let width = cli.decode_batch_size.min(cli.instances);
+            eprintln!("[init] cross-request decode batching enabled (max {width} requests)");
         } else {
             eprintln!("[init] decode batching unavailable; using independent concurrency");
         }
@@ -414,6 +441,32 @@ fn models_json(engine: &Engine) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefill_batch_size_defaults_to_32_and_validates_range() {
+        assert_eq!(parse_cli(&args(&[])).unwrap().prefill_batch_size.get(), 32);
+        for (raw, expected) in [("1", 1), ("128", 128), ("2048", 2048)] {
+            let cli = parse_cli(&args(&["--prefill-batch-size", raw])).unwrap();
+            assert_eq!(cli.prefill_batch_size.get(), expected);
+        }
+        for invalid in ["0", "2049", "-1", "abc"] {
+            assert!(parse_cli(&args(&["--prefill-batch-size", invalid])).is_err());
+        }
+        assert!(parse_cli(&args(&["--prefill-batch-size"])).is_err());
+    }
+
+    #[test]
+    fn decode_batch_size_defaults_to_8_and_validates_range() {
+        assert_eq!(parse_cli(&args(&[])).unwrap().decode_batch_size, 8);
+        for (raw, expected) in [("1", 1), ("4", 4), ("64", 64)] {
+            let cli = parse_cli(&args(&["--decode-batch-size", raw])).unwrap();
+            assert_eq!(cli.decode_batch_size, expected);
+        }
+        for invalid in ["0", "65", "-1", "abc"] {
+            assert!(parse_cli(&args(&["--decode-batch-size", invalid])).is_err());
+        }
+        assert!(parse_cli(&args(&["--decode-batch-size"])).is_err());
+    }
 
     fn args(rest: &[&str]) -> Vec<String> {
         let mut a = vec!["prog".to_string(), "-m".to_string(), "model".to_string()];

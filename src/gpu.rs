@@ -2057,7 +2057,8 @@ impl GpuRunner {
         // The batched path pays off only for genuine prompt chunks: at k=1
         // (decode) the per-token fused kernels are dramatically faster. Image
         // prompts always take the eager per-token path (per-row rotary phases).
-        if self.mtp_layers == 0
+        if (self.mtp_layers == 0
+            || std::env::var_os("EXLLAMA_MTP_BATCHED_PREFILL").is_none_or(|v| v != "0"))
             && self.visual_prompt.is_none()
             && ids.len() >= 2
             && self.batched_prefill_enabled()
@@ -2101,14 +2102,20 @@ impl GpuRunner {
     /// Batched prefill: the whole prompt chunk is processed with 2-D tensors
     /// instead of one token per forward call. The depthwise conv is vectorized
     /// over the chunk; the Gated DeltaNet state advances either by recurrence
-    /// or, on eligible CUDA prefill, a chunked FLA scan. The final norm
-    /// and lm_head see only the last row.
+    /// or, on eligible CUDA prefill, a chunked FLA scan. Only the last row
+    /// needs logits; MTP also needs normalized rows to seed its draft cache.
     fn forward_chunk(&mut self, ids: &[u32], need_logits: bool) -> Result<(), String> {
+        let start = self.state.position;
         let x = self.forward_chunk_hidden(ids, None, None)?;
+        if self.mtp_layers != 0 {
+            self.seed_mtp_prompt(ids, &x, start)?;
+        }
         self.state.logits = if need_logits {
             let w = &self.weights;
-            let last = x.get(ids.len() - 1).ce()?;
-            let xf = w.rms_norm_with(&last, &w.norm1("norm.weight")?)?;
+            let xf = match &self.state.mtp_hidden {
+                Some(hidden) if self.mtp_layers != 0 => hidden.clone(),
+                _ => w.rms_norm_with(&x.get(ids.len() - 1).ce()?, &w.norm1("norm.weight")?)?,
+            };
             let logits = w.linear("lm_head.weight", &xf)?;
             if logits.dim(0).ce()? != w.cfg.vocab_size {
                 return Err(format!(
@@ -2121,6 +2128,34 @@ impl GpuRunner {
         } else {
             None
         };
+        Ok(())
+    }
+
+    /// The target and draft layers have separate KV slots. Replay just the
+    /// draft commits at their original positions, carrying the normalized
+    /// target row across chunks (including a final single-token remainder).
+    fn seed_mtp_prompt(
+        &mut self,
+        ids: &[u32],
+        target: &Tensor,
+        start: usize,
+    ) -> Result<(), String> {
+        let end = self.state.position;
+        let norm = self.weights.norm1("norm.weight")?;
+        let mut previous = self.state.mtp_hidden.clone();
+        let result: Result<(), String> = (|| {
+            for (row, &token) in ids.iter().enumerate() {
+                let pos = start + row;
+                self.state.position = pos;
+                let embedding = self.weights.embedding(token, self.activation_dtype)?;
+                self.commit_mtp_kv(previous.as_ref(), &embedding, (pos, None))?;
+                previous = Some(self.weights.rms_norm_with(&target.get(row).ce()?, &norm)?);
+            }
+            Ok(())
+        })();
+        self.state.position = end;
+        result?;
+        self.state.mtp_hidden = previous;
         Ok(())
     }
 
@@ -5527,6 +5562,68 @@ mod tests {
             mtp.draft_mtp(2, 10, deadline).unwrap(),
             restored.draft_mtp(2, 10, deadline).unwrap()
         );
+    }
+
+    #[test]
+    fn batched_mtp_prompt_matches_eager_draft_cache_and_continuation() {
+        let weights = tiny_mtp_weights(&Device::Cpu);
+        let mut eager = GpuRunner::new(weights.clone()).unwrap();
+        let mut batch = GpuRunner::new(weights.clone()).unwrap();
+        for runner in [&mut eager, &mut batch] {
+            runner.enable_mtp(1, 3).unwrap();
+        }
+        let close = |a: &Tensor, b: &Tensor| {
+            let values = |x: &Tensor| {
+                x.to_dtype(DType::F32)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap()
+            };
+            assert_eq!(a.dims(), b.dims());
+            for (a, b) in values(a).into_iter().zip(values(b)) {
+                assert!((a - b).abs() < 0.002, "{a} != {b}");
+            }
+        };
+        for (ids, need_logits) in [(&[0, 1][..], false), (&[2, 3][..], true), (&[0][..], true)] {
+            eager.forward_loop(ids, need_logits).unwrap();
+            if ids.len() == 1 {
+                batch.forward_logits(ids, need_logits).unwrap();
+            } else {
+                batch.forward_chunk(ids, need_logits).unwrap();
+            }
+            assert_eq!(batch.position(), eager.position());
+            close(
+                batch.state.mtp_hidden.as_ref().unwrap(),
+                eager.state.mtp_hidden.as_ref().unwrap(),
+            );
+            let (bk, bv) = batch.state.full.last().unwrap();
+            let (ek, ev) = eager.state.full.last().unwrap();
+            for (a, b) in [(bk, ek), (bv, ev)] {
+                close(
+                    &a.narrow(0, 0, batch.position()).unwrap(),
+                    &b.narrow(0, 0, eager.position()).unwrap(),
+                );
+            }
+            if need_logits {
+                close(
+                    batch.state.logits.as_ref().unwrap(),
+                    eager.state.logits.as_ref().unwrap(),
+                );
+            } else {
+                assert!(batch.state.logits.is_none());
+            }
+        }
+        let next = weights.embedding(1, DType::F32).unwrap();
+        let draft_logits = |runner: &mut GpuRunner| {
+            let prev = runner.state.mtp_hidden.clone();
+            let x = runner
+                .mtp_step(prev.as_ref(), &next, (runner.position(), None))
+                .unwrap();
+            weights.linear("lm_head.weight", &x).unwrap()
+        };
+        close(&draft_logits(&mut batch), &draft_logits(&mut eager));
     }
 
     #[test]

@@ -85,6 +85,24 @@ impl PackedMtpGate {
         graph_needed: Option<u64>,
         ctx: &CudaContext,
     ) -> PackedMtpAdmission {
+        #[cfg(target_os = "windows")]
+        {
+            static BYPASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *BYPASS.get_or_init(|| {
+                let enabled = std::env::var_os("EXLLAMA_MTP_WDDM_PROTECTION")
+                    .is_some_and(|value| value == "0");
+                if enabled {
+                    eprintln!("[mtp-memory] WDDM protection disabled: bypassing packed MTP VRAM admission; CUDA allocations may fail or page to system RAM");
+                }
+                enabled
+            }) {
+                return if graph_needed.is_some() {
+                    PackedMtpAdmission::Graph
+                } else {
+                    PackedMtpAdmission::Verification
+                };
+            }
+        }
         self.check(pos, needed, graph_needed, || headroom(ctx))
     }
 

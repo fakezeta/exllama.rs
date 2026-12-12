@@ -456,12 +456,12 @@ struct DecodeBatcher {
 }
 
 impl DecodeBatcher {
-    fn new(instances: usize, wait: Duration) -> Self {
+    fn new(width: usize, wait: Duration) -> Self {
         Self {
             pending: Mutex::new(Vec::new()),
             ready: Condvar::new(),
             flight: Mutex::new(()),
-            width: instances.min(8),
+            width,
             wait,
             #[cfg(test)]
             grouped_steps: AtomicUsize::new(0),
@@ -559,7 +559,11 @@ impl DerefMut for ModelLease<'_> {
     }
 }
 
+pub(crate) const DEFAULT_PREFILL_BATCH_SIZE: usize = 32;
+pub(crate) const DEFAULT_DECODE_BATCH_SIZE: usize = 8;
+
 pub struct Engine {
+    prefill_batch_size: std::num::NonZeroUsize,
     /// Independent instances sharing the loaded weights (Arc-shared core).
     models: Vec<Mutex<Model>>,
     decode_batch: Option<DecodeBatcher>,
@@ -634,6 +638,7 @@ impl Engine {
             models.push(Mutex::new(spawned));
         }
         Engine {
+            prefill_batch_size: std::num::NonZeroUsize::new(DEFAULT_PREFILL_BATCH_SIZE).unwrap(),
             models,
             decode_batch: None,
             available: Mutex::new((0..instances).collect()),
@@ -653,10 +658,14 @@ impl Engine {
         }
     }
 
-    pub(crate) fn enable_decode_batching(&mut self) -> bool {
-        let instances = self.models.len();
+    pub(crate) fn set_prefill_batch_size(&mut self, size: std::num::NonZeroUsize) {
+        self.prefill_batch_size = size;
+    }
+
+    pub(crate) fn enable_decode_batching(&mut self, max_batch_size: usize) -> bool {
+        let width = self.models.len().min(max_batch_size);
         let model = &**self.models[0].get_mut().unwrap_or_else(|e| e.into_inner());
-        if instances < 2 || !crate::model::supports_decode_batch(model) {
+        if width < 2 || !crate::model::supports_decode_batch(model) {
             return false;
         }
         // CPU sampling and logprobs scan the vocabulary on the request
@@ -668,7 +677,7 @@ impl Engine {
         } else {
             wait
         };
-        self.decode_batch = Some(DecodeBatcher::new(instances, wait));
+        self.decode_batch = Some(DecodeBatcher::new(width, wait));
         true
     }
 
@@ -708,7 +717,7 @@ impl Engine {
         deadline: Option<Instant>,
     ) -> Result<PrefillState, String> {
         let mut model = self.acquire_model();
-        let (logits, _) = Self::prefill(&mut **model, prompt_ids, deadline)?;
+        let (logits, _) = self.prefill(&mut **model, prompt_ids, deadline)?;
         Ok(PrefillState {
             model: model.snapshot(),
             logits,
@@ -717,6 +726,7 @@ impl Engine {
     }
 
     fn prefill(
+        &self,
         model: &mut dyn Decoder,
         prompt_ids: &[u32],
         deadline: Option<Instant>,
@@ -725,13 +735,14 @@ impl Engine {
             return Err("empty prompt: no tokens to generate from".into());
         }
         model.reset();
-        Self::prefill_chunks(model, prompt_ids, deadline)
+        self.prefill_chunks(model, prompt_ids, deadline)
     }
 
     /// Prompt forward without the leading reset. Callers must reset first;
     /// the multimodal path installs its visual prompt between the reset and
     /// this call, and `Decoder::reset` clears it.
     fn prefill_chunks(
+        &self,
         model: &mut dyn Decoder,
         prompt_ids: &[u32],
         deadline: Option<Instant>,
@@ -739,12 +750,12 @@ impl Engine {
         if prompt_ids.is_empty() {
             return Err("empty prompt: no tokens to generate from".into());
         }
-        const PROMPT_BATCH: usize = 32;
+        let batch_size = self.prefill_batch_size.get();
         let prompt_start = std::time::Instant::now();
         let mut logits = Vec::new();
         let mut processed = 0usize;
-        let total_chunks = prompt_ids.len().div_ceil(PROMPT_BATCH);
-        for (ci, chunk) in prompt_ids.chunks(PROMPT_BATCH).enumerate() {
+        let total_chunks = prompt_ids.len().div_ceil(batch_size);
+        for (ci, chunk) in prompt_ids.chunks(batch_size).enumerate() {
             // The decode-loop deadline starts at the request, not after the
             // prompt pass: a huge prompt must not hold the model indefinitely.
             if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -841,7 +852,7 @@ impl Engine {
                 (ps.prompt_tokens, 0.0, ps.logits.clone())
             }
             None => {
-                let (logits, seconds) = Self::prefill(&mut **model, prompt_ids, Some(deadline))?;
+                let (logits, seconds) = self.prefill(&mut **model, prompt_ids, Some(deadline))?;
                 (prompt_ids.len(), seconds, logits)
             }
         };
@@ -1246,8 +1257,8 @@ impl Engine {
         let mut model = self.acquire_model();
         model.reset();
         let ids = model.prepare_visual_prompt(sections, images, &markers, params.deadline)?;
-        // Not `Self::prefill`: its reset would clear the visual prompt.
-        let (logits, _) = Self::prefill_chunks(&mut **model, &ids, params.deadline)?;
+        // Not `prefill`: its reset would clear the visual prompt.
+        let (logits, _) = self.prefill_chunks(&mut **model, &ids, params.deadline)?;
         Ok(PrefillState {
             model: model.snapshot(),
             logits,
@@ -1671,6 +1682,16 @@ mod tests {
                 Ok(())
             }
             fn advance(&mut self, ids: &[u32], need_logits: bool) -> Result<Vec<f32>, String> {
+                if self.0 < 33 {
+                    assert_eq!(
+                        (ids.len(), need_logits),
+                        match self.0 {
+                            0 | 16 => (16, false),
+                            32 => (1, true),
+                            pos => panic!("unexpected prefill position {pos}"),
+                        }
+                    );
+                }
                 self.0 += ids.len();
                 if !need_logits {
                     return Ok(Vec::new());
@@ -1684,7 +1705,7 @@ mod tests {
             }
         }
 
-        let engine = Engine::new_with_instances(
+        let mut engine = Engine::new_with_instances(
             Box::new(Scripted::default()),
             Tokenizer::tiny(),
             "scripted".into(),
@@ -1696,6 +1717,7 @@ mod tests {
             temperature: 0.0,
             ..Default::default()
         };
+        engine.set_prefill_batch_size(std::num::NonZeroUsize::new(16).unwrap());
         assert!(!engine.supports_chat());
         assert!(engine.prepare_chat_prefill(&[], &params).is_err());
         let prompt = "a".repeat(33);
@@ -2079,10 +2101,15 @@ mod tests {
             "tiny".into(),
             8,
             false,
-            2,
+            3,
         );
-        assert!(engine.enable_decode_batching());
+        assert!(!engine.enable_decode_batching(1));
+        assert!(engine.decode_batch.is_none());
+        assert!(engine.enable_decode_batching(DEFAULT_DECODE_BATCH_SIZE));
+        assert_eq!(engine.decode_batch.as_ref().unwrap().width, 3);
+        assert!(engine.enable_decode_batching(2));
         let batch = engine.decode_batch.as_mut().unwrap();
+        assert_eq!(batch.width, 2);
         // Tests should not depend on OS scheduling within the live window.
         batch.wait = Duration::from_secs(2);
         let ready = std::sync::Barrier::new(2);
@@ -2111,11 +2138,10 @@ mod tests {
         });
         let batch = engine.decode_batch.as_ref().unwrap();
         assert_eq!(batch.grouped_steps.load(Ordering::Relaxed), 1);
-        assert_eq!(engine.available.lock().unwrap().len(), 2);
+        assert_eq!(engine.available.lock().unwrap().len(), 3);
     }
 
     #[test]
-
     fn admission_bounds_queued_requests() {
         let engine = tiny_engine();
 
@@ -3129,7 +3155,7 @@ mod tests {
         assert_ne!(expected[0].text, expected[1].text);
         let tokens: usize = expected.iter().map(|r| r.completion_tokens).sum();
         eprintln!("BENCH overlap: sequential={sequential:.2}s independent={independent:.2}s ({:.2}x) generated={tokens}", sequential / independent);
-        if engine.enable_decode_batching() {
+        if engine.enable_decode_batching(DEFAULT_DECODE_BATCH_SIZE) {
             let start = Instant::now();
             let grouped = pair(&engine);
             let elapsed = start.elapsed().as_secs_f64();

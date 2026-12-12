@@ -4,7 +4,7 @@ This is the source of truth for open priorities and acceptance criteria.
 For implementation details, see the [architecture guide](docs/architecture.md);
 for the historical checklist, see the [archive](docs/archive/todo.md).
 
-> **Status (v0.15.1):** Dense Qwen3.5 supports still-image chat through a
+> **Status (v0.15.2):** Dense Qwen3.5 supports still-image chat through a
 > config-driven Qwen-vision-family tower with deepstack taps and the
 > image-prefill reset fix, plus GPU-first MTP with CPU fallback. Eligible
 > explicit CUDA `--mtp` runs default to guarded packed verification and target
@@ -18,12 +18,13 @@ for the historical checklist, see the [archive](docs/archive/todo.md).
 > for all dense Qwen3.5 Gated DeltaNet layouts. The packed 2B and 9B prompt
 > suites matched greedy tokens in all 13 cases each, and the packed 27B
 > measured 2.88× faster prefill at 1,401 tokens with matched greedy output.
-> The CUDA server uses an explicit stream across request threads to keep GPU
-> work ordered.
+> Eligible GPU MTP text prompts now use batched prefill. The CLI exposes
+> separate prompt chunk and cross-request decode batch sizes. The CUDA server
+> uses an explicit stream across request threads to keep GPU work ordered.
 
 ## Current state
 
-- Branch `main`, release version `0.15.1`.
+- Branch `main`, release version `0.15.2`.
 - v0.15.1 layout validation: default features **152 passed / 12 ignored**;
   `gpu` (Candle CPU device) **201 / 12**. The native Windows build on the
   RTX 5060 Ti passed layout dispatch and both targeted CUDA FLA tests across
@@ -800,7 +801,8 @@ all four bundles assembled for `sm_80` and `sm_120`. The 4B/9B artifacts are
 unchanged. The RTX 5060 Ti passed the independent triangular solve and full
 Candle scan for all four layouts, including split prefill and continuation
 into decode (relative RMSE below 0.51% against the FP32 recurrence). The
-server still uses 32-token chunks, and unsupported layouts keep the fallback.
+server used 32-token chunks for these measurements, and unsupported layouts
+keep the fallback.
 On the RTX 5060 Ti, the 27B 3-bpw checkpoint went from 88.9 to 255.9
 prefill tok/s (2.88×, median of three runs per mode, 1,401 prompt tokens).
 All runs matched the 32 greedy token IDs, with a maximum chosen-logprob
@@ -811,6 +813,44 @@ including identical 31-token fallback and activation from 32 tokens. The
 maximum chosen-logprob change was 0.0306; median prefill rose from 247.9 to
 868.4 tok/s at 1,218 tokens and from 246.4 to 915.0 tok/s at 4,158 tokens
 (3.50–3.71×).
+
+**Windows v0.15.1 CUDA archive spot check:** on the same RTX 5060 Ti,
+with basalt stopped (12 MiB board use before launch), the installed release
+executable logged both FLA and FA2 activation on packed 9B and 27B. With
+1,401 text tokens, context 2,048 and MTP off, 9B measured 642.4 tok/s median
+across three warm requests (626.9–670.2). The first 27B process reached
+35.6 tok/s prefill but did not complete the request within the HTTP timeout;
+a fresh process completed a one-token request at 117.5 prefill tok/s
+(15,305 MiB board use at warm-idle before that request). These are not
+matched 27B A/B measurements. A follow-up matched archive/native comparison
+at context 2,048 and one completion token measured 117.8/116.8 tok/s cold and
+253.4–254.8/253.2–254.1 tok/s warm; Windows reported 76–78 MiB shared GPU
+memory per process at the sampled boundaries in both arms. No warm archive
+regression was reproduced. At context 4,096 and a 32-token output budget, the
+archive with `--mtp` reached 16.1 tok/s at 1,024/1,401 tokens before the HTTP
+client timed out, with neither attention activation marker. Without `--mtp`,
+it reached 117.3 tok/s cold and 252.7–255.4 tok/s warm, with both markers.
+The v0.15.1 GPU runner's active-MTP gate forced per-token prefill, bypassing
+FLA and FA2. The unusually slow first 27B process in the spot check remains
+unexplained.
+
+**MTP batched prefill:** now default for eligible GPU text prompts after the
+opt-in test and user confirmation. It batches the target prompt, then seeds
+the draft KV cache in token order with normalized target rows and matching
+embeddings. `EXLLAMA_MTP_BATCHED_PREFILL=0` restores per-token prefill.
+Verification is unchanged by the prefill policy. A synthetic Candle CPU test
+checks the draft cache, target logits, first draft logits and a single-token
+continuation across chunk boundaries. On the RTX 5060 Ti native CUDA build,
+packed 27B 3 bpw (`--mtp`, context 4,096, 1,401 prompt / 32 completion tokens)
+logged both FLA and FA2 with the opt-in. Eager MTP measured 15.1 tok/s prefill
+and 14.85 tok/s decode on one request. Three opt-in requests measured 89.4
+cold and 241.9/118.7 warm prefill tok/s, and 3.16 cold and 17.12/14.20 warm
+decode tok/s. All four returned the same greedy response choice hash. The
+variable timings and single baseline are not a stable warm speedup estimate.
+Broader matched parity and performance coverage on 9B and 27B, including
+per-token output parity and draft acceptance, remains follow-up work.
+Windows packed MTP verification still enforces the memory admission check by
+default; `EXLLAMA_MTP_WDDM_PROTECTION=0` explicitly bypasses it.
 
 ### FlashAttention 2 for CUDA text prefill
 

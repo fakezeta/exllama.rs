@@ -3,7 +3,9 @@
 Priority 1 is about sharing a model forward, not merely running independent
 forwards on the same thread pool or GPU. **Decode-only microbatches** are the
 server default with `--instances 2` or more on supported backends. Pass
-`--independent-concurrency` to keep instances concurrent without sharing decode
+`--decode-batch-size <N>` to cap the number of requests grouped per forward
+(1–64, default 8), independently of `--instances`. A cap of 1 or
+`--independent-concurrency` keeps instances concurrent without sharing decode
 forwards. Prefill, admission, output streaming, and `n>1` prefill reuse are
 unchanged.
 
@@ -15,7 +17,8 @@ waiting. One collector at a time dispatches decode; the next group can queue
 while the current group computes. Letting two staggered single-row forwards
 run independently in the batching path can keep them out of phase indefinitely.
 After the preceding group completes, the first submitter waits for ready
-peers (up to eight rows), then locks the participating instances and executes
+peers (up to the configured cap or instance count, whichever is smaller),
+then locks the participating instances and executes
 one layer-major forward. The collection window is 10 ms for host sampling
 and 2 ms for device sampling, giving CPU sampling and logprobs time to finish
 without imposing the longer wait on CUDA. One lease can have only one outstanding

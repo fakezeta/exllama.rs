@@ -15,7 +15,7 @@ use half::bf16;
 pub(super) const KEY_HEADS: usize = 16;
 pub(super) const HEAD_DIM: usize = 128;
 pub(super) const TILE: usize = 64;
-// The server still supplies 32-row chunks, including for the wider 27B layout.
+// Matches the default server chunk size; larger chunks can also use FLA.
 pub(super) const MIN_ROWS: usize = 32;
 // Upstream carries the FP32 state between consecutive, tile-aligned slabs.
 const SUB_RANGE: usize = 2048;
