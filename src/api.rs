@@ -1239,6 +1239,40 @@ mod tests {
 
     #[test]
 
+    fn tool_call_streamer_holds_partial_json_argument_mid_token() {
+        let mut s = ToolCallStreamer::new();
+
+        // A tool call whose parameter value is a JSON fragment, split right
+        // after the opening brace. The partial JSON must stay buffered: it
+        // may not reach the content stream before the block completes.
+        let (c1, calls1) =
+            s.push("Sure.\n<tool_call>\n<function=get_weather>\n<parameter=coords>\n{\"lat\":");
+
+        assert_eq!(c1, "Sure.\n", "only safe pre-block text may stream");
+        assert!(!c1.contains('{'), "partial JSON leaked into content");
+        assert!(calls1.is_empty());
+
+        let (c2, calls2) = s.push(" 48.8, \"lon\": 2.3}\n</parameter>\n</function>\n</tool_call>");
+
+        assert!(c2.is_empty(), "no content after a closed block: {c2:?}");
+        assert_eq!(calls2.len(), 1);
+        assert_eq!(calls2[0].1, "get_weather");
+        // The assembled arguments carry the complete JSON value.
+        let args = crate::json::parse(&calls2[0].2).unwrap();
+        assert_eq!(
+            args.get("coords").unwrap().get("lat").unwrap().as_f64(),
+            Some(48.8)
+        );
+        assert_eq!(
+            args.get("coords").unwrap().get("lon").unwrap().as_f64(),
+            Some(2.3)
+        );
+        assert!(s.any_calls());
+        assert_eq!(s.finish(), "");
+    }
+
+    #[test]
+
     fn tool_call_streamer_parses_malformed_labels_parameter() {
         let mut s = ToolCallStreamer::new();
 
@@ -1388,17 +1422,18 @@ mod tests {
     fn http_chat_json_schema_constraint() {
         let addr = start_server();
 
-        // A simple enum schema: every generated token must stay inside the
-        // grammar, and the response text must be valid JSON.
-        let payload = r#"{"model":"tiny-model","messages":[{"role":"user","content":"hi"}],"max_tokens":12,"temperature":0,"enable_thinking":false,"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"object","properties":{"answer":{"type":"string","enum":["yes","no"]}},"required":["answer"]}}}}"#;
+        // A simple enum schema. The tiny fixture's context is 64 tokens and
+        // the chat prompt is ~27, so a 30-token budget is enough for the
+        // grammar to complete the ~15-token object (plus flexible whitespace).
+        let payload = r#"{"model":"tiny-model","messages":[{"role":"user","content":"hi"}],"max_tokens":30,"temperature":0,"enable_thinking":false,"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"object","properties":{"answer":{"type":"string","enum":["yes","no"]}},"required":["answer"]}}}}"#;
 
         let r = post(addr, "/v1/chat/completions", payload);
 
         assert_eq!(status(&r), 200, "{}", r);
 
         let j = crate::json::parse(body(&r)).unwrap();
-
-        let content = j.get("choices").unwrap().as_array().unwrap()[0]
+        let choice = &j.get("choices").unwrap().as_array().unwrap()[0];
+        let content = choice
             .get("message")
             .unwrap()
             .get("content")
@@ -1407,16 +1442,19 @@ mod tests {
             .unwrap()
             .to_string();
 
-        // With max_tokens too small the grammar cannot complete, so the
-        // choice ends with finish_reason=length and partial text. The
-        // contract is: every *complete* constrained response is valid JSON;
-        // a length-truncated one is not claimed to be.
-        let finish = j.get("choices").unwrap().as_array().unwrap()[0]
-            .get("finish_reason")
-            .unwrap()
-            .as_str()
-            .unwrap();
-        if finish == "stop" {
+        // The tiny model is untrained, so it may pad flexible whitespace and
+        // finish with `length` rather than completing the object. What the
+        // HTTP path must guarantee is that every emitted token stayed inside
+        // the grammar; if the grammar did complete, the text is valid JSON.
+        let schema = crate::json::parse(
+            r#"{"type":"object","properties":{"answer":{"type":"string","enum":["yes","no"]}},"required":["answer"]}"#,
+        )
+        .unwrap();
+        assert!(
+            crate::constrained::grammar_accepts(&schema, &content),
+            "engine emitted tokens outside the grammar: {content:?}"
+        );
+        if choice.get("finish_reason").unwrap().as_str() == Some("stop") {
             let parsed = crate::json::parse(&content);
             assert!(parsed.is_ok(), "grammar produced invalid JSON: {content:?}");
         }
@@ -1425,21 +1463,73 @@ mod tests {
     #[cfg(feature = "grammar")]
     #[test]
 
-    fn http_chat_strict_tools_constraint() {
+    fn http_stream_json_schema_constraint() {
         let addr = start_server();
 
+        // The constrained path must stream cleanly over SSE: content deltas
+        // accumulate into a grammar-valid sequence and a finish_reason is
+        // delivered. The tiny model may pad flexible whitespace, so
+        // completion is not asserted; grammar validity of the emitted tokens
+        // is.
+        let payload = r#"{"model":"tiny-model","messages":[{"role":"user","content":"hi"}],"max_tokens":30,"temperature":0,"enable_thinking":false,"stream":true,"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"object","properties":{"answer":{"type":"string","enum":["yes","no"]}},"required":["answer"]}}}}"#;
+
+        let r = post(addr, "/v1/chat/completions", payload);
+
+        assert_eq!(status(&r), 200, "{}", r);
+
+        let mut content = String::new();
+        let mut saw_finish = false;
+        for chunk in sse_chunks(body(&r)) {
+            let Some(choice) = chunk
+                .get("choices")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+            else {
+                continue;
+            };
+            if let Some(c) = choice
+                .get("delta")
+                .and_then(|d| d.get("content"))
+                .and_then(|v| v.as_str())
+            {
+                content.push_str(c);
+            }
+            if choice
+                .get("finish_reason")
+                .and_then(|v| v.as_str())
+                .is_some()
+            {
+                saw_finish = true;
+            }
+        }
+
+        assert!(saw_finish, "stream delivered no finish_reason");
+        let schema = crate::json::parse(
+            r#"{"type":"object","properties":{"answer":{"type":"string","enum":["yes","no"]}},"required":["answer"]}"#,
+        )
+        .unwrap();
+        assert!(
+            crate::constrained::grammar_accepts(&schema, &content),
+            "stream emitted tokens outside the grammar: {content:?}"
+        );
+    }
+
+    #[cfg(feature = "grammar")]
+    #[test]
+
+    fn http_chat_strict_tools_constraint_is_rejected() {
+        let addr = start_server();
+
+        // Strict tool-argument constraints are not enforced yet (the
+        // free-form-prose / CFG tension is documented in IMPROVEMENT_PLAN.md),
+        // so the request is rejected honestly at parse time instead of
+        // silently downgraded.
         let payload = r#"{"model":"tiny-model","messages":[{"role":"user","content":"hi"}],"max_tokens":24,"temperature":0,"enable_thinking":false,"tools":[{"type":"function","function":{"name":"get_weather","strict":true,"parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}"#;
 
         let r = post(addr, "/v1/chat/completions", payload);
 
-        // The tiny fixture's context is 64 tokens; the tools preamble alone
-        // is longer, so the engine fails before sampling. The constraint
-        // grammar itself is exercised by the unit tests in constrained.rs.
-        assert!(
-            status(&r) >= 500,
-            "expected context failure, got {}",
-            status(&r)
-        );
+        assert_eq!(status(&r), 400, "{}", r);
+        assert!(body(&r).contains("strict tool-argument constraints"));
     }
 
     #[test]

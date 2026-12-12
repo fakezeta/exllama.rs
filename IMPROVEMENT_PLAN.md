@@ -685,19 +685,44 @@ the feature-trim or vocab-integration spike fails.
 1.9.1 with `default-features = false, features = ["lark"]` (the feature-trim
 spike passed: JSON-schema compilation uses the built-in resolver, local
 `#/...` `$ref` only; no rayon/ahash/referencing). `response_format:
-json_schema` and OpenAI `tools` with `strict: true` compile through
-`src/constrained.rs` behind the `ConstrainedSampler` trait; the tool grammar
-uses llguidance's `%json` embed inside a Qwen `<tool_call>` Lark grammar
-(free text until `<function=`, schema-constrained arguments after — D1
-trigger semantics). Mask placement is settled and tested: after
+json_schema` compiles through `src/constrained.rs` behind the
+`ConstrainedSampler` trait. Mask placement is settled and tested: after
 penalties/logit bias, before temperature/top-k/top-p; logprobs use the
 masked distribution (vLLM convention). MTP speculation is disabled while a
 constraint is active; constrained requests require `n = 1`. Without the
-feature, schema/strict-tools requests are 400 and all other paths are
-byte-identical (default suite unchanged at 165 passed). Remaining before
-acceptance: the fixture corpus (100% schema-valid), the Lark CFG fixture
-through the same mask path, the packed-2B overhead measurement, and the
-streaming-holdback check for partial JSON.
+feature, schema requests are 400 and all other paths are byte-identical
+(default suite unchanged at 165 passed).
+
+**Strict tools are gated, not constrained (2026-12-12).** The first
+draft shipped a Qwen `<tool_call>` Lark grammar with a `%json` argument
+embed, but it was verified to be a no-op: a grammar that must also allow
+free-form reasoning around the call needs a permissive text escape, and
+that escape keeps the token mask fully open (measured: 180/261 tokens
+allowed both before and after the `<function=` trigger). It also targeted
+a JSON-object argument shape while Qwen's wire format and
+`parse_one_tool_call` use `<parameter=key>` blocks. A static CFG cannot
+express "free text except inside a call" without that escape, so rather
+than silently downgrade a `strict: true` request, `strict` tools are now
+rejected with a clear 400. Non-strict tools keep the existing prompt-only
+behavior. Tool-argument constraints remain future work pending a design
+that resolves the free-prose/CFG tension (e.g. an upstream trigger/filter
+API rather than a single grammar).
+
+**Acceptance progress (2026-12-12):** the fixture corpus and Lark-CFG and
+streaming-holdback checks are in. `fixture_corpus_produces_schema_valid_output`
+walks a synthetic corpus (objects, nesting, arrays, boolean, null, bounded
+integer, anyOf, local `$ref`) byte-by-byte through the real grammar, asserts
+every byte is allowed and the grammar completes, and checks each instance
+against a structural schema validator. `lark_grammar_fixture_validates_through_mask_path`
+runs a non-JSON Lark CFG through the same tokenizer-trie/mask path via a
+test-only raw-Lark entry point. Streaming holdback is covered by
+`http_stream_json_schema_constraint` (SSE deltas accumulate to a
+token-stream-valid sequence with a finish reason) and
+`tool_call_streamer_holds_partial_json_argument_mid_token` (a split JSON
+argument value never reaches the content stream before its block closes).
+The tiny fixture model is untrained, so the HTTP tests assert grammar
+validity of emitted tokens rather than completion. Remaining before full
+acceptance: the packed-2B decode-overhead measurement (target ≤10% tok/s).
 
 *Acceptance:* 100% schema-valid output on a fixture corpus (synthetic,
 fresh-clone runnable); a fixture Lark CFG validates through the same mask

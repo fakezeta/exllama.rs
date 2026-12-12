@@ -456,11 +456,14 @@ processed in order; image tokens count toward context and prompt usage.
   adds a "respond with a single JSON object" hint to the prompt; it is
   **best-effort** — there is no output validation. `json_schema` mode
   compiles the schema with llguidance and masks every sampled token, so
-  the output is guaranteed schema-valid (streaming holdback included);
-  `n` must be 1 and `$ref` is limited to local `#/...` pointers. OpenAI
-  `tools` with `"strict": true` functions constrain the tool arguments the
-  same way; free text around the calls stays unconstrained. Without the
-  `grammar` feature, `json_schema` and strict tools are rejected with a 400.
+  the output is guaranteed schema-valid; `n` must be 1 and `$ref` is
+  limited to local `#/...` pointers. OpenAI `tools` with `"strict": true`
+  functions are currently **rejected** with a 400: constraining arguments
+  needs a grammar that keeps free-form reasoning around the call
+  unconstrained, which a single context-free grammar cannot express (see
+  the G2 follow-up in IMPROVEMENT_PLAN.md). Non-strict tools keep the
+  existing prompt-only behavior. Without the `grammar` feature,
+  `json_schema` is rejected with a 400.
 
 ### Completions
 

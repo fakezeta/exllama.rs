@@ -12,11 +12,13 @@
 //!   through llguidance's built-in resolver; `$ref` is limited to local
 //!   `#/...` pointers (no network fetches). `oneOf` is approximated as
 //!   `anyOf` (llguidance documents the same fallback).
-//! - OpenAI `tools` with `strict: true` functions — each tool's argument
-//!   schema compiles as an Lark grammar in Qwen's `<tool_call>` protocol.
-//!   Free text before the first `<function=` stays unconstrained (reasoning,
-//!   prose, markers); from `<function=` the tool name and parameter values
-//!   are schema-constrained (D1 trigger semantics).
+//!
+//! Strict tool-argument constraints are detected but **not** enforced yet:
+//! a static CFG cannot keep free-form reasoning around a Qwen `<tool_call>`
+//! unconstrained while pinning the `<parameter=key>` argument blocks without
+//! a permissive escape that keeps the token mask fully open. Such requests
+//! are rejected with a clear error rather than silently downgraded; see the
+//! G2 follow-up in IMPROVEMENT_PLAN.md.
 //!
 //! Semantics chosen per the plan's acceptance criteria:
 //! - Mask placement: after penalties/logit bias, before temperature/top-k/
@@ -69,8 +71,6 @@ pub(crate) struct Constraint {
 pub(crate) enum Spec {
     /// One JSON schema for the whole response (`json_schema` mode).
     JsonSchema(Json),
-    /// `(tool name, argument schema)` pairs for `strict: true` tools.
-    Tools(Vec<(String, Json)>),
 }
 
 impl Clone for Constraint {
@@ -93,13 +93,6 @@ impl Constraint {
     ) -> Result<(), String> {
         let sampler = match &self.spec {
             Spec::JsonSchema(schema) => json_schema_sampler(tokenizer, eos_ids, schema)?,
-            Spec::Tools(tools) => {
-                let borrowed: Vec<(&str, &Json)> = tools
-                    .iter()
-                    .map(|(name, schema)| (name.as_str(), schema))
-                    .collect();
-                tools_sampler(tokenizer, eos_ids, &borrowed)?
-            }
         };
         self.sampler = Some(sampler);
         Ok(())
@@ -181,55 +174,27 @@ pub(crate) fn parse(
         .unwrap_or(&Vec::new())
         .is_empty();
     if chat && !tools_empty {
-        let mut tools: Vec<(String, Json)> = Vec::new();
-        for tool in body["tools"].as_array().unwrap_or(&Vec::new()) {
-            let function = match tool.get("function") {
-                Some(f) => f,
-                // Malformed tool entries are the prompt renderer's concern;
-                // the constraint parser only inspects well-formed strict
-                // tools. Leave them to the existing validation instead of
-                // changing non-constrained behavior.
-                None => continue,
-            };
-            let name = match function.get("name").and_then(|n| n.as_str()) {
-                Some(n) => n,
-                None => continue,
-            };
-            let strict = function
-                .get("strict")
-                .and_then(|s| s.as_bool())
-                .unwrap_or(false);
-            if !strict {
-                // Non-strict tools stay prompt-only, as before.
-                continue;
-            }
-            // Tool names become lark terminals; keep them identifier-shaped.
-            if name.is_empty()
-                || !name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-            {
-                return Err(bad(&format!(
-                    "strict tool names must be non-empty identifiers: {name:?}"
-                )));
-            }
-            let parameters = function.get("parameters").cloned().unwrap_or_else(|| {
-                crate::json::object([("type".to_string(), Json::String("object".into()))])
+        // Strict tool-argument constraints are not enforced yet. A correct
+        // grammar must keep the free-form reasoning around a call
+        // unconstrained while pinning the `<parameter=key>` argument blocks,
+        // but a static context-free grammar cannot express "free text except
+        // inside a call" without a permissive escape that keeps the token
+        // mask fully open (verified: the mask does not narrow at the call
+        // trigger). Silently downgrading a `strict` request would break its
+        // hard-guarantee contract, so reject honestly instead. See the G2
+        // follow-up in IMPROVEMENT_PLAN.md.
+        let has_strict = body["tools"]
+            .as_array()
+            .unwrap_or(&Vec::new())
+            .iter()
+            .any(|tool| {
+                tool.get("function")
+                    .and_then(|f| f.get("strict"))
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false)
             });
-            check_local_refs(&parameters)?;
-            tools.push((name.to_string(), parameters));
-        }
-        if !tools.is_empty() {
-            if !feature_enabled() {
-                return Err(bad(UNAVAILABLE));
-            }
-            return Ok(Some((
-                Constraint {
-                    spec: Spec::Tools(tools),
-                    sampler: None,
-                },
-                crate::params::ResponseFormat::Text,
-            )));
+        if has_strict {
+            return Err(bad(STRICT_TOOLS_UNAVAILABLE));
         }
     }
 
@@ -238,6 +203,11 @@ pub(crate) fn parse(
 
 pub(crate) const UNAVAILABLE: &str =
     "constrained decoding requires the 'grammar' feature (build with --features grammar)";
+
+/// Strict tool-argument constraints are detected but not enforced yet; the
+/// free-form-prose / CFG tension is documented in IMPROVEMENT_PLAN.md (G2).
+pub(crate) const STRICT_TOOLS_UNAVAILABLE: &str =
+    "strict tool-argument constraints are not supported yet; use response_format json_schema";
 
 pub(crate) fn feature_enabled() -> bool {
     cfg!(feature = "grammar")
@@ -373,43 +343,15 @@ mod llg {
         Ok(Box::new(compile(tokenizer, eos_ids, grammar)?))
     }
 
-    pub(crate) fn tools_sampler(
+    /// Test-only: compile a raw Lark grammar (G2b fixture) through the same
+    /// tokenizer trie and mask path as JSON schemas.
+    #[cfg(test)]
+    pub(crate) fn lark_sampler_for_test(
         tokenizer: &crate::tokenizer::Tokenizer,
         eos_ids: &[u32],
-        tools: &[(&str, &Json)],
+        grammar: &str,
     ) -> Result<Box<dyn ConstrainedSampler>, String> {
-        // Qwen tool-call activation grammar. Free `text` runs until a
-        // `<function=` opens a call; inside a call the tool-name terminal
-        // pins the function and its `%json` schema constrains the parameter
-        // values, ending at `</parameter`. After the call closes, control
-        // returns to free text so multi-step tool use still works.
-        //
-        // llguidance's `%json` embeds its own JSON-schema compiler inside a
-        // Lark grammar (see its tests/test_ll.rs tool-string examples), so
-        // argument syntax stays upstream's responsibility.
-        // The `call` alternative must reference the generated rules; build
-        // the alternation from the collected tool names.
-        let mut alternatives = String::new();
-        for (i, (name, _)) in tools.iter().enumerate() {
-            if i > 0 {
-                alternatives.push_str(" | ");
-            }
-            alternatives.push_str(&format!("call_{}", name.to_lowercase()));
-        }
-        // Lark rule names must be lowercase; tool names are validated as
-        // identifiers, so map them through a lowercase-safe rule name.
-        let mut grammar =
-            format!("start: ( {alternatives} | text )* text\nTEXT: /(\\n|.)*/\ntext: TEXT\n");
-        for (name, parameters) in tools {
-            let json = serde_json::to_string(&json_to_ll(parameters))
-                .map_err(|e| format!("tool schema serialization: {e}"))?;
-            let rule = format!("call_{}", name.to_lowercase());
-            grammar.push_str(&format!(
-                "{rule}: \"<function\" \"={name}>\" WS* %json {json} WS* \"</\"\n\
-                 WS: /[ \\t\\r\\n]*/\n"
-            ));
-        }
-        let grammar = llguidance::api::TopLevelGrammar::from_lark(grammar);
+        let grammar = llguidance::api::TopLevelGrammar::from_lark(grammar.to_string());
         Ok(Box::new(compile(tokenizer, eos_ids, grammar)?))
     }
 
@@ -442,13 +384,14 @@ fn json_schema_sampler(
     llg::json_schema_sampler(tokenizer, eos_ids, schema)
 }
 
-#[cfg(feature = "grammar")]
-fn tools_sampler(
+/// Test-only raw-Lark entry point (G2b fixture); not part of the request API.
+#[cfg(all(test, feature = "grammar"))]
+fn lark_sampler_for_test(
+    grammar: &str,
     tokenizer: &crate::tokenizer::Tokenizer,
     eos_ids: &[u32],
-    tools: &[(&str, &Json)],
 ) -> Result<Box<dyn ConstrainedSampler>, String> {
-    llg::tools_sampler(tokenizer, eos_ids, tools)
+    llg::lark_sampler_for_test(tokenizer, eos_ids, grammar)
 }
 
 #[cfg(not(feature = "grammar"))]
@@ -457,16 +400,6 @@ fn json_schema_sampler(
     _tokenizer: &crate::tokenizer::Tokenizer,
     _eos_ids: &[u32],
     _schema: &Json,
-) -> Result<Box<dyn ConstrainedSampler>, String> {
-    Err(UNAVAILABLE.into())
-}
-
-#[cfg(not(feature = "grammar"))]
-#[allow(dead_code)]
-fn tools_sampler(
-    _tokenizer: &crate::tokenizer::Tokenizer,
-    _eos_ids: &[u32],
-    _tools: &[(&str, &Json)],
 ) -> Result<Box<dyn ConstrainedSampler>, String> {
     Err(UNAVAILABLE.into())
 }
@@ -496,6 +429,38 @@ pub(crate) fn apply_mask(logits: &mut [f32], allowed: &[bool]) -> Result<(), Str
         }
     }
     Ok(())
+}
+
+/// Test-only: verify every byte of `text` is accepted by the JSON-schema
+/// grammar for `schema` — i.e. `text` is a grammar-valid prefix/output. Used
+/// by API-level tests to confirm the engine's constrained path never emits a
+/// token outside the grammar, independent of which token an untrained model
+/// happens to pick.
+#[cfg(all(test, feature = "grammar"))]
+pub(crate) fn grammar_accepts(schema: &Json, text: &str) -> bool {
+    use crate::tokenizer::Tokenizer;
+    let tokenizer = Tokenizer::tiny();
+    let mut constraint = Constraint {
+        spec: Spec::JsonSchema(schema.clone()),
+        sampler: None,
+    };
+    constraint.start(&tokenizer, &[257]).unwrap();
+    let Some(sampler) = constraint.sampler() else {
+        return false;
+    };
+    for &b in text.as_bytes() {
+        let allowed = match sampler.allowed_tokens() {
+            Ok(a) => a,
+            Err(_) => return false,
+        };
+        if b as usize >= allowed.len() || !allowed[b as usize] {
+            return false;
+        }
+        if sampler.commit(b as u32).is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -547,15 +512,6 @@ mod tests {
         assert!(parse(&body, true).is_err());
     }
 
-    #[test]
-    fn parse_rejects_remote_refs_in_tools() {
-        let body = crate::json::parse(
-            r#"{"tools":[{"type":"function","function":{"name":"f","strict":true,"parameters":{"$ref":"http://x/y"}}}]}"#,
-        )
-        .unwrap();
-        assert!(parse(&body, true).is_err());
-    }
-
     /// The tiny tokenizer's byte-level vocab: every ASCII byte is one token,
     /// so a grammar over `{`, `"`, `a`, `}` must allow exactly those IDs.
     #[cfg(feature = "grammar")]
@@ -581,54 +537,224 @@ mod tests {
         assert!(!allowed[byte_id(b'x') as usize]);
     }
 
-    #[cfg(feature = "grammar")]
     #[test]
-    fn tools_sampler_constrains_arguments_after_marker() {
-        use crate::tokenizer::Tokenizer;
-        let tokenizer = Tokenizer::tiny();
-        let parameters = crate::json::parse(
-            r#"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}"#,
-        )
-        .unwrap();
-        let mut constraint = Constraint {
-            spec: Spec::Tools(vec![("get_weather".to_string(), parameters)]),
-            sampler: None,
-        };
-        constraint.start(&tokenizer, &[257]).unwrap();
-        // Free text is allowed before the tool opens.
-        let allowed = constraint.sampler().unwrap().allowed_tokens().unwrap();
-        assert!(allowed[byte_id(b'a') as usize]);
-        assert!(allowed[byte_id(b'<') as usize]);
-        // Feed the exact Qwen opener: `<function=get_weather>`.
-        for &b in b"<function=get_weather>" {
-            let id = byte_id(b);
-            assert!(
-                constraint.sampler().unwrap().allowed_tokens().unwrap()[id as usize],
-                "opener byte {:?} blocked",
-                b as char
-            );
-            assert!(!constraint.sampler().unwrap().commit(id).unwrap());
-        }
-        // After the opener the grammar expects the JSON object. Whitespace
-        // is flexible (WS* before %json), so `{` is allowed; the argument
-        // grammar itself is exercised by the JSON-schema tests above.
-        let allowed = constraint.sampler().unwrap().allowed_tokens().unwrap();
-        assert!(allowed[byte_id(b'{') as usize]);
-    }
-
-    #[test]
-    fn parse_accepts_strict_tools_only() {
+    fn parse_rejects_strict_tools() {
+        // Non-strict tools stay prompt-only, unchanged.
         let body = crate::json::parse(
             r#"{"tools":[{"type":"function","function":{"name":"f","strict":false}}]}"#,
         )
         .unwrap();
         assert!(parse(&body, true).unwrap().is_none());
+        // Strict tool-argument constraints are not enforced yet, so a
+        // `strict: true` request is rejected honestly instead of silently
+        // downgraded (the free-form-prose / CFG tension is documented in
+        // IMPROVEMENT_PLAN.md).
         let body = crate::json::parse(
             r#"{"tools":[{"type":"function","function":{"name":"f","strict":true}}]}"#,
         )
         .unwrap();
-        if feature_enabled() {
-            assert!(parse(&body, true).unwrap().is_some());
+        let err = match parse(&body, true) {
+            Ok(_) => panic!("strict tool request should be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(err.0, 400);
+        assert!(err.1.contains("strict tool-argument constraints"));
+        // The rejection does not depend on the grammar feature.
+        let body = crate::json::parse(
+            r#"{"tools":[{"type":"function","function":{"name":"f","strict":true,"parameters":{"$ref":"http://x/y"}}}]}"#,
+        )
+        .unwrap();
+        assert!(parse(&body, true).is_err());
+    }
+
+    #[allow(dead_code)] // grammar-feature tests only
+    /// Consume `target` one byte at a time, asserting each byte is in the
+    /// allowed set at its step. Returns the grammar's stopped flag after the
+    /// final byte. This is the deterministic "guided walk" used by the
+    /// fixture corpus: it proves the grammar accepts a known-valid instance
+    /// without depending on which token an untrained model would pick.
+    fn guided_walk(sampler: &mut dyn ConstrainedSampler, target: &[u8]) -> Result<bool, String> {
+        for (step, &b) in target.iter().enumerate() {
+            let allowed = sampler.allowed_tokens()?;
+            if b as usize >= allowed.len() || !allowed[b as usize] {
+                return Err(format!(
+                    "step {step}: byte {:?} (id {b}) is not allowed",
+                    b as char
+                ));
+            }
+            let done = sampler.commit(b as u32)?;
+            if step + 1 == target.len() {
+                return Ok(done);
+            }
+        }
+        Ok(false)
+    }
+
+    #[allow(dead_code)] // grammar-feature tests only
+    /// Resolve a local `#/...` JSON pointer against the root document.
+    fn resolve_ref(pointer: &str, root: &Json) -> Option<Json> {
+        let mut current = root;
+        for segment in pointer.strip_prefix("#/")?.split('/') {
+            // Fixtures use plain keys; RFC 6901 ~0/~1 unescaping is not needed.
+            current = current.get(segment)?;
+        }
+        Some(current.clone())
+    }
+
+    #[allow(dead_code)] // grammar-feature tests only
+    /// Structural check of a value against a schema, covering the subset the
+    /// fixture corpus uses: type, enum, required, properties, items, anyOf,
+    /// and local `$ref`. Unknown/extra properties are allowed (JSON Schema's
+    /// default `additionalProperties: true`).
+    fn schema_valid(value: &Json, schema: &Json, root: &Json) -> bool {
+        if let Some(reference) = schema.get("$ref").and_then(Json::as_str) {
+            return match resolve_ref(reference, root) {
+                Some(resolved) => schema_valid(value, &resolved, root),
+                None => false,
+            };
+        }
+        if let Some(ty) = schema.get("type").and_then(Json::as_str) {
+            let type_ok = match ty {
+                "object" => value.is_object(),
+                "array" => value.is_array(),
+                "string" => value.is_string(),
+                "number" => value.is_number(),
+                "integer" => value.is_number() && value.as_f64().is_some_and(|f| f == f.trunc()),
+                "boolean" => value.is_boolean(),
+                "null" => value.is_null(),
+                _ => true,
+            };
+            if !type_ok {
+                return false;
+            }
+        }
+        if let Some(allowed) = schema.get("enum").and_then(Json::as_array) {
+            if !allowed.contains(value) {
+                return false;
+            }
+        }
+        if value.is_object() {
+            if let Some(required) = schema.get("required").and_then(Json::as_array) {
+                for key in required {
+                    if key.as_str().is_some_and(|k| value.get(k).is_none()) {
+                        return false;
+                    }
+                }
+            }
+            if let Some(properties) = schema.get("properties").and_then(Json::as_object) {
+                for (key, val) in value.as_object().unwrap() {
+                    if let Some(sub) = properties.get(key) {
+                        if !schema_valid(val, sub, root) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        if value.is_array() {
+            if let Some(items) = schema.get("items") {
+                for val in value.as_array().unwrap() {
+                    if !schema_valid(val, items, root) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if let Some(branches) = schema.get("anyOf").and_then(Json::as_array) {
+            if !branches.iter().any(|b| schema_valid(value, b, root)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// G2 acceptance: 100% schema-valid output on a synthetic fixture corpus.
+    /// Each fixture is a schema plus one known-valid instance; the guided
+    /// walk proves the grammar admits every byte of the instance and reports
+    /// completion at the end, and the structural checker confirms the
+    /// instance actually satisfies the schema.
+    #[cfg(feature = "grammar")]
+    #[test]
+    fn fixture_corpus_produces_schema_valid_output() {
+        use crate::tokenizer::Tokenizer;
+        let tokenizer = Tokenizer::tiny();
+        // (schema, valid instance) pairs covering the G2a subset.
+        let fixtures: &[(&str, &str)] = &[
+            (
+                r#"{"type":"object","properties":{"answer":{"type":"string","enum":["yes","no"]}},"required":["answer"]}"#,
+                r#"{"answer":"yes"}"#,
+            ),
+            (
+                r#"{"type":"object","properties":{"user":{"type":"object","properties":{"name":{"type":"string","enum":["bob"]}},"required":["name"]}},"required":["user"]}"#,
+                r#"{"user":{"name":"bob"}}"#,
+            ),
+            (
+                r#"{"type":"object","properties":{"tags":{"type":"array","items":{"type":"string","enum":["a","b"]}}},"required":["tags"]}"#,
+                r#"{"tags":["a","b"]}"#,
+            ),
+            (
+                r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}"#,
+                r#"{"ok":true}"#,
+            ),
+            (
+                r#"{"type":"object","properties":{"v":{"type":"null"}},"required":["v"]}"#,
+                r#"{"v":null}"#,
+            ),
+            (
+                r#"{"type":"object","properties":{"n":{"type":"integer","minimum":1,"maximum":9}},"required":["n"]}"#,
+                r#"{"n":5}"#,
+            ),
+            (
+                r#"{"type":"object","properties":{"x":{"anyOf":[{"type":"string","enum":["s"]},{"type":"string","enum":["t"]}] }},"required":["x"]}"#,
+                r#"{"x":"s"}"#,
+            ),
+            (
+                r##"{"type":"object","definitions":{"color":{"type":"string","enum":["red","blue"]}},"properties":{"c":{"$ref":"#/definitions/color"}},"required":["c"]}"##,
+                r#"{"c":"red"}"#,
+            ),
+        ];
+        for (schema_str, target) in fixtures {
+            let schema = crate::json::parse(schema_str).expect("fixture schema parses");
+            // The instance must genuinely satisfy the schema.
+            let instance = crate::json::parse(target).expect("fixture instance parses");
+            assert!(
+                schema_valid(&instance, &schema, &schema),
+                "fixture instance is not schema-valid: {target}"
+            );
+            let mut constraint = Constraint {
+                spec: Spec::JsonSchema(schema.clone()),
+                sampler: None,
+            };
+            constraint
+                .start(&tokenizer, &[257])
+                .expect("grammar compiles");
+            let done = guided_walk(constraint.sampler().unwrap(), target.as_bytes())
+                .unwrap_or_else(|e| panic!("schema {schema_str}: {e}"));
+            assert!(done, "grammar did not report completion after {target}");
+        }
+    }
+
+    /// G2 acceptance: a fixture Lark CFG validates through the same mask
+    /// path as JSON schemas (G2b), using the test-only raw-Lark entry point.
+    #[cfg(feature = "grammar")]
+    #[test]
+    fn lark_grammar_fixture_validates_through_mask_path() {
+        use crate::tokenizer::Tokenizer;
+        let tokenizer = Tokenizer::tiny();
+        let grammar = r#"start: greeting "_" name
+greeting: "hello" | "hi"
+name: "bob" | "ann"
+"#;
+        // A byte outside every alternative must be masked out at the start.
+        let mut sampler = lark_sampler_for_test(grammar, &tokenizer, &[257]).unwrap();
+        let allowed = sampler.allowed_tokens().unwrap();
+        assert!(allowed[byte_id(b'h') as usize]);
+        assert!(!allowed[byte_id(b'z') as usize]);
+
+        for target in ["hello_bob", "hi_ann"] {
+            let mut sampler = lark_sampler_for_test(grammar, &tokenizer, &[257]).unwrap();
+            let done = guided_walk(sampler.as_mut(), target.as_bytes()).unwrap();
+            assert!(done, "CFG did not complete after {target}");
         }
     }
 }
