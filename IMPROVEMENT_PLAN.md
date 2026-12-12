@@ -616,10 +616,25 @@ document the source; determinism is a serving property.
    The earlier G1.2 comparison is across runs, not a matched measurement of
    the incremental radix speedup.
 
-   **G1.3b (unfiltered k0 path, deferred):** one block-level chunked-scan
-   kernel replicating the current f32-exp/f64-accumulation/token-order walk
-   in-kernel would remove the 1 MB copy entirely (~0.6–0.8 ms → ~0.2–0.4
-   ms); scheduled after G1.3a proves the kernel pattern on this codebase.
+   **G1.3b (unfiltered k0 path, validated):** keep the existing
+   device f32 exp and replace the weight readback and host CDF with a
+   block-level chunked f64 walk. On the idle RTX 5060 Ti, a standalone CUDA
+   prototype on 248,320 precomputed weights took 176–180 µs median (kernel
+   plus token readback), versus 304–308 µs for weight readback plus host CDF.
+   The arms alternated order; each median used 1,000 timed draws after 100
+   warmups, on uniform weights and two synthetic exponential profiles. No
+   token mismatches in 3,300 draws, including zero and the largest f32 below
+   one. The production kernel uses a rounding margin and falls back to
+   the sequential host walk near CDF boundaries. PTX assembled at sm_80;
+   the specific test passed memcheck with zero errors and the serial CUDA
+   suite passed 27 / 0 / 5 (passed / failed / ignored). Same-binary CUDA
+   on/off A/B (`g13b-cdf-20261212-220230`, 10 timed 64-token requests per
+   arm/checkpoint) matched every token ID and output SHA. Median tok/s
+   host → CUDA: `qwen3.8_2` 34.50 → 34.84 and `qwen3.5_2_4bpw`
+   39.24 → 39.18. Neither crossed the 2% regression threshold; this
+   does not establish an end-to-end speedup. CUDA normally reads back
+   just 4 bytes instead of the vocabulary-sized weight vector;
+   `EXLLAMA_CUDA_SAMPLE_CDF=0` restores the host path.
 4. Remeasure CPU batched concurrency: the Priority 1 CPU A/B recorded 0.80×
    and 0.94× against independent concurrent pairs. Fix the scheduler overhead
    or gate batching to measured wins.
