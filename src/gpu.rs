@@ -3124,9 +3124,9 @@ impl GpuRunner {
     }
 }
 
-/// Host-side inverse-CDF draw over an already top-k/top-p-filtered weight
-/// vector. Kept off device because candle 0.11's `Tensor::cumsum` materializes
-/// an `(n, n)` upper-triangular matrix — ~246 GB at `vocab = 248320`.
+/// Host-side inverse-CDF draw over an already-computed weight vector. Kept
+/// off device because candle 0.11's `Tensor::cumsum` materializes an
+/// `(n, n)` upper-triangular matrix — ~246 GB at `vocab = 248320`.
 fn inverse_cdf(weights: &[f32], u: f32) -> u32 {
     let total: f64 = weights.iter().map(|&v| v as f64).sum();
     let target = (u as f64) * total;
@@ -3141,9 +3141,13 @@ fn inverse_cdf(weights: &[f32], u: f32) -> u32 {
 }
 
 impl GpuRunner {
-    /// Sample from the logits produced by the last `forward_logits` call,
-    /// entirely on device. `u` is a host-provided uniform in `[0, 1)` from the
-    /// request RNG (one f32, instead of a vocabulary-sized logits copy).
+    /// Sample from the logits produced by the last `forward_logits` call.
+    /// Greedy stays entirely on device. The no-filter stochastic profile
+    /// (top_k off, top_p >= 1) softmaxes on device and walks the copied
+    /// weights on the host; filtered profiles copy the adjusted logits to
+    /// the host and select candidates through the shared CPU-sampler core
+    /// (`engine::sample_adjusted`). `u` is a host-provided uniform in
+    /// `[0, 1)` from the request RNG.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn sample(
         &self,
@@ -3179,10 +3183,8 @@ impl GpuRunner {
             .copied()
             .filter(|(id, _)| (*id as usize) < vocab)
             .collect();
-        // Small device scalars reused by the top-n/top-k/top-p loops. Building
-        // them once saves one H2D copy per candidate/iteration.
+        // Small device scalar reused by the top-n logprob loop.
         let neg_inf = Tensor::from_slice(&[f32::NEG_INFINITY], (1,), dev).ce()?;
-        let neg_forty = Tensor::from_slice(&[-40.0f32], (1,), dev).ce()?;
 
         // ---- logit processors (mirrors engine::prepare_logits) ----
         let need_penalty = (spec.repetition_penalty > 0.0 && spec.repetition_penalty != 1.0)
@@ -3271,106 +3273,40 @@ impl GpuRunner {
         let temp = spec.temperature;
         let token_id = if temp <= 0.0 {
             p.argmax(0).ce()?.to_dtype(DType::I64).ce()?
-        } else {
+        } else if spec.top_p >= 1.0 && (spec.top_k == 0 || spec.top_k >= vocab) {
+            // No-filter fast path (v0.15.2 behavior): softmax on device,
+            // host CDF walk over the copied weights. Keeps the vocab-sized
+            // exp work on the GPU; the 2026-12-12 A/B measured moving it
+            // to the host critical path at ~2% on this default profile.
             let scores = p.affine((1.0 / temp) as f64, 0.0).ce()?;
             let smax = scores.max(0).ce()?;
             let w = scores.broadcast_sub(&smax).ce()?.exp().ce()?;
-            // Defense in depth: `params::parse_params` caps top_k, but Params
-            // can be constructed programmatically in tests/embeddings. Each
-            // retained candidate costs a full vocab-sized device tensor here.
-            let top_k = spec.top_k.min(vocab).min(1024);
-            let top_k_on = top_k >= 1;
-            // `None` means "every token is a candidate" — the default path
-            // (top_k=0, top_p=1) skips both the `ones` allocation and the
-            // `w * sel` kernel entirely.
-            let mut sel: Option<Tensor> = None;
-            if top_k_on {
-                let mut s = Tensor::zeros((vocab,), DType::F32, dev).ce()?;
-                let mut masked = scores.clone();
-                let mut ids = Vec::with_capacity(top_k);
-                for _ in 0..top_k {
-                    let id = masked
-                        .argmax(0)
-                        .ce()?
-                        .to_dtype(DType::I64)
-                        .ce()?
-                        .reshape((1,))
-                        .ce()?;
-                    ids.push(id.clone());
-                    masked = masked.scatter(&id, &neg_inf, 0).ce()?;
-                }
-                let idx = Tensor::cat(&ids, 0).ce()?;
-                s = s
-                    .scatter(&idx, &Tensor::ones((top_k,), DType::F32, dev).ce()?, 0)
-                    .ce()?;
-                sel = Some(s);
-            }
-            if spec.top_p > 0.0 && spec.top_p < 1.0 {
-                // Nucleus = smallest set of highest-logit tokens whose mass is
-                // >= top_p. exp is monotonic, so a threshold search on the
-                // logit value finds exactly the sorted-prefix the host sampler
-                // uses, without needing a sort (candle 0.11 has no topk/sort).
-                // Mass is measured over the candidates already kept by top-k,
-                // matching the host sampler's top-k then top-p order.
-                if sel.is_none() {
-                    sel = Some(Tensor::ones((vocab,), DType::F32, dev).ce()?);
-                }
-                let sel = sel.as_mut().unwrap();
-                let target = w
-                    .broadcast_mul(sel)
-                    .ce()?
-                    .sum(0)
-                    .ce()?
-                    .affine(spec.top_p as f64, 0.0)
-                    .ce()?;
-                let mut lo = smax.broadcast_add(&neg_forty).ce()?;
-                let mut hi = smax.clone();
-                for _ in 0..32 {
-                    let mid = lo.broadcast_add(&hi).ce()?.affine(0.5, 0.0).ce()?;
-                    let sel_mid = scores
-                        .ge(&mid.broadcast_as((vocab,)).ce()?)
-                        .ce()?
-                        .to_dtype(DType::F32)
-                        .ce()?;
-                    let mass = w
-                        .broadcast_mul(&sel_mid)
-                        .ce()?
-                        .broadcast_mul(sel)
-                        .ce()?
-                        .sum(0)
-                        .ce()?;
-                    let take = mass.ge(&target).ce()?.to_dtype(DType::F32).ce()?;
-                    let keep = take.affine(-1.0, 1.0).ce()?;
-                    lo = mid
-                        .broadcast_mul(&take)
-                        .ce()?
-                        .broadcast_add(&lo.broadcast_mul(&keep).ce()?)
-                        .ce()?;
-                    hi = mid
-                        .broadcast_mul(&keep)
-                        .ce()?
-                        .broadcast_add(&hi.broadcast_mul(&take).ce()?)
-                        .ce()?;
-                }
-                let nucleus = scores
-                    .ge(&lo.broadcast_as((vocab,)).ce()?)
-                    .ce()?
-                    .to_dtype(DType::F32)
-                    .ce()?;
-                *sel = sel.broadcast_mul(&nucleus).ce()?;
-            }
-            let ws = match sel {
-                Some(s) => w.broadcast_mul(&s).ce()?,
-                None => w,
-            };
-            // Candle 0.11 implements `cumsum` as a matmul against an
-            // upper-triangular (n, n) matrix. With vocab=248320 that single
-            // temporary is ~246 GB — an instant CUDA OOM on the first sample.
-            // The inverse-CDF walk is done on the host instead: one ~1 MB D2H
-            // copy of the already-filtered weights per token, no giant device
-            // allocation, and the same distribution.
-            let weights = ws.to_vec1::<f32>().ce()?;
+            let weights = w.to_vec1::<f32>().ce()?;
             let token = inverse_cdf(&weights, u);
+            Tensor::from_slice(&[token as i64], (1,), dev)
+                .ce()?
+                .squeeze(0)
+                .ce()?
+        } else {
+            // Filtered sampling (top_k or top_p active) selects candidates
+            // on the host through the shared CPU-sampler core: one
+            // vocab-sized D2H copy of the adjusted logits per token
+            // replaces the old repeated-argmax top-k (two vocab-sized
+            // kernels per candidate, capped at 1024) and the device
+            // nucleus threshold search, with identical selection, tie
+            // order and CDF semantics. candle 0.11 has no topk/sort, and
+            // its `cumsum` materializes an (n, n) matrix (~246 GB at the
+            // real vocab), so device-side selection would need custom
+            // kernels; the host copy keeps that work out of the launch
+            // path. G1.2.
+            let adjusted = p.to_vec1::<f32>().ce()?;
+            let token = crate::engine::sample_adjusted(
+                &adjusted,
+                temp,
+                spec.top_k,
+                spec.top_p as f64,
+                u as f64,
+            );
             Tensor::from_slice(&[token as i64], (1,), dev)
                 .ce()?
                 .squeeze(0)
@@ -7261,44 +7197,53 @@ mod tests {
             .sample(&spec, &history, u as f32)
             .unwrap();
 
+        // The device sampler routes stochastic selection through the shared
+        // host core, so the reference is the same core over the host's
+        // penalty-adjusted logits with the identical uniform draw.
         let mut buf = Vec::new();
         let p = crate::engine::prepare_logits(&logits, &sample_params(&spec), &history, &mut buf);
-        let by_id: Vec<f64> = p.iter().map(|&l| (l / spec.temperature) as f64).collect();
-        let mut ranked: Vec<(usize, f64)> = by_id.iter().copied().enumerate().collect();
-        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-        ranked.truncate(spec.top_k);
-        let max = ranked[0].1;
-        let w = |i: usize| (by_id[i] - max).exp();
-        let sum: f64 = ranked.iter().map(|&(i, _)| w(i)).sum();
-        let mass = sum * spec.top_p as f64;
-        // Nucleus: descending-score prefix until cum >= top_p.
-        let mut nucleus = std::collections::HashSet::new();
-        let mut cum = 0.0f64;
-        for &(i, _) in &ranked {
-            nucleus.insert(i);
-            cum += w(i);
-            if cum >= mass {
-                break;
-            }
-        }
-        // The device walks the selected set in token-id order (no sort).
-        // Inverse-CDF sampling is order-independent in distribution; with the
-        // same enumeration and uniform it must pick the same id.
-        let total: f64 = nucleus.iter().map(|&i| w(i)).sum();
-        let target = u * total;
-        let mut cum = 0.0f64;
-        let mut expect = *nucleus.iter().max().unwrap() as u32;
-        for i in 0..p.len() {
-            if !nucleus.contains(&i) {
-                continue;
-            }
-            cum += w(i);
-            if cum >= target {
-                expect = i as u32;
-                break;
-            }
-        }
+        let expect = crate::engine::sample_adjusted(
+            p,
+            spec.temperature,
+            spec.top_k,
+            spec.top_p as f64,
+            (u as f32) as f64,
+        );
         assert_eq!(got.token, expect);
+    }
+
+    /// G1.2: top-k beyond the old 1024 cap (4096) selects the same token as
+    /// the host core on a synthetic vocab wider than the cap.
+    #[test]
+    fn device_sample_top_k_4096_matches_host() {
+        // Distinct values in [-2, 2): (i * P) mod M with M prime is
+        // injective, and the 4/1e6 steps stay above the f32 ulp.
+        let logits: Vec<f32> = (0..8192)
+            .map(|i| (((i as u64 * 2654435761) % 1000003) as f32 / 1e6) * 4.0 - 2.0)
+            .collect();
+        let spec = SampleSpec {
+            temperature: 0.8,
+            top_p: 1.0,
+            top_k: 4096,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            logit_bias: Vec::new(),
+            top_n: 0,
+        };
+        let u = 0.42f64;
+        let got = sampler_runner(&logits)
+            .sample(&spec, &[], u as f32)
+            .unwrap();
+        let expect = crate::engine::sample_adjusted(
+            &logits,
+            spec.temperature,
+            spec.top_k,
+            spec.top_p as f64,
+            (u as f32) as f64,
+        );
+        assert_eq!(got.token, expect);
+        assert!((got.token as usize) < logits.len());
     }
 
     #[test]
@@ -7464,10 +7409,11 @@ mod tests {
         assert!(second.token < 8 && second.logprob.is_finite());
     }
 
-    /// The old device sampler called `Tensor::cumsum`, which in candle 0.11
-    /// builds an `(n, n)` triangular matrix: ~246 GB at the real vocab size.
-    /// `inverse_cdf` must handle a full-size vocab vector on the host with a
-    /// bounded, tiny footprint and return the same id as a reference walk.
+    /// The device sampler must not call `Tensor::cumsum`, which in candle
+    /// 0.11 builds an `(n, n)` triangular matrix: ~246 GB at the real vocab
+    /// size. `inverse_cdf` must handle a full-size vocab vector on the host
+    /// with a bounded, tiny footprint and return the same id as a reference
+    /// walk.
     #[test]
     fn inverse_cdf_handles_full_vocab_size() {
         let n = 248_320usize;

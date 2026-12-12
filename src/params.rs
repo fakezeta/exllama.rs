@@ -79,9 +79,13 @@ const MAX_TOP_LOGPROBS: usize = 20;
 
 const MAX_N: usize = 128;
 
-/// Cap on `top_k`: the device sampler uses repeated argmax, so each retained
-/// candidate costs a device tensor. Large values would OOM on the first token.
-const MAX_TOP_K: usize = 1024;
+/// Cap on `top_k`: stochastic sampling selects candidates on the host from
+/// one vocab-sized copy of the adjusted logits (an O(n) partition plus an
+/// O(k log k) sort of the retained candidates per token), so the cap bounds
+/// that host work rather than device memory. G1.2 raised it from 1024, when
+/// the device sampler ran repeated argmax per candidate; 8192 keeps the sort
+/// sub-millisecond at the real vocab size.
+const MAX_TOP_K: usize = 8192;
 
 const JSON_HINT: &str =
     "\n\nRespond with a single valid JSON object and nothing else. Do not use markdown code fences.";
@@ -546,6 +550,7 @@ mod tests {
             r#"{"max_tokens": 1.5}"#,
             r#"{"top_k": -1}"#,
             r#"{"top_k": 1.5}"#,
+            r#"{"top_k": 8193}"#,
             r#"{"temperature": -0.5}"#,
             r#"{"temperature": 1e300}"#, // finite f64, infinite f32
             r#"{"temperature": "hot"}"#,
@@ -577,6 +582,12 @@ mod tests {
         let j = crate::json::parse(r#"{"max_tokens":0,"max_completion_tokens":64}"#).unwrap();
 
         assert_eq!(parse_params(&j, &tiny_engine()).unwrap().max_tokens, 64);
+
+        // G1.2: the raised cap accepts values above the old 1024 limit.
+
+        let j = crate::json::parse(r#"{"top_k":8192,"max_tokens":8}"#).unwrap();
+
+        assert_eq!(parse_params(&j, &tiny_engine()).unwrap().top_k, 8192);
     }
 
     #[test]

@@ -1412,24 +1412,48 @@ pub(crate) fn sample(logits: &[f32], params: &Params, rng: &mut Rng, history: &[
         return argmax(logits);
     }
 
+    // One uniform per stochastic token: the fast path and the candidate path
+    // each consumed exactly one draw before, so seed sequences are unchanged.
+    let u = rng.next_f64();
+    sample_adjusted(logits, temp, params.top_k, params.top_p as f64, u)
+}
+
+/// Shared stochastic-sampling core over penalty-adjusted logits (temperature
+/// not yet applied). The CPU sampler and the CUDA device sampler (after its
+/// per-token host copy of the adjusted logits) both route here, so candidate
+/// selection, tie order and nucleus semantics are identical by construction.
+/// `u` is the uniform draw supplied by the caller.
+pub(crate) fn sample_adjusted(
+    logits: &[f32],
+    temperature: f32,
+    top_k: usize,
+    top_p: f64,
+    u: f64,
+) -> u32 {
+    if logits.is_empty() {
+        return 0;
+    }
+    if temperature <= 0.0 {
+        return argmax(logits);
+    }
+
     let n = logits.len();
-    let top_k = if (1..n).contains(&params.top_k) {
-        params.top_k
-    } else {
-        0
-    };
+    let top_k = if (1..n).contains(&top_k) { top_k } else { 0 };
 
     // Plain temperature sampling needs neither a sort nor an allocation.
-    if top_k == 0 && params.top_p >= 1.0 {
-        return sample_softmax(logits, temp, rng);
+    if top_k == 0 && top_p >= 1.0 {
+        return sample_softmax(logits, temperature, u);
     }
 
     // One candidate list; top-k uses an O(n) partition followed by a sort of
     // only the retained candidates instead of sorting the whole vocabulary.
+    // This is the "host heap over filtered logits" selection from G1.2: the
+    // device sampler copies its adjusted logits once per token instead of
+    // running two vocab-sized kernels per candidate.
     let mut scores: Vec<(usize, f32)> = logits
         .iter()
         .enumerate()
-        .map(|(i, &l)| (i, l / temp))
+        .map(|(i, &l)| (i, l / temperature))
         .collect();
     if top_k > 0 {
         scores.select_nth_unstable_by(top_k, |a, b| {
@@ -1448,8 +1472,8 @@ pub(crate) fn sample(logits: &[f32], params: &Params, rng: &mut Rng, history: &[
     // Draw in f64: casting a near-1.0 f64 to f32 can round it up to exactly
     // 1.0, making `target == mass` and biasing the last candidate.
     let sum: f64 = scores.iter().map(|&(_, s)| (s - max).exp() as f64).sum();
-    let mass = sum * params.top_p.clamp(0.0, 1.0) as f64;
-    let target = rng.next_f64() * mass;
+    let mass = sum * top_p.clamp(0.0, 1.0);
+    let target = u * mass;
     let mut cum = 0.0f64;
     for &(idx, s) in &scores {
         cum += (s - max).exp() as f64;
@@ -1460,23 +1484,43 @@ pub(crate) fn sample(logits: &[f32], params: &Params, rng: &mut Rng, history: &[
     scores.last().map(|&(idx, _)| idx as u32).unwrap_or(0)
 }
 
-/// Weighted sampling over every logit with no helper vector: one pass for the
-/// softmax denominator, one to draw from the CDF.
-fn sample_softmax(logits: &[f32], temp: f32, rng: &mut Rng) -> u32 {
+// Reusable exponent scratch for the plain-temperature fast path: the
+// vocabulary-sized `exp` pass runs once per token instead of twice. The
+// stored f32 exps are exactly the values the two-pass version recomputed,
+// so the f64 accumulation and the drawn token stay bit-identical.
+// Measured 0.75–0.88× of the two-pass structure in an in-process A/B
+// (sandbox CPU, vocab 248,320); the A/B asserted bit-identical draws.
+thread_local! {
+    static EXP_SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Weighted sampling over every logit: one vocabulary-sized pass computes
+/// the softmax exponentials into reusable scratch (and the f64 denominator),
+/// one pass walks the CDF over the scratch.
+fn sample_softmax(logits: &[f32], temp: f32, u: f64) -> u32 {
     if logits.is_empty() {
         return 0;
     }
     let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max) / temp;
-    let sum: f64 = logits.iter().map(|&l| (l / temp - max).exp() as f64).sum();
-    let target = rng.next_f64() * sum;
-    let mut cum = 0.0f64;
-    for (i, &l) in logits.iter().enumerate() {
-        cum += (l / temp - max).exp() as f64;
-        if cum >= target {
-            return i as u32;
+    EXP_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        scratch.resize(logits.len(), 0.0);
+        let mut sum = 0.0f64;
+        for (i, &l) in logits.iter().enumerate() {
+            let e = (l / temp - max).exp();
+            scratch[i] = e;
+            sum += e as f64;
         }
-    }
-    (logits.len() - 1) as u32
+        let target = u * sum;
+        let mut cum = 0.0f64;
+        for (i, &e) in scratch.iter().enumerate() {
+            cum += e as f64;
+            if cum >= target {
+                return i as u32;
+            }
+        }
+        (scratch.len() - 1) as u32
+    })
 }
 
 pub(crate) fn argmax(v: &[f32]) -> u32 {
@@ -2786,6 +2830,127 @@ mod tests {
             let tok = sample(&logits, &p, &mut Rng::new(seed), &[]);
 
             assert!(tok == 10 || tok == 42, "unexpected token {}", tok);
+        }
+    }
+
+    /// Distinct-value synthetic logits: (i * P) mod M is injective for i < M
+    /// with M prime and P coprime, and the 1/1e6 steps stay above the f32
+    /// ulp, so no two entries are bitwise equal and top-k sets are
+    /// unambiguous.
+    fn distinct_logits(n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| ((i as u64 * 2654435761) % 1000003) as f32 / 1e6)
+            .collect()
+    }
+
+    /// Independent sorted reference for `sample_adjusted` (G1.2 parity).
+    fn reference_adjusted(
+        logits: &[f32],
+        temperature: f32,
+        top_k: usize,
+        top_p: f64,
+        u: f64,
+    ) -> u32 {
+        let mut ranked: Vec<(usize, f32)> = logits
+            .iter()
+            .enumerate()
+            .map(|(i, &l)| (i, l / temperature))
+            .collect();
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        ranked.truncate(top_k.min(ranked.len()));
+        let max = ranked[0].1;
+        let sum: f64 = ranked.iter().map(|&(_, s)| (s - max).exp() as f64).sum();
+        let target = u * sum * top_p;
+        let mut cum = 0.0f64;
+        for &(i, s) in &ranked {
+            cum += (s - max).exp() as f64;
+            if cum >= target {
+                return i as u32;
+            }
+        }
+        ranked.last().map(|&(i, _)| i as u32).unwrap_or(0)
+    }
+
+    /// G1.2: top-k 4096 over a synthetic vocab wider than the cap matches an
+    /// independent sorted reference across uniform draws.
+    #[test]
+    fn sample_adjusted_top_k_4096_matches_reference() {
+        let logits = distinct_logits(8192);
+        for u in [0.01f64, 0.1, 0.25, 0.42, 0.5, 0.75, 0.9, 0.99] {
+            let got = sample_adjusted(&logits, 0.8, 4096, 1.0, u);
+            assert_eq!(got, reference_adjusted(&logits, 0.8, 4096, 1.0, u), "u={u}");
+        }
+    }
+
+    /// G1.2: the shared core handles the real vocab size with top-k 4096 on
+    /// a bounded footprint. The old device path needed repeated argmax per
+    /// candidate, which forced the 1024 cap.
+    #[test]
+    fn sample_adjusted_full_vocab_top_k_4096() {
+        let logits = distinct_logits(248_320);
+        let u = 0.37f64;
+        let got = sample_adjusted(&logits, 1.0, 4096, 1.0, u);
+        assert_eq!(got, reference_adjusted(&logits, 1.0, 4096, 1.0, u));
+        assert!((got as usize) < logits.len());
+    }
+
+    /// Exact ties inside the retained set never change the candidate set,
+    /// and the same input plus uniform always selects the same token.
+    #[test]
+    fn sample_adjusted_ties_are_deterministic() {
+        // k=2 boundary sits inside a three-way tie: the set is index 0 plus
+        // one of {1, 2, 3}, whichever tie order the partition picks.
+        let logits = [5.0f32, 3.0, 3.0, 3.0, -1.0, -2.0];
+        for u in [0.0f64, 0.25, 0.5, 0.75, 0.999] {
+            let got = sample_adjusted(&logits, 1.0, 2, 1.0, u);
+            assert!(matches!(got, 0..=3), "u={u} got={got}");
+            assert_eq!(got, sample_adjusted(&logits, 1.0, 2, 1.0, u), "u={u}");
+        }
+    }
+
+    /// Exact-parity check for the scratch fast path: the two-pass
+    /// transcription (the pre-scratch structure, recomputed from the input)
+    /// must match every draw. Mixed sizes exercise the scratch resize path.
+    #[test]
+    fn sample_softmax_matches_transcription_across_sizes() {
+        for n in [4usize, 1000, 2, 999, 4096] {
+            let logits = distinct_logits(n);
+            let temp = 0.9f32;
+            for seed in 0..32u64 {
+                let u = Rng::new(seed).next_f64();
+                let got = sample_softmax(&logits, temp, u);
+                let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max) / temp;
+                let sum: f64 = logits.iter().map(|&l| (l / temp - max).exp() as f64).sum();
+                let target = u * sum;
+                let mut cum = 0.0f64;
+                let mut expect = (n - 1) as u32;
+                for (i, &l) in logits.iter().enumerate() {
+                    cum += (l / temp - max).exp() as f64;
+                    if cum >= target {
+                        expect = i as u32;
+                        break;
+                    }
+                }
+                assert_eq!(got, expect, "n={n} seed={seed}");
+            }
+        }
+    }
+
+    /// Opt-in full-vocab sampling timing (G1.3/G1.4 baseline tool; run with
+    /// `cargo test --release -- --ignored --nocapture sample_adjusted_timing`).
+    #[test]
+    #[ignore]
+    fn sample_adjusted_timing_full_vocab() {
+        let logits = distinct_logits(248_320);
+        for &(k, u) in &[(0usize, 0.37f64), (1024, 0.37), (4096, 0.37), (8192, 0.37)] {
+            let n = 200;
+            let t = std::time::Instant::now();
+            let mut sink = 0u32;
+            for i in 0..n {
+                sink ^= sample_adjusted(&logits, 1.0, k, 1.0, u + (i as f64) * 1e-6);
+            }
+            let el = t.elapsed().as_secs_f64();
+            println!("k={k}: {:.3} ms/call (sink={sink})", el * 1000.0 / n as f64);
         }
     }
 
