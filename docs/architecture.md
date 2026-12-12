@@ -217,14 +217,15 @@ see the [vendored-kernel guide](../third_party/exllamav3/README.md).
 - **Sampling:** logits normally stay on device. Greedy selection and logprobs
   read back only the selected token and requested scores. The no-filter
   stochastic profile (top_k off, top_p >= 1) softmaxes on device and walks
-  the copied weights on the host (`inverse_cdf`); filtered profiles
-  (top_k/top_p active) copy the penalty-adjusted logits to the host once per
-  token and select candidates through the shared host core
-  (`engine::sample_adjusted`), which the CPU sampler also uses. Never use
-  Candle 0.11 `Tensor::cumsum` on a vocabulary vector: it creates an
-  `n × n` triangular matrix (~246 GB for 248,320 FP32 values). Top-k is
-  capped at 8192, bounding the host partition/sort work per token; G1.2
-  replaced the old device repeated-argmax selection that forced a 1024 cap.
+  the copied weights on the host (`inverse_cdf`). For active top_k, CUDA
+  radix-select finds the exact k-th score and copies a bounded buffer of
+  candidates for host sorting, nucleus filtering, and the CDF walk. The
+  compact path breaks boundary ties by lowest token ID. If the kernel is
+  unavailable or ties overflow the buffer, or if only top_p is active,
+  the sampler copies all adjusted logits and uses `engine::sample_adjusted`,
+  the shared CPU sampling core. Never use Candle 0.11 `Tensor::cumsum` on
+  a vocabulary vector: it creates an `n × n` triangular matrix (~246 GB
+  for 248,320 FP32 values). Top-k is capped at 8192.
 - **CUDA stream ownership:** the server uses one explicit CUDA stream for the
   shared Candle device, not CUDA's per-thread default stream. HTTP worker
   threads and the decode batch collector can hand off the same runner before

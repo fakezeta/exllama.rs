@@ -587,21 +587,34 @@ document the source; determinism is a serving property.
    per-lane sampling remains large relative to CPU decode speed — feeds the
    G1.4 CPU-batching question.
 
-   **Design (G1.3a, filtered path — top_k active):** four histogram PTX
-   kernels do an exact MSD radix select of the k-th score value (monotone
-   f32→u32 bit map, 8-bit passes, 256-bin histograms D2H'd at 1 KB each for
-   host-side bucket arithmetic), then one compaction kernel writes
-   (idx, score) pairs for all scores ≥ the threshold into a 2k-capacity
-   buffer with an overflow flag; overflow (pathological ties) falls back to
-   the current full-copy path. Host finalizes deterministically: sort by
-   (score desc, idx asc), truncate to k, then the existing nucleus/CDF
-   logic. Bytes per token drop from ~1 MB to ~8 KB (k=1024) – 128 KB
-   (k=8192); est. overhead ~0.3–0.6 ms. Tie rule becomes lowest-index-first
-   on the device path (CPU `select_nth` stays unstable): tied weights are
-   equal, so distributions match and only token identity on exact boundary
-   ties can differ across paths — documented alongside the CDF-order
-   divergence. PTX follows the fused.rs fallback pattern (unavailable →
-   full-copy path) and `ptxas -arch=sm_80` validation.
+   **G1.3a (filtered CUDA path — top_k active):** exact MSD radix select
+   uses 12/10/10-bit histogram and scan passes on one CUDA stream, with no
+   intermediate host transfers. Compaction writes (index, score) pairs for
+   all scores ≥ the k-th score into a `2k+64`-pair buffer. The host reads the
+   counter and bounded buffer (about 16.5 KiB at k1024, 64.5 KiB at k4096,
+   versus 970 KiB for 248,320 logits), then sorts score-descending and
+   index-ascending, truncates to k, and applies the same nucleus/CDF logic.
+   If the op is unavailable or boundary ties overflow the buffer, use the
+   full-copy host path. Exact boundary ties can change token identity
+   compared with the host's unstable partition; the tied weights are equal.
+
+   **RTX 5060 Ti validation (2026-12-12):** PTX assembled with
+   `ptxas -arch=sm_80`. Compute Sanitizer caught an out-of-bounds histogram
+   atomic: the allocation used the pass shift (20) instead of the bin count
+   (4096). Allocation and launch now use the same pass geometry. Memcheck
+   reported zero errors on the 248,320-logit radix parity test; the serial
+   CUDA suite passed **26 / 0 / 5** (passed / failed / ignored).
+   The verified radix run `g12-topk-20261212-192724` matched the G1.2
+   host-core run `g12-topk-20261212-185148` on all 64 token IDs and text SHAs
+   for five runs per profile on both 2B checkpoints at k0/k1024/k4096 (the
+   18:51 run used the pre-radix binary). Median radix throughput in
+   checkpoint order (`qwen3.8_2`, `qwen3.5_2_4bpw`) was **34.73 / 38.99**
+   tok/s at k1024 (G1.2 earlier run: 33.68 / 37.49) and **34.16 / 38.20**
+   at k4096 (33.29 / 36.30). Against the same-run pre-G1.2 baseline, k1024
+   was 4.93× / 5.46×. The harness flagged the second checkpoint's k0 timing
+   (37.78 vs 39.54 tok/s, 0.955×); k0 bypasses radix and outputs matched.
+   The earlier G1.2 comparison is across runs, not a matched measurement of
+   the incremental radix speedup.
 
    **G1.3b (unfiltered k0 path, deferred):** one block-level chunked-scan
    kernel replicating the current f32-exp/f64-accumulation/token-order walk
