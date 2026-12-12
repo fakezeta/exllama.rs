@@ -119,9 +119,10 @@ the next. No full model is kept in host RAM. The entire forward runs on the
 GPU: embeddings, EXL3 linears, KV cache, and DeltaNet state. There is no per-layer host/device traffic: only the input token ids go
 to the device, and each decode step returns a token id, its logprob and any
 requested top-logprob pairs. Repetition/presence/frequency penalties and
-greedy/temperature/top-k/top-p sampling also run on device (one f32 RNG uniform
-per step is uploaded); the inverse-CDF draw runs on the host to avoid candle
-0.11's vocabulary-sized `cumsum` allocation. `--weight-mode` is ignored in this
+greedy/temperature/top-k/top-p sampling run on device (one f32 RNG uniform
+per step is uploaded). CUDA CDF sampling normally returns just the token ID;
+other backends use the host inverse-CDF walk to avoid candle 0.11's
+vocabulary-sized `cumsum` allocation. `--weight-mode` is ignored in this
 mode; use `--gpu-weight-mode` instead:
 - `f16` (default on non-CUDA GPUs) — decode the EXL3 trellis on the host at
   load, fold both Hadamards and the sign vectors, and upload the folded f16
@@ -217,8 +218,8 @@ Run `--help` for the binary's option list. `--tokenizer` defaults to
     --vision <cpu|gpu>    Enable the vision tower (off by default)
     -mtp, --mtp           Enable MTP on the selected decoder backend
     --draft-tokens <N>   Maximum draft proposals per round (default 3; positive)
-    --decode-batch-size <N>  Maximum requests per decode batch (1..=64, default 8)
-    --independent-concurrency  Run each instance independently instead of batching decode
+    --decode-batch-size <N>  Maximum requests per decode batch (1..=64; default 8)
+    --independent-concurrency  Run instances independently without shared decode batches
 -h, --help                Show help
 ```
 
@@ -310,6 +311,7 @@ This setting does not change decode batching or MTP draft length.
 | `EXLLAMA_PACKED_BATCHED_PREFILL=0` | Disable only packed CUDA prefill batching; folded FP16 still batches unless the global override is set. |
 | `EXLLAMA_PACKED_FP16_ACTIVATIONS=0` or `=1` | Select FP32 or FP16 for packed CUDA eager single-token forwards. Standard packed kernels default to FP16; batched prefill is unaffected by this override. |
 | `EXLLAMA_CUDA_GRAPH=1` | Try experimental CUDA graph decode instead of eager. On packed models this selects FP32 unless FP16 activations are explicitly enabled, which prevents capture. See the [replay limitations](#cuda-graph-decode). |
+| `EXLLAMA_CUDA_SAMPLE_CDF=0` | Read back softmax weights and use the sequential host CDF instead of the CUDA token-returning walk. The unfiltered CUDA path normally reads back only the selected token ID. |
 | `EXLLAMA_PACKED_EXACT=1`* | Use the original hand-written packed projection path instead of the vendored kernels. Intended for A/B or reference checks. |
 | `EXLLAMA_PACKED_DP4A=1`* | Use the approximate INT8 `dp4a` dot product on the hand-written packed projection path. Set `EXLLAMA_PACKED_EXACT=1` as well to route eligible vendored projections through this path. |
 | `EXLLAMA_PACKED_INT8=1`* | Opt into the vendored INT8 activation kernels for supported MUL1 projections. Slower than the default on the measured 27B. |

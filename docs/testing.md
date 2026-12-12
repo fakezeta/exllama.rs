@@ -28,10 +28,9 @@ cargo test --locked --release --features gpu-cuda cuda_ -- --nocapture --test-th
 
 Run CUDA tests serially to avoid device and module-cache interference. Check
 that CUDA was available rather than skipped. This suite covers fused PTX,
-packed GEMV/GEMM/INT8 kernels, half-output variants, graph replay, and
-`cuda_ragged_decode_batch_matches_eager` (dense and packed decode). For
-changes to PTX, also assemble the affected modules with `ptxas -arch=sm_80`;
-see the [kernel guide](../third_party/exllamav3/README.md).
+packed GEMV/GEMM/INT8 kernels, half-output variants, graph replay, radix
+selection and CDF-sampling parity, and `cuda_ragged_decode_batch_matches_eager`
+(dense and packed decode). For changes to PTX, also assemble the affected modules with `ptxas -arch=sm_80`; run the new kernel's parity test under `compute-sanitizer --tool memcheck`, then rerun the serial suite. See the [kernel guide](../third_party/exllamav3/README.md).
 
 Tests requiring extra files or real checkpoints are ignored by default. Run
 only the relevant filter with `-- --ignored --nocapture`. Named fixtures

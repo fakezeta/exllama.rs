@@ -216,8 +216,11 @@ see the [vendored-kernel guide](../third_party/exllamav3/README.md).
   host scalar reads inside these loops caused device syncs per head.
 - **Sampling:** logits normally stay on device. Greedy selection and logprobs
   read back only the selected token and requested scores. The no-filter
-  stochastic profile (top_k off, top_p >= 1) softmaxes on device and walks
-  the copied weights on the host (`inverse_cdf`). For active top_k, CUDA
+  stochastic profile (top_k off, top_p >= 1) softmaxes on device. CUDA
+  normally returns just the sampled token from a chunked FP64 CDF walk;
+  near rounding-sensitive boundaries, or with `EXLLAMA_CUDA_SAMPLE_CDF=0`,
+  it copies the weights and uses the sequential host `inverse_cdf`, as
+  other backends do. For active top_k, CUDA
   radix-select finds the exact k-th score and copies a bounded buffer of
   candidates for host sorting, nucleus filtering, and the CDF walk. The
   compact path breaks boundary ties by lowest token ID. If the kernel is

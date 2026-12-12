@@ -2,6 +2,56 @@
 
 Historical behavior and benchmark results. For current usage and limits, see the [README](../../README.md) and [improvement plan](../../IMPROVEMENT_PLAN.md).
 
+## v0.16.0 — determinism and sampling hygiene (G1)
+
+- **Shared stochastic sampling core (G1.2):** the device and CPU samplers
+  share one host selection core for filtered profiles (`top_k`/`top_p`
+  active); `MAX_TOP_K` rises 1024 → 8192 (the cap now bounds host
+  partition/sort work, not device memory). The repeated-argmax device
+  top-k loop is gone. Measured on the RTX 5060 Ti: k1024 decode 7.0–7.2 →
+  31–38 tok/s (4.6–5.4× the pre-G1.2 baseline); k0 outputs byte-identical.
+  Intentional divergence: the device CDF walk changed from token-id order
+  to sorted order, so the same seed may pick a different token than
+  v0.15.2 for `top_k>0`/`top_p<1` (distribution parity holds; per-build
+  determinism kept).
+- **Device radix-select top-k (G1.3a):** filtered CUDA sampling now runs an
+  exact 12/10/10-bit MSD radix select on device (histogram/scan/compact
+  PTX, one stream, no intermediate host syncs) and reads back only a
+  bounded candidate buffer (~16.5 KiB at k1024 vs ~970 KiB of logits).
+  Boundary ties resolve lowest-index-first; tie overflow or an unavailable
+  kernel falls back to the full-copy host path. The 248,320-logit parity
+  test passed Compute Sanitizer with zero errors after an allocation fix
+  (the pass shift was used as the bin count); the serial CUDA suite passed
+  26/0/5. A/B matched the G1.2 host-core build's token IDs and output SHAs
+  5/5 per profile on both 2B checkpoints; k1024 medians 34.73/38.99 tok/s.
+- **Device CDF walk for unfiltered sampling (G1.3b):** the k0 path keeps
+  the device f32 exp but replaces the ~1 MB weight readback + host CDF
+  with a one-block chunked FP64 walk that normally returns just the 4-byte
+  token ID; near rounding-sensitive CDF boundaries it falls back to the
+  sequential host walk, and `EXLLAMA_CUDA_SAMPLE_CDF=0` restores the host
+  path unconditionally. The same-binary CUDA on/off A/B (10 runs per arm
+  per checkpoint) matched every token ID and output SHA; throughput was
+  effectively flat (34.50 → 34.84 and 39.24 → 39.18 tok/s medians) — the
+  transfer savings are real, an end-to-end speedup was not established.
+  Serial CUDA suite 27/0/5; the CDF test passed memcheck with zero errors.
+- **CPU decode batching gated to measured wins (G1.4):** batched decode
+  lost to independent concurrency on the reference i7-6700K in two
+  campaigns (0.84× auto / 0.94× scalar medians) and on a 10-core
+  i5-12600 control (0.93× scalar). Native-CPU backends now default to
+  independent concurrency; `--decode-batch-size >1` is an explicit opt-in.
+  GPU batching is unchanged (packed 1.79×/1.73× measured wins).
+- **Determinism probe (G1.1):** the recorded FP32-baseline SHA variability
+  did not reproduce on v0.15.2 — 8/8 identical SHA per arm per checkpoint,
+  bit-identical logprobs; baseline and FP16 arms agree. Side finding: on
+  packed CUDA, `EXLLAMA_DISABLE_FUSED=1` serves health but completes no
+  request within 180 s — open investigation.
+
+Validation across the series: `cargo test` 160 passed (default) / 219
+(`--features gpu`), fmt + clippy clean, serial CUDA suite green on the
+RTX 5060 Ti with Compute Sanitizer runs on the new kernels. The single-exp
+scratch restructure (G1.3 quick win) measured 0.75–0.88× of the two-pass
+CPU k0 structure with bit-identical draws asserted.
+
 ## v0.10.2
 
 - **New CUDA default:** packed weights, batched prefill on supported layouts,
