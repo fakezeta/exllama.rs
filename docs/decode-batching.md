@@ -2,9 +2,13 @@
 
 Priority 1 is about sharing a model forward, not merely running independent
 forwards on the same thread pool or GPU. **Decode-only microbatches** are the
-server default with `--instances 2` or more on supported backends. Pass
+server default with `--instances 2` or more on supported backends; on
+native-CPU backends they are opt-in with `--decode-batch-size` (G1.4: the
+batched path measured slower than independent concurrency on the reference
+CPU profile in two campaigns, while GPU backends win up to 1.7-1.8x with
+packed weights). Pass
 `--decode-batch-size <N>` to cap the number of requests grouped per forward
-(1–64, default 8), independently of `--instances`. A cap of 1 or
+(1-64, default 8), independently of `--instances`. A cap of 1 or
 `--independent-concurrency` keeps instances concurrent without sharing decode
 forwards. Prefill, admission, output streaming, and `n>1` prefill reuse are
 unchanged.

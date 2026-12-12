@@ -624,6 +624,22 @@ document the source; determinism is a serving property.
    and 0.94× against independent concurrent pairs. Fix the scheduler overhead
    or gate batching to measured wins.
 
+   **Complete 2026-12-12 — gated to measured wins (owner decision).**
+   Remeasured on the reference i7-6700K (quiet box, three-run medians, same
+   0.8B 4 bpw checkpoint, 4 threads, 16 tokens): batched decode ran **0.84×**
+   (auto shape dispatch) and **0.94×** (scalar) of independent concurrency —
+   the regression reproduced. A GPU-host control (i5-12600, 10 cores, scalar
+   backend) ran **0.93×**, so the loss is robust across CPU hardware, not
+   specific to the reference machine. The deficit is the two-row forward
+   itself (the 10 ms rejoin window is ~5% of the gap), not scheduler stalls,
+   so there is no cheap fix. Gating rule: native-CPU backends now default to
+   independent concurrency and `--decode-batch-size >1` is an explicit opt-in
+   (main.rs gate + `decode_batch_explicit` flag); GPU batching is unchanged
+   (packed 1.79×/1.73×). The host `auto` selects the GPU backend, so the
+   sandbox's AutoCpu shape-dispatch profile has no host equivalent; the
+   scalar-vs-scalar comparison is the hardware control. README and
+   docs/decode-batching.md updated.
+
 *Acceptance:* six consecutive greedy runs produce one SHA on both 2B
 checkpoints; top-k 4096 matches a reference top-k on synthetic and real
 checkpoints with no 1024 regression; fixed-seed sampling keeps distribution
