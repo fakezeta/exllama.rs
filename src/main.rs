@@ -64,6 +64,9 @@ struct Cli {
     /// Number of decoding instances sharing the loaded weights.
     instances: usize,
     decode_batch_size: usize,
+    /// True when --decode-batch-size was passed explicitly; the CPU default
+    /// gate (G1.4) distinguishes an explicit request from the default 8.
+    decode_batch_explicit: bool,
     independent_concurrency: bool,
     /// Enable the Qwen3.5 MTP draft head on the selected decoder backend.
     mtp: bool,
@@ -122,6 +125,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         compute: "auto".into(),
         instances: 1,
         decode_batch_size: engine::DEFAULT_DECODE_BATCH_SIZE,
+        decode_batch_explicit: false,
         independent_concurrency: false,
         mtp: false,
         draft_tokens: 3,
@@ -195,6 +199,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                     .ok()
                     .filter(|n| (1..=MAX_INSTANCES).contains(n))
                     .ok_or_else(|| format!("--decode-batch-size must be in 1..={MAX_INSTANCES}"))?;
+                cli.decode_batch_explicit = true;
             }
             "--independent-concurrency" => cli.independent_concurrency = true,
             "--vision" => {
@@ -338,7 +343,19 @@ fn main() -> ExitCode {
     engine.set_prefill_batch_size(cli.prefill_batch_size);
     eprintln!("[init] prefill batch size: {}", cli.prefill_batch_size);
     if cli.instances > 1 {
-        if cli.independent_concurrency || cli.decode_batch_size == 1 {
+        // G1.4 gate: batched decode is a measured win only on GPU backends
+        // (packed 1.79x/1.73x vs independent concurrency); the CPU reference
+        // profile lost in two campaigns (0.80x/0.94x on 2026-12-04,
+        // 0.84x/0.94x on 2026-12-12). Native-CPU servers therefore default
+        // to independent concurrency unless --decode-batch-size is explicit.
+        #[cfg(feature = "gpu")]
+        let on_gpu = matches!(compute::backend(), compute::Backend::Gpu);
+        #[cfg(not(feature = "gpu"))]
+        let on_gpu = false;
+        let batch_eligible = !cli.independent_concurrency
+            && cli.decode_batch_size > 1
+            && (cli.decode_batch_explicit || on_gpu);
+        if !batch_eligible {
             eprintln!("[init] independent concurrency enabled");
         } else if engine.enable_decode_batching(cli.decode_batch_size) {
             let width = cli.decode_batch_size.min(cli.instances);
@@ -457,10 +474,16 @@ mod tests {
 
     #[test]
     fn decode_batch_size_defaults_to_8_and_validates_range() {
-        assert_eq!(parse_cli(&args(&[])).unwrap().decode_batch_size, 8);
+        let default = parse_cli(&args(&[])).unwrap();
+        assert_eq!(default.decode_batch_size, 8);
+        assert!(!default.decode_batch_explicit);
         for (raw, expected) in [("1", 1), ("4", 4), ("64", 64)] {
             let cli = parse_cli(&args(&["--decode-batch-size", raw])).unwrap();
             assert_eq!(cli.decode_batch_size, expected);
+            assert!(
+                cli.decode_batch_explicit,
+                "{raw} must mark the flag explicit"
+            );
         }
         for invalid in ["0", "65", "-1", "abc"] {
             assert!(parse_cli(&args(&["--decode-batch-size", invalid])).is_err());
