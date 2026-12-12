@@ -7267,6 +7267,68 @@ mod tests {
         assert!((got.token as usize) < logits.len());
     }
 
+    /// G1.3a: the device radix-select path matches the host core on
+    /// synthetic logits — exact top-k sets on distinct values, deterministic
+    /// lowest-index truncation on boundary ties. Host-serial (real CUDA).
+    #[test]
+    fn cuda_topk_radix_matches_host() {
+        if !candle_core::utils::cuda_is_available() {
+            return;
+        }
+        let dev = Device::new_cuda(0).unwrap();
+        let n = 248_320usize;
+        let logits: Vec<f32> = (0..n)
+            .map(|i| ((i as u64 * 2654435761) % 1000003) as f32 / 1e6 - 0.5)
+            .collect();
+        let t = Tensor::from_slice(&logits, (n,), &dev).unwrap();
+        let (temp, u) = (0.8f32, 0.42f64);
+        for &k in &[64usize, 1024, 4096] {
+            let mut cands = crate::gpu::topk::radix_select_device(&t, k).expect("radix path");
+            // Compare the entire set, including scores, ignoring atomic write order.
+            cands.sort_unstable_by_key(|&(i, _)| i);
+            let expected: Vec<_> = crate::gpu::topk::radix_select_ref(&logits, k)
+                .unwrap()
+                .into_iter()
+                .map(|(i, score)| (i as u32, score))
+                .collect();
+            assert_eq!(cands, expected, "k={k}");
+            let host = crate::engine::sample_adjusted(&logits, temp, k, 1.0, u);
+            let got = crate::engine::sample_candidates(&cands, temp, k, 1.0, u);
+            assert_eq!(got, host, "k={k}");
+            // top_p interaction on the same set.
+            let host_p = crate::engine::sample_adjusted(&logits, temp, k, 0.7, u);
+            let got_p = crate::engine::sample_candidates(&cands, temp, k, 0.7, u);
+            assert_eq!(got_p, host_p, "k={k} top_p=0.7");
+        }
+        // Invalid ranks fall back (None).
+        assert!(crate::gpu::topk::radix_select_device(&t, 0).is_none());
+        assert!(crate::gpu::topk::radix_select_device(&t, n).is_none());
+        // Boundary ties: the superset is kept, truncation is deterministic
+        // across calls (atomic compaction order varies) and matches the
+        // reference finalization.
+        let mut tie = vec![0.1f32; 64];
+        tie[0] = 5.0;
+        tie[1] = 3.0;
+        tie[2] = 3.0;
+        tie[3] = 3.0;
+        tie[4] = 3.0;
+        let tt = Tensor::from_slice(&tie, (64,), &dev).unwrap();
+        let cands = crate::gpu::topk::radix_select_device(&tt, 2).expect("radix path");
+        // k=2 boundary inside a four-way tie: every tied score is kept.
+        assert_eq!(cands.len(), 5);
+        let expect = {
+            let rc = crate::gpu::topk::radix_select_ref(&tie, 2).unwrap();
+            let rc32: Vec<(u32, f32)> = rc.iter().map(|&(i, l)| (i as u32, l)).collect();
+            crate::engine::sample_candidates(&rc32, 1.0, 2, 1.0, 0.9)
+        };
+        for _ in 0..3 {
+            let c = crate::gpu::topk::radix_select_device(&tt, 2).expect("radix path");
+            let got = crate::engine::sample_candidates(&c, 1.0, 2, 1.0, 0.9);
+            assert!(matches!(got, 0 | 1), "got={got}");
+            assert_eq!(got, expect);
+        }
+    }
+
     #[test]
     fn device_sampler_rejects_nonfinite_logprobs() {
         let spec = SampleSpec {
