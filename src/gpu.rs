@@ -3143,12 +3143,10 @@ fn inverse_cdf(weights: &[f32], u: f32) -> u32 {
 
 impl GpuRunner {
     /// Sample from the logits produced by the last `forward_logits` call.
-    /// Greedy stays entirely on device. The no-filter stochastic profile
-    /// (top_k off, top_p >= 1) softmaxes on device and walks the copied
-    /// weights on the host; filtered profiles copy the adjusted logits to
-    /// the host and select candidates through the shared CPU-sampler core
-    /// (`engine::sample_adjusted`). `u` is a host-provided uniform in
-    /// `[0, 1)` from the request RNG.
+    /// Greedy stays on device. Unfiltered stochastic sampling computes
+    /// weights on device and uses the CUDA CDF walk when available. Filtered
+    /// sampling uses CUDA radix selection or the shared host sampling core.
+    /// `u` is a host-provided uniform in `[0, 1)` from the request RNG.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn sample(
         &self,
@@ -3275,15 +3273,16 @@ impl GpuRunner {
         let token_id = if temp <= 0.0 {
             p.argmax(0).ce()?.to_dtype(DType::I64).ce()?
         } else if spec.top_p >= 1.0 && (spec.top_k == 0 || spec.top_k >= vocab) {
-            // No-filter fast path (v0.15.2 behavior): softmax on device,
-            // host CDF walk over the copied weights. Keeps the vocab-sized
-            // exp work on the GPU; the 2026-12-12 A/B measured moving it
-            // to the host critical path at ~2% on this default profile.
+            // Preserve the existing device softmax. CUDA can usually return
+            // just the token; ambiguous CDF boundaries use the host walk.
             let scores = p.affine((1.0 / temp) as f64, 0.0).ce()?;
             let smax = scores.max(0).ce()?;
             let w = scores.broadcast_sub(&smax).ce()?.exp().ce()?;
-            let weights = w.to_vec1::<f32>().ce()?;
-            let token = inverse_cdf(&weights, u);
+            let token = if let Some(id) = topk::unfiltered_cdf(&w, u) {
+                id
+            } else {
+                inverse_cdf(&w.to_vec1::<f32>().ce()?, u)
+            };
             Tensor::from_slice(&[token as i64], (1,), dev)
                 .ce()?
                 .squeeze(0)
@@ -7326,6 +7325,27 @@ mod tests {
             let got = crate::engine::sample_candidates(&c, 1.0, 2, 1.0, 0.9);
             assert!(matches!(got, 0 | 1), "got={got}");
             assert_eq!(got, expect);
+        }
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_unfiltered_cdf_matches_host_or_falls_back() {
+        if !candle_core::utils::cuda_is_available() {
+            return;
+        }
+        let dev = Device::new_cuda(0).unwrap();
+        let flat = Tensor::from_slice(&[0.0f32, 1.0, 0.0, 1.0], (4,), &dev).unwrap();
+        assert_eq!(topk::unfiltered_cdf(&flat, 0.25), Some(1));
+        assert_eq!(topk::unfiltered_cdf(&flat, 0.75), Some(3));
+        assert_eq!(topk::unfiltered_cdf(&flat, 0.0), Some(0));
+        assert_eq!(topk::unfiltered_cdf(&flat, 0.5), None);
+        let weights: Vec<f32> = (0..248_320u32)
+            .map(|i| (-((i.wrapping_mul(2654435761) >> 8) as f32) / 1_000_000.0).exp())
+            .collect();
+        let t = Tensor::from_slice(&weights, weights.len(), &dev).unwrap();
+        for u in [0.01, 0.25, 0.42, 0.7, f32::from_bits(1.0f32.to_bits() - 1)] {
+            assert_eq!(topk::unfiltered_cdf(&t, u), Some(inverse_cdf(&weights, u)));
         }
     }
 

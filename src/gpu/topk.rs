@@ -37,6 +37,44 @@ mod device_impl {
     const COMPACT_PTX: &str = include_str!("../topk_compact.ptx");
 
     pub(super) static TOPK_OP: FusedOp = FusedOp::new("topk_radix");
+    pub(super) static CDF_OP: FusedOp = FusedOp::new("sample_cdf");
+
+    pub(super) fn inverse_cdf(weights: &Tensor, u: f32) -> Result<Option<u32>, String> {
+        let n = weights.elem_count();
+        if !CDF_OP.ready() || !(1..=16_777_216).contains(&n) || !(0.0..1.0).contains(&u) {
+            return Ok(None);
+        }
+        check_linear(weights)?;
+        let dev = weights.device();
+        let cuda = dev.as_cuda_device().map_err(|e| e.to_string())?;
+        let out = Tensor::zeros((1,), DType::U32, dev).map_err(|e| e.to_string())?;
+        let (g_weights, _) = weights.storage_and_layout();
+        let (g_out, _) = out.storage_and_layout();
+        let func = cuda
+            .get_or_load_custom_func(
+                "sample_cdf",
+                "sample_cdf",
+                include_str!("../sample_cdf.ptx"),
+            )
+            .map_err(|e| e.to_string())?;
+        let n = n as u32;
+        let mut args = func.builder();
+        args.arg(as_f32_slice(&g_weights)?)
+            .arg(as_u32_slice(&g_out)?)
+            .arg(&n)
+            .arg(&u);
+        // The linear f32 input and one-element u32 output stay live through readback.
+        unsafe {
+            args.launch(LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+            .map_err(|e| e.to_string())?;
+        }
+        let id = out.to_vec1::<u32>().map_err(|e| e.to_string())?[0];
+        Ok((id < n).then_some(id))
+    }
 
     fn as_f32_slice<'g>(g: &'g candle_core::StorageRef<'_>) -> Result<&'g CudaSlice<f32>, String> {
         match &**g {
@@ -216,6 +254,26 @@ pub(crate) fn radix_select_device(scores: &Tensor, k: usize) -> Option<Vec<(u32,
         let _ = (scores, k);
         None
     }
+}
+
+/// Select from finite, nonnegative softmax weights. Ambiguous boundaries and
+/// unavailable kernels leave the choice to the sequential host walk.
+pub(super) fn unfiltered_cdf(weights: &Tensor, u: f32) -> Option<u32> {
+    #[cfg(feature = "gpu-cuda")]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if weights.device().is_cuda()
+            && *ENABLED
+                .get_or_init(|| std::env::var("EXLLAMA_CUDA_SAMPLE_CDF").as_deref() != Ok("0"))
+        {
+            return match device_impl::inverse_cdf(weights, u) {
+                Ok(v) => v,
+                Err(e) => device_impl::CDF_OP.fallback(&e, || None),
+            };
+        }
+    }
+    let _ = (weights, u);
+    None
 }
 
 /// Monotone order-preserving f32 -> u32 key map: larger float, larger key.
