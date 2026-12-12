@@ -721,8 +721,34 @@ token-stream-valid sequence with a finish reason) and
 `tool_call_streamer_holds_partial_json_argument_mid_token` (a split JSON
 argument value never reaches the content stream before its block closes).
 The tiny fixture model is untrained, so the HTTP tests assert grammar
-validity of emitted tokens rather than completion. Remaining before full
-acceptance: the packed-2B decode-overhead measurement (target ≤10% tok/s).
+validity of emitted tokens rather than completion. Strict tool-argument
+constraints remain unimplemented; the throughput result below does not
+close that gap.
+
+**Packed-2B CUDA A/B (2026-12-13):** RTX 5060 Ti, driver 621.14, Windows,
+release build with `gpu-cuda,grammar`, context 1024, 10 threads, graph replay
+off, no MTP. The G2 GPU path needed a retained-logits readback and masking
+of padded model vocabulary IDs before it could be measured. Each checkpoint
+used one server and one warmup per arm, then six timed pairs with alternating
+arm order. Same 40-token chat prompt, greedy, seed 42, logprobs on, cap 220.
+The prompt requested the integer array 1–70; the active schema constrained
+array length to 70 and items to integers. Timings are decode-loop medians;
+they exclude grammar compilation and do not measure end-to-end overhead.
+
+| Packed checkpoint | Plain tok/s | Schema tok/s | Throughput loss | Median prefill (both arms) |
+|---|---:|---:|---:|---:|
+| `qwen3.5_2_4bpw` | 37.72 | 36.50 | 3.2% | 0.10 s |
+| `qwen3.8_2` (8 bpw) | 32.19 | 31.79 | 1.2% | 0.11 s |
+
+Both meet the 10% target for this profile. All 24 timed responses parsed
+as the exact requested array and finished with `stop`. IDs repeated within
+each arm, but not across arms: plain produced 204 tokens including trailing
+whitespace, schema produced 202. Text matched after trimming. An idle pilot
+server was resident during part of the run and was stopped during the 8-bpw
+series; system VRAM samples are not attributable to individual arms. No
+per-arm VRAM result or general throughput bound is claimed. Raw logs and
+harness: `C:\Users\fakez\exllama-ab\src-tree\g2py-*.jsonl`, adjacent `.stderr`
+files, and `g2-ab.py` on the CUDA host.
 
 *Acceptance:* 100% schema-valid output on a fixture corpus (synthetic,
 fresh-clone runnable); a fixture Lark CFG validates through the same mask

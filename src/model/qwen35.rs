@@ -2012,6 +2012,14 @@ impl Decoder for Qwen35 {
         self.gpu.is_some()
     }
 
+    #[cfg(all(feature = "gpu", feature = "grammar"))]
+    fn read_device_logits(&self) -> Result<Vec<f32>, String> {
+        self.gpu
+            .as_ref()
+            .ok_or("no GPU backend is active")?
+            .read_logits()
+    }
+
     #[cfg(feature = "gpu")]
     fn sample_device(
         &self,

@@ -907,7 +907,6 @@ impl Engine {
         // `constrained` stays false. The GPU sampling block reads it; the
         // non-GPU block does not (its grammar branch is cfg-gated).
         #[cfg(not(feature = "grammar"))]
-        #[cfg_attr(not(feature = "gpu"), allow(unused_variables))]
         let constrained = false;
         // MTP draft queue: only target samples are emitted. The usual sampler
         // consumes one random draw per token, even with batched target logits.
@@ -1004,7 +1003,12 @@ impl Engine {
                 } else if constrained {
                     #[cfg(feature = "grammar")]
                     let (t, lp) = sample_constrained(
-                        &logits,
+                        if device_sampling {
+                            logits = model.read_device_logits()?;
+                            &logits
+                        } else {
+                            &logits
+                        },
                         params,
                         &mut rng,
                         &completion,
@@ -1152,7 +1156,7 @@ impl Engine {
                 }
             }
             let mut verified = false;
-            if !matched_draft {
+            if !matched_draft && !constrained {
                 let remaining = max_tokens - step - 1;
                 let budget = adaptive_mtp
                     .as_mut()

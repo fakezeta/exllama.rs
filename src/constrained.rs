@@ -416,17 +416,21 @@ fn json_schema_sampler(
 /// [`ConstrainedSampler::allowed_tokens`] before we get here.
 #[allow(dead_code)] // wired through the `grammar` feature; unused otherwise
 pub(crate) fn apply_mask(logits: &mut [f32], allowed: &[bool]) -> Result<(), String> {
-    if allowed.len() != logits.len() {
+    // Model heads can have padding IDs beyond the tokenizer vocabulary.
+    if allowed.len() > logits.len() {
         return Err(format!(
             "grammar mask has {} entries, logits have {}",
             allowed.len(),
             logits.len()
         ));
     }
-    for (slot, &ok) in logits.iter_mut().zip(allowed) {
-        if !ok {
+    for (id, slot) in logits.iter_mut().enumerate() {
+        if !allowed.get(id).copied().unwrap_or(false) || !slot.is_finite() {
             *slot = f32::NEG_INFINITY;
         }
+    }
+    if !logits.iter().any(|v| v.is_finite()) {
+        return Err("grammar allows no token with a finite logit".into());
     }
     Ok(())
 }
@@ -478,7 +482,9 @@ mod tests {
     #[test]
     fn mask_rejects_length_mismatch() {
         let mut logits = vec![1.0, 2.0, 3.0];
-        assert!(apply_mask(&mut logits, &[true]).is_err());
+        assert!(apply_mask(&mut logits, &[true; 4]).is_err());
+        apply_mask(&mut logits, &[true]).unwrap();
+        assert_eq!(logits, [1.0, f32::NEG_INFINITY, f32::NEG_INFINITY]);
     }
 
     #[test]

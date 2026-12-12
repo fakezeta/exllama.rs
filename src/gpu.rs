@@ -2281,6 +2281,10 @@ impl GpuRunner {
         if !need_logits {
             return Ok(Vec::new());
         }
+        self.read_logits()
+    }
+
+    pub(crate) fn read_logits(&self) -> Result<Vec<f32>, String> {
         self.state
             .logits
             .as_ref()

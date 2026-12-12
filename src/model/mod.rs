@@ -34,6 +34,11 @@ pub(crate) trait Decoder: Any + Send {
         false
     }
 
+    #[cfg(all(feature = "gpu", feature = "grammar"))]
+    fn read_device_logits(&self) -> Result<Vec<f32>, String> {
+        Err("decoder does not retain device logits".into())
+    }
+
     #[cfg(feature = "gpu")]
     fn sample_device(&self, _: &SampleSpec, _: &[u32], _: f32) -> Result<DeviceSample, String> {
         Err("decoder does not support device sampling".into())
