@@ -1465,23 +1465,63 @@ pub(crate) fn sample_adjusted(
     if scores.is_empty() {
         return 0;
     }
+    sample_sorted(&scores, top_p, u)
+}
 
-    // `exp` is monotonic, so logit order equals probability order. Two passes
-    // over the candidates avoid a separate probability vector.
-    let max = scores[0].1;
+/// Softmax + nucleus + inverse CDF over candidates already sorted by
+/// descending score. `exp` is monotonic, so logit order equals probability
+/// order; two passes over the candidates avoid a separate probability
+/// vector.
+fn sample_sorted(sorted: &[(usize, f32)], top_p: f64, u: f64) -> u32 {
     // Draw in f64: casting a near-1.0 f64 to f32 can round it up to exactly
     // 1.0, making `target == mass` and biasing the last candidate.
-    let sum: f64 = scores.iter().map(|&(_, s)| (s - max).exp() as f64).sum();
+    let max = sorted[0].1;
+    let sum: f64 = sorted.iter().map(|&(_, s)| (s - max).exp() as f64).sum();
     let mass = sum * top_p.clamp(0.0, 1.0);
     let target = u * mass;
     let mut cum = 0.0f64;
-    for &(idx, s) in &scores {
+    for &(idx, s) in sorted {
         cum += (s - max).exp() as f64;
         if cum >= target {
             return idx as u32;
         }
     }
-    scores.last().map(|&(idx, _)| idx as u32).unwrap_or(0)
+    sorted.last().map(|&(idx, _)| idx as u32).unwrap_or(0)
+}
+
+/// Deterministic finalization for a pre-filtered candidate set (the G1.3a
+/// radix path): scale by temperature, sort by score descending and index
+/// ascending — ties resolved lowest-index-first — truncate to top_k, then
+/// softmax + nucleus + CDF. With distinct scores this selects exactly what
+/// `sample_adjusted` would; the device radix path feeds it compacted
+/// candidates instead of a vocab-sized copy. Callers must pass temperature
+/// > 0 (the sampler gates greedy away from this path).
+// Targeted allow: the device radix path (gpu-cuda builds) is the production
+// caller; default/metal builds reach it only through tests.
+#[allow(dead_code)]
+pub(crate) fn sample_candidates(
+    candidates: &[(u32, f32)],
+    temperature: f32,
+    top_k: usize,
+    top_p: f64,
+    u: f64,
+) -> u32 {
+    if candidates.is_empty() {
+        return 0;
+    }
+    let mut scaled: Vec<(usize, f32)> = candidates
+        .iter()
+        .map(|&(i, l)| (i as usize, l / temperature))
+        .collect();
+    scaled.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
+    if top_k >= 1 && scaled.len() > top_k {
+        scaled.truncate(top_k);
+    }
+    sample_sorted(&scaled, top_p, u)
 }
 
 // Reusable exponent scratch for the plain-temperature fast path: the
@@ -2933,6 +2973,46 @@ mod tests {
                 }
                 assert_eq!(got, expect, "n={n} seed={seed}");
             }
+        }
+    }
+
+    /// G1.3a: deterministic candidate finalization selects exactly what the
+    /// shared core selects, given the same top-k set (built here with a
+    /// sorted reference — distinct values make the set unambiguous).
+    #[test]
+    fn sample_candidates_matches_adjusted_on_distinct_values() {
+        let logits = distinct_logits(8192);
+        for &k in &[64usize, 1024, 4096] {
+            for &top_p in &[1.0f64, 0.7] {
+                let u = 0.42f64;
+                let expect = sample_adjusted(&logits, 0.8, k, top_p, u);
+                let mut ranked: Vec<usize> = (0..logits.len()).collect();
+                ranked.sort_by(|&a, &b| {
+                    logits[b]
+                        .partial_cmp(&logits[a])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                ranked.truncate(k);
+                let cands: Vec<(u32, f32)> =
+                    ranked.iter().map(|&i| (i as u32, logits[i])).collect();
+                let got = sample_candidates(&cands, 0.8, k, top_p, u);
+                assert_eq!(got, expect, "k={k} top_p={top_p}");
+            }
+        }
+    }
+
+    /// Boundary ties: the finalization truncates to the lowest-index tied
+    /// members and stays deterministic for the same input and uniform.
+    #[test]
+    fn sample_candidates_ties_are_deterministic() {
+        // k=2 boundary inside a three-way tie at 3.0 (indices 1..=3): the
+        // retained set is {0, 1} — index-ascending tie order.
+        let cands: Vec<(u32, f32)> =
+            vec![(5, -2.0), (0, 5.0), (1, 3.0), (2, 3.0), (3, 3.0), (4, -1.0)];
+        for u in [0.0f64, 0.25, 0.5, 0.75, 0.999] {
+            let got = sample_candidates(&cands, 1.0, 2, 1.0, u);
+            assert!(matches!(got, 0 | 1), "u={u} got={got}");
+            assert_eq!(got, sample_candidates(&cands, 1.0, 2, 1.0, u), "u={u}");
         }
     }
 

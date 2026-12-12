@@ -1,0 +1,94 @@
+// G1.3a radix-select histogram pass. One grid-stride pass over the scores:
+// each element contributes its monotone f32-to-u32 key's bin to a global u32
+// histogram (atomic add; the buffer is zeroed by the caller's Tensor::zeros
+// memset). With p_width > 0 only elements whose resolved prefix matches
+// (params[0] >> (32 - width)) contribute. Single kernel, no shared memory,
+// no barriers -- the scan kernel consumes the histogram on the same stream.
+//
+// -0.0 normalizes onto +0.0 so radix ties match f32 equality; NaN maps above
+// +inf (the sampling path assumes finite scores).
+.version 7.0
+.target sm_70
+.address_size 64
+
+.visible .entry topk_histogram(
+    .param .u64 p_scores,
+    .param .u64 p_hist,
+    .param .u32 p_n,
+    .param .u32 p_shift,
+    .param .u32 p_width,
+    .param .u32 p_bmask,
+    .param .u64 p_params
+)
+{
+    .reg .pred %p<6>;
+    .reg .b32 %r<22>;
+    .reg .f32 %f<2>;
+    .reg .b64 %rd<8>;
+
+    ld.param.u64 %rd1, [p_scores];
+    ld.param.u64 %rd2, [p_hist];
+    ld.param.u64 %rd3, [p_params];
+    ld.param.u32 %r1, [p_n];
+    ld.param.u32 %r2, [p_shift];
+    ld.param.u32 %r3, [p_width];
+    ld.param.u32 %r4, [p_bmask];
+
+    // topbit = 1 << 31 (avoid a 32-bit immediate operand).
+    mov.u32 %r5, 1;
+    shl.b32 %r5, %r5, 31;
+
+    // Predicate setup (width > 0): prefix = params[0], compared on the top
+    // `width` bits. width == 0 keeps %r7/%r8 at 0 and skips the check.
+    mov.u32 %r7, 0;
+    mov.u32 %r8, 0;
+    setp.eq.u32 %p1, %r3, 0;
+    @%p1 bra pred_done;
+    ld.global.u32 %r9, [%rd3];
+    sub.u32 %r7, 32, %r3;
+    shr.u32 %r8, %r9, %r7;
+pred_done:
+
+    mov.u32 %r6, 1;
+    mov.u32 %r10, %tid.x;
+    mov.u32 %r11, %ctaid.x;
+    mul.lo.u32 %r11, %r11, 256;
+    add.u32 %r11, %r11, %r10;
+    mov.u32 %r12, %nctaid.x;
+    mul.lo.u32 %r12, %r12, 256;
+
+elem_loop:
+    setp.ge.u32 %p1, %r11, %r1;
+    @%p1 bra done;
+    mul.wide.u32 %rd4, %r11, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    ld.global.f32 %f1, [%rd5];
+    // Monotone key: negatives flip all bits, positives set the top bit;
+    // -0.0 (the top bit alone) normalizes onto +0.0.
+    mov.b32 %r13, %f1;
+    and.b32 %r14, %r13, %r5;
+    setp.ne.u32 %p2, %r14, 0;
+    not.b32 %r15, %r13;
+    or.b32 %r16, %r13, %r5;
+    mov.b32 %r17, %r16;
+    @%p2 mov.b32 %r17, %r15;
+    setp.eq.u32 %p3, %r13, %r5;
+    @%p3 mov.b32 %r17, %r5;
+    // Resolved-prefix predicate.
+    setp.eq.u32 %p1, %r3, 0;
+    @%p1 bra hist_step;
+    shr.u32 %r18, %r17, %r7;
+    setp.ne.u32 %p4, %r18, %r8;
+    @%p4 bra next_elem;
+hist_step:
+    shr.u32 %r19, %r17, %r2;
+    and.b32 %r19, %r19, %r4;
+    mul.wide.u32 %rd4, %r19, 4;
+    add.u64 %rd6, %rd2, %rd4;
+    atom.add.release.gpu.u32 %r20, [%rd6], %r6;
+next_elem:
+    add.u32 %r11, %r11, %r12;
+    bra elem_loop;
+done:
+    ret;
+}

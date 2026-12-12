@@ -26,6 +26,7 @@ mod attention;
 mod fla;
 #[cfg(all(test, feature = "gpu-cuda"))]
 mod fla_aot_probe;
+mod topk;
 
 trait CandleExt<T> {
     fn ce(self) -> Result<T, String>;
@@ -3288,25 +3289,45 @@ impl GpuRunner {
                 .squeeze(0)
                 .ce()?
         } else {
-            // Filtered sampling (top_k or top_p active) selects candidates
-            // on the host through the shared CPU-sampler core: one
-            // vocab-sized D2H copy of the adjusted logits per token
-            // replaces the old repeated-argmax top-k (two vocab-sized
-            // kernels per candidate, capped at 1024) and the device
-            // nucleus threshold search, with identical selection, tie
-            // order and CDF semantics. candle 0.11 has no topk/sort, and
-            // its `cumsum` materializes an (n, n) matrix (~246 GB at the
-            // real vocab), so device-side selection would need custom
-            // kernels; the host copy keeps that work out of the launch
-            // path. G1.2.
-            let adjusted = p.to_vec1::<f32>().ce()?;
-            let token = crate::engine::sample_adjusted(
-                &adjusted,
-                temp,
-                spec.top_k,
-                spec.top_p as f64,
-                u as f64,
-            );
+            // G1.3a: the device radix-select path filters on device (exact
+            // MSD radix over monotone keys, compaction into a small pairs
+            // buffer) and finalizes through the shared deterministic core;
+            // the vocab-sized D2H copy only happens on fallback. Kernel
+            // unavailability, an invalid rank or a tie overflow fall back
+            // to the G1.2 full-copy path.
+            #[cfg(feature = "gpu-cuda")]
+            let radix = if dev.is_cuda() && spec.top_k > 0 && spec.top_k < vocab {
+                crate::gpu::topk::radix_select_device(&p, spec.top_k)
+            } else {
+                None
+            };
+            #[cfg(not(feature = "gpu-cuda"))]
+            let radix: Option<Vec<(u32, f32)>> = None;
+            let token = match radix {
+                Some(cands) => crate::engine::sample_candidates(
+                    &cands,
+                    temp,
+                    spec.top_k,
+                    spec.top_p as f64,
+                    u as f64,
+                ),
+                None => {
+                    // Filtered sampling fallback (G1.2): the shared
+                    // CPU-sampler core over a vocab-sized copy of the
+                    // adjusted logits. candle 0.11 has no topk/sort, and
+                    // its `cumsum` materializes an (n, n) matrix (~246 GB
+                    // at the real vocab), so the host copy keeps selection
+                    // out of the launch path.
+                    let adjusted = p.to_vec1::<f32>().ce()?;
+                    crate::engine::sample_adjusted(
+                        &adjusted,
+                        temp,
+                        spec.top_k,
+                        spec.top_p as f64,
+                        u as f64,
+                    )
+                }
+            };
             Tensor::from_slice(&[token as i64], (1,), dev)
                 .ce()?
                 .squeeze(0)
