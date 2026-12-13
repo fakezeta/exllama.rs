@@ -39,8 +39,8 @@ Validation: `cargo test` 165 passed (default) / 172 (`--features grammar`) /
 224 (`gpu`) / 231 (`gpu,grammar`), fmt + clippy clean across all combos. The
 grammar-feature tests run against a synthetic tiny-tokenizer fixture (no model
 download); the GPU A/B used the packed 2B checkpoints on the CUDA host. The
-pre-built release archives enable `hf-tokenizer`/`hf-chat-template` (and GPU
-where applicable); the `grammar` feature is opt-in via `--features grammar`.
+pre-built release archives enable `grammar`, `hf-tokenizer`/`hf-chat-template`
+(and GPU where applicable).
 
 ## v0.16.0 — determinism and sampling hygiene (G1)
 
