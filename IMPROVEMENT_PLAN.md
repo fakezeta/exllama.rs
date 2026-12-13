@@ -693,20 +693,32 @@ constraint is active; constrained requests require `n = 1`. Without the
 feature, schema requests are 400 and all other paths are byte-identical
 (default suite unchanged at 165 passed).
 
-**Strict tools are gated, not constrained (2026-12-12).** The first
-draft shipped a Qwen `<tool_call>` Lark grammar with a `%json` argument
-embed, but it was verified to be a no-op: a grammar that must also allow
-free-form reasoning around the call needs a permissive text escape, and
-that escape keeps the token mask fully open (measured: 180/261 tokens
-allowed both before and after the `<function=` trigger). It also targeted
-a JSON-object argument shape while Qwen's wire format and
-`parse_one_tool_call` use `<parameter=key>` blocks. A static CFG cannot
-express "free text except inside a call" without that escape, so rather
-than silently downgrade a `strict: true` request, `strict` tools are now
-rejected with a clear 400. Non-strict tools keep the existing prompt-only
-behavior. Tool-argument constraints remain future work pending a design
-that resolves the free-prose/CFG tension (e.g. an upstream trigger/filter
-API rather than a single grammar).
+**Strict tools are constrained by a host-side state machine (2026-12-13).**
+The first draft shipped a Qwen `<tool_call>` Lark grammar with a `%json`
+argument embed, but it was verified to be a no-op: a grammar that must
+also allow free-form reasoning around the call needs a permissive text
+escape, and that escape keeps the token mask fully open (measured:
+180/261 tokens allowed both before and after the `<function=` trigger).
+A static CFG therefore cannot express "free text except inside a call".
+The resolution moves the trigger out of the grammar and into host code:
+`src/constrained.rs`'s `ToolCallSampler` implements `ConstrainedSampler`
+and tracks the committed bytes in a sliding window. It walks the Qwen
+wire format — free prose is unconstrained; `<function=<known name>>`
+enters a call; a known `<parameter=<key>>` enters that property's value,
+masked by an llguidance grammar compiled per property (the property's
+schema wrapped as `WS* %json <schema> WS* "</parameter>"` so the closing
+tag stays reachable); a closing parameter tag returns to the call and
+`</function>` returns to free prose. The engine feeds each committed
+token's decoded bytes to `commit` so the state machine can watch for the
+markers. **Guarantee:** every `<parameter=key>` value for a known strict
+tool and known key is a schema-valid JSON prefix at every token; the
+parser normalizes a quoted JSON value to the same `Json` as raw text,
+so the assembled arguments match the schema. **Not guaranteed**
+(template/parser territory, by design): required-key completeness, an
+unknown or `__labels__`-style key, and the structure between markers.
+Non-strict tools keep the existing prompt-only behavior, and the
+`strict: true` 400 gate is removed. `tool_call_sampler_constrains_parameter_values`
+drives the full protocol byte-by-byte against the tiny fixture.
 
 **Acceptance progress (2026-12-12):** the fixture corpus and Lark-CFG and
 streaming-holdback checks are in. `fixture_corpus_produces_schema_valid_output`
@@ -722,8 +734,11 @@ token-stream-valid sequence with a finish reason) and
 argument value never reaches the content stream before its block closes).
 The tiny fixture model is untrained, so the HTTP tests assert grammar
 validity of emitted tokens rather than completion. Strict tool-argument
-constraints remain unimplemented; the throughput result below does not
-close that gap.
+constraints are now implemented via the host-side state machine (see
+above): `tool_call_sampler_constrains_parameter_values` drives the full
+protocol byte-by-byte, and
+`http_chat_strict_tools_constraint_reaches_engine` confirms a `strict`
+request is accepted at parse time.
 
 **Packed-2B CUDA A/B (2026-12-13):** RTX 5060 Ti, driver 621.14, Windows,
 release build with `gpu-cuda,grammar`, context 1024, 10 threads, graph replay

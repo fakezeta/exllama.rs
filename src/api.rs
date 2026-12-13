@@ -1517,19 +1517,25 @@ mod tests {
     #[cfg(feature = "grammar")]
     #[test]
 
-    fn http_chat_strict_tools_constraint_is_rejected() {
+    fn http_chat_strict_tools_constraint_reaches_engine() {
         let addr = start_server();
 
-        // Strict tool-argument constraints are not enforced yet (the
-        // free-form-prose / CFG tension is documented in IMPROVEMENT_PLAN.md),
-        // so the request is rejected honestly at parse time instead of
-        // silently downgraded.
+        // Strict tool-argument constraints are now enforced (the host-side
+        // tool-call state machine in constrained.rs), so the request is
+        // accepted at parse time instead of rejected. The tiny fixture's
+        // context (64) cannot fit the tools preamble (~1000 tokens), so the
+        // request fails inside the engine with a context overflow — the proof
+        // that parse accepted it and the constraint wiring reached the
+        // engine. A 400 here would be the old parse-time rejection.
         let payload = r#"{"model":"tiny-model","messages":[{"role":"user","content":"hi"}],"max_tokens":24,"temperature":0,"enable_thinking":false,"tools":[{"type":"function","function":{"name":"get_weather","strict":true,"parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}"#;
 
         let r = post(addr, "/v1/chat/completions", payload);
 
-        assert_eq!(status(&r), 400, "{}", r);
-        assert!(body(&r).contains("strict tool-argument constraints"));
+        assert!(
+            status(&r) >= 500,
+            "expected the engine to be reached (server error), got: {}",
+            r
+        );
     }
 
     #[test]

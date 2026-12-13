@@ -1143,12 +1143,15 @@ impl Engine {
             // already emitted above; the stop here only ends the loop.
             #[cfg(feature = "grammar")]
             if constrained {
+                // The tool-call state machine watches the committed bytes for
+                // protocol markers; the grammar sampler ignores them.
+                let text = self.tokenizer.token_bytes(tok);
                 let done = constraint
                     .as_mut()
                     .unwrap()
                     .sampler()
                     .unwrap()
-                    .commit(tok)?;
+                    .commit(tok, &text)?;
                 if done {
                     output_stopped = true;
                     finish = "stop".into();

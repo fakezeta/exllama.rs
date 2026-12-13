@@ -458,12 +458,14 @@ processed in order; image tokens count toward context and prompt usage.
   compiles the schema with llguidance and masks every sampled token, so
   the output is guaranteed schema-valid; `n` must be 1 and `$ref` is
   limited to local `#/...` pointers. OpenAI `tools` with `"strict": true`
-  functions are currently **rejected** with a 400: constraining arguments
-  needs a grammar that keeps free-form reasoning around the call
-  unconstrained, which a single context-free grammar cannot express (see
-  the G2 follow-up in IMPROVEMENT_PLAN.md). Non-strict tools keep the
-  existing prompt-only behavior. Without the `grammar` feature,
-  `json_schema` is rejected with a 400.
+  functions are, with the `grammar` feature, **constrained** at the
+  argument-value level: a host-side state machine keeps the reasoning
+  around the Qwen `<tool_call>` protocol free and masks each
+  `<parameter=key>` value against that property's schema, so the
+  assembled arguments are schema-valid. Required-key completeness and
+  unknown keys are not enforced (template/parser territory). Non-strict
+  tools keep the existing prompt-only behavior. Without the `grammar`
+  feature, `json_schema` and `strict` tools are rejected with a 400.
 
 ### Completions
 
