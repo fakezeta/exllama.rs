@@ -130,5 +130,24 @@ support is implemented separately in `src/gpu.rs` through Candle CUDA graphs.
 Generate `src/exllamav3_gemv_verify.ptx` from `exl3_gemv_verify_ptx.cu`
 with the same nvcc/ptxas commands above.
 
+## Quantized KV row store (G3a)
+
+`kv_cache_quant.cu` adapts the MIT-licensed group transform, midpoint
+quantizer, and bit-plane format from `exllamav3_ext/cache/q_cache_kernels.cuh`
+at the pinned revision above. The adapter instead uses one warp per group,
+addresses contiguous rows (not pages), and omits optional companding. The
+stage kernel only decodes the requested row span into caller-owned scratch;
+it is not the direct quantized attention path planned for G5c.
+
+Regenerate with CUDA 13 and assemble the result before testing:
+
+```sh
+nvcc -arch=compute_80 -O3 -ptx third_party/exllamav3/kv_cache_quant.cu -o src/kv_cache_quant.ptx
+ptxas -arch=sm_80 src/kv_cache_quant.ptx -o /tmp/kv_cache_quant.cubin
+```
+
+On the CUDA host, run the serial `cuda_` suite (including
+`cuda_quantized_kv_matches_codec_and_preserves_surrounding_rows`).
+
 Do not otherwise edit the vendored headers; upstream fixes should be pulled in
 as a versioned update with a new commit SHA recorded here.

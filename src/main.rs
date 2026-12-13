@@ -21,6 +21,7 @@ mod fuzz;
 mod gpu;
 mod http;
 mod json;
+mod kv_cache_quant;
 mod model;
 mod params;
 #[cfg(any(not(feature = "hf-tokenizer"), test))]
@@ -60,6 +61,7 @@ struct Cli {
     /// GPU device weight representation: "f16" (folded cache) or "packed"
     /// (use the on-disk EXL3 trellis verbatim).
     gpu_weight_mode: GpuWeightMode,
+    kv_cache_quant: kv_cache_quant::Mode,
     /// Compute backend: "auto" (best available), "blas", "gpu", "scalar".
     compute: String,
     /// Number of decoding instances sharing the loaded weights.
@@ -96,6 +98,7 @@ fn print_usage() {
                --name <NAME>         Model name exposed by the API\n\
                --weight-mode <MODE>  f32 (fast, default) | f16 | packed (lowest RAM, slow)\n\
                --gpu-weight-mode <M> packed (CUDA default) | f16 (other GPU default)\n\
+               --kv-cache-quant <M>  fp16 (default) | K[:V] (2..=8, CUDA only)\n\
                --compute <BACKEND>   auto (best, default) | blas | gpu | scalar\n\
                --instances <N>       Concurrent decoding instances (default 1)\n\
                --decode-batch-size <N>  Maximum requests per decode batch (1..=64, default 8)\n\
@@ -123,6 +126,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         name: None,
         weight_mode: "f32".into(),
         gpu_weight_mode: GpuWeightMode::Default,
+        kv_cache_quant: kv_cache_quant::Mode::default(),
         compute: "auto".into(),
         instances: 1,
         decode_batch_size: engine::DEFAULT_DECODE_BATCH_SIZE,
@@ -185,6 +189,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                     _ => return Err("--gpu-weight-mode must be f16 or packed".into()),
                 };
             }
+            "--kv-cache-quant" => cli.kv_cache_quant = value()?.parse()?,
             "--compute" => {
                 cli.compute = value()?;
                 if !matches!(cli.compute.as_str(), "auto" | "blas" | "gpu" | "scalar") {
@@ -256,6 +261,10 @@ fn main() -> ExitCode {
     // the configured thread count so the auto probe measures the real setup.
     threadpool::init(cli.threads);
     compute::init(&cli.compute, cli.threads);
+    if let Err(e) = model::validate_kv_cache_quant(cli.kv_cache_quant) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
 
     // Device detection is initialized by compute::init, not argument parsing.
     if cli.vision == vision::Mode::Gpu {
@@ -284,12 +293,13 @@ fn main() -> ExitCode {
 
     // Load model.
     eprintln!("[init] loading model: {}", cli.model);
-    let model = match model::load(
+    let model = match model::load_with_kv(
         &cli.model,
         cli.context_size,
         cli.threads,
         &cli.weight_mode,
         cli.gpu_weight_mode,
+        cli.kv_cache_quant,
         cli.mtp.then_some(cli.draft_tokens),
         cli.vision,
     ) {
@@ -503,6 +513,42 @@ mod tests {
         assert!(parse_cli(&args(&["-c", "0"])).is_err());
         assert!(parse_cli(&args(&["--threads", "0"])).is_err());
         assert!(parse_cli(&args(&["--max-tokens", "0"])).is_err());
+    }
+
+    #[test]
+    fn cli_parses_kv_cache_quant_and_rejects_incompatible_modes() {
+        use kv_cache_quant::Mode;
+        let parse = |value: &str| parse_cli(&args(&["--kv-cache-quant", value]));
+        for cli in [parse_cli(&args(&[])).unwrap(), parse("fp16").unwrap()] {
+            assert_eq!(cli.kv_cache_quant, Mode::Fp16);
+            assert!(model::validate_kv_cache_quant(cli.kv_cache_quant).is_ok());
+        }
+        for width in 2..=8 {
+            let short = parse(&width.to_string()).unwrap().kv_cache_quant;
+            let pair = parse(&format!("{width}:{width}")).unwrap().kv_cache_quant;
+            assert_eq!(short, pair);
+            #[cfg(not(feature = "gpu-cuda"))]
+            assert!(model::validate_kv_cache_quant(pair)
+                .unwrap_err()
+                .contains("CUDA"));
+        }
+        let Mode::Quantized { k, v } = parse("2:8").unwrap().kv_cache_quant else {
+            panic!("expected a quantized mode");
+        };
+        assert_ne!(k, v);
+        assert_eq!(
+            parse("8:2").unwrap().kv_cache_quant,
+            Mode::Quantized { k: v, v: k }
+        );
+        for invalid in [
+            "1", "9", "2:9", "1:8", "2:", ":4", "4:4:4", "f16", "+4", " 4",
+        ] {
+            assert!(parse(invalid).is_err(), "accepted {invalid:?}");
+        }
+        assert!(parse_cli(&args(&["--kv-cache-quant"])).is_err());
+        let cli = parse_cli(&args(&["--kv-cache-quant", "4:6", "--mtp"])).unwrap();
+        assert_eq!(cli.kv_cache_quant, "4:6".parse().unwrap());
+        assert!(cli.mtp);
     }
 
     #[test]

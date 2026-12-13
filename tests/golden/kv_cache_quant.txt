@@ -1,0 +1,26 @@
+# G3a scalar fixture derived from upstream q_cache_kernels.cuh at
+# 8c593e4e5c88da76a4aaf8f1b1838bb7c1fce4e0. Independent scalar C++
+# transcription with FP32 butterfly/FMA and _Float16 conversion, not device capture.
+# Input FP16 bits, then scale + bit-plane words and staged FP16 bits per width (2..8).
+be00 3400 3a40 2e00 3ee0 bda0 3d40 b9c0 b700 bd80 0000 3100 bb40 3580 3600 ba80 3500 3300 bc60 ae00 b500 3f20 bb00 bce0 3a00 3e00 3c20 b940 a800 b900 3c60 3e60
+
+40fe 95a5955a 369f9589
+b30f b94c 330f 394c 3c6a bc6a 3e2d 330f bc6a be2d 330f 394c b94c 394c 394c b94c b94c b30f bc6a 330f b30f 3ff1 b94c bc6a 3c6a 3e2d 3e2d b94c 394c b94c 3c6a 394c
+
+40fe 95a5955a 369f9589 00161754
+bb0f 0000 370f 370f 3d4c bd4c 3d4c b70f bb0f bd4c 0000 370f bb0f 370f 370f bb0f b30f 330f bc6a 330f b30f 3ff1 b94c bc6a 394c 3e2d 3c6a b94c 330f b94c 3c6a 3c6a
+
+40fe 87574798 84478b76 844683b4 0c4884cd
+bca2 314c 38db 314c 3df5 bd84 3d13 b9bc b9bc bd84 ab0f 314c bb80 362d 362d bb80 2b0f 346a bc31 2b0f b62d 3f48 ba9e bd13 39bc 3e66 3ca2 b8db 2b0f b8db 3ca2 3d84
+
+40fe 87574798 84478b76 844683b4 0c4884cd 0013066f
+bd2f 322d 3984 2d4c 3e82 bda0 3d2f b9f5 b831 bd68 270f 322d bb48 35bc 369e bad7 322d 33f1 bc86 ad4c b4db 3f64 bad7 bcf7 39f5 3e4a 3c4d b913 270f b8a2 3c86 3e11
+
+40fe 87574798 84478b76 844683b4 0c4884cd 012d3cee 0000021b
+bd92 329e 39d9 2c6a 3ead bdae 3d3d b9d9 b7b9 bd76 a30f 30db bb2c 35f5 3666 ba82 3431 329e bc5b ae2d b513 3f1d babb bce9 39d9 3e03 3c23 b968 a30f b8f7 3c78 3e3c
+
+40fe 87574798 84478b76 844683b4 0c4884cd 012d3cee 0000021b 01030539
+bdc4 3348 3a1f 2dbc 3ed0 bd99 3d44 b9ae b764 bd8b 1f0f 3113 bb3a 35a0 364a ba74 3486 32d7 bc63 adbc b52f 3f25 bb01 bce2 39e7 3dfc 3c2a b93d a86a b905 3c63 3e51
+
+40fe 4f799c8b 807d5e73 80ba7d67 80404074 8034ba4e 80404069 8040c0d2 00c04080
+bde0 33b9 3a2d 2e2d 3ed7 bda0 3d44 b9ae b72c bd7d 8001 314c bb48 3584 3611 ba74 34db 330f bc63 adbc b4f7 3f25 baf3 bcdb 39f5 3e03 3c1c b93d a86a b905 3c5b 3e58

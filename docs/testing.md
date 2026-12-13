@@ -279,6 +279,27 @@ run that retains per-request response JSON and the top three logprobs.
 .\prefill_ab.ps1 -FlashLinearAttention -Models qwen3.5_9B_4.0bpw
 ```
 
+For G3a KV quantization, run the serial `cuda_` suite first, then use the
+stdlib-only [`bench_kv_cache_quant.py`](../tests/bench_kv_cache_quant.py)
+harness on an otherwise idle NVIDIA board. It starts one fresh release server
+per mode, keeps weights packed and CUDA graphs off, and records the median
+prefill/decode rates, 50 ms board-wide VRAM samples, raw responses, and the
+first differing greedy token ID relative to FP16. Use a new output directory
+for each run.
+
+```powershell
+$m = 'D:\Apps\AI\llama-swap\exllama.rs'
+python tests/bench_kv_cache_quant.py --server .\target\release\exllama-server.exe `
+  --models "$m\qwen3.5_9B_4.0bpw" "$m\qwen3.8_27B_3bpw" --output g3a-4096
+```
+
+For context probes, set `--context` and `--words` to fill nearly all of the
+configured context, and use `--short-warmup --repeats 1 --decode 8` to avoid
+running the long prompt twice. `--board-budget-mib` classifies the sampled
+peak after startup; it does not reserve or enforce a driver memory budget.
+Report only the largest *tested* context under the budget, not the allocator's
+maximum, and do not infer usable context from the packed allocation alone.
+
 For broader CUDA FLA validation, run the stdlib-only HTTP test against the
 release server. It calibrates exact 31/32/33 and 63/64/65-token prompts, then
 covers arithmetic, Rust code, structured output, multilingual requests,
@@ -327,7 +348,14 @@ disables packed verification's adaptive cooldown for a control. The script
 prints response hashes and retains responses, server logs, and 50 ms
 board-free VRAM samples.
 Check `[mtp-memory]` and target batch counts: a matching result after denied
-admission tests fallback, not batched numerical parity.
+admission tests fallback, not batched numerical parity. Pass
+`-KvCacheQuant '4:6'` in both arms to test MTP with quantized target and
+draft caches. For the optional tail graph compare `-Mode packed` with
+and without `-LmHeadGraph`; the script checks capture and rejects logged
+fallback. `-Mode graph` selects a target-layer graph and requires FP16 KV.
+To directly test quantized dispatch with tail capture and replay, run
+`cuda_quantized_kv_mtp_draft_snapshot_and_verification_dispatch` with
+`EXLLAMA_MTP_VERIFY_GRAPH=1`; the same test without that flag covers opt-out.
 
 ### Packed MTP graph memory
 

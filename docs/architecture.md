@@ -85,7 +85,9 @@ not aliases that run arbitrary models through the Qwen decoder.
   KV rows use the preceding target hidden state. Commit runs earlier draft
   layers normally but computes only K/V in the last draft layer. Dense batch
   projections compute `W @ Xᵀ` and transpose the much smaller result rather than
-  copying the transposed weights. Prompt prefill with MTP is still eager per token.
+  copying the transposed weights. Eligible GPU prompt chunks run the target
+  in batch and then commit the draft rows in order from the target hidden
+  states.
 - Within batched MTP, the engine tracks accepted prefixes per completion
   choice. A rejected round shrinks the next draft; two consecutive rounds
   with at most half their proposals accepted, or a rejected one-token probe,
@@ -114,7 +116,13 @@ not aliases that run arbitrary models through the Qwen decoder.
   budget skips drafting for 16 positions before retrying. This estimate is
   not a reservation: a CUDA error after the batch starts is not retried on
   partially mutated state. A graph-only shortfall still admits packed
-  verification, while an ordinary shortfall falls back to eager.
+  verification, while an ordinary shortfall falls back to eager. With
+  quantized KV, both the target and the draft use the configured K/V bits.
+  Batched verification writes contiguous packed rows, stages the prefix
+  with the same per-instance buffers as eager attention, and charges any
+  staging growth to the packed guard. Indexed writes and the target-layer
+  verification graph are unavailable in this mode. The optional stateless
+  LM-head graph works on eligible batches and is still charged by the guard.
 - Quantized CPU weights are cached as decoded F32 or F16 codebook values, or
   kept packed for tile-by-tile decode. Preserve 128-element Hadamard blocks
   and validate both linear dimensions; leftover elements must not bypass the

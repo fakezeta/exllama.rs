@@ -195,6 +195,21 @@ fn architecture(config: &Json) -> Result<&str, String> {
     Err("config.json must declare exactly one architecture in `architectures`".into())
 }
 
+/// Reject unsupported backends before loading checkpoint tensors.
+pub(crate) fn validate_kv_cache_quant(mode: crate::kv_cache_quant::Mode) -> Result<(), String> {
+    if mode == crate::kv_cache_quant::Mode::Fp16 {
+        return Ok(());
+    }
+    #[cfg(feature = "gpu-cuda")]
+    if crate::compute::backend() == crate::compute::Backend::Gpu
+        && crate::compute::device().is_some_and(|device| device.is_cuda())
+    {
+        return Ok(());
+    }
+    Err("quantized --kv-cache-quant requires the gpu-cuda feature and a CUDA decoder".into())
+}
+
+#[cfg(test)]
 pub(crate) fn load(
     path: &str,
     context_size: usize,
@@ -204,9 +219,33 @@ pub(crate) fn load(
     draft_tokens: Option<usize>,
     vision: crate::vision::Mode,
 ) -> Result<LoadedModel, String> {
+    load_with_kv(
+        path,
+        context_size,
+        threads,
+        weight_mode,
+        gpu_weight_mode,
+        crate::kv_cache_quant::Mode::Fp16,
+        draft_tokens,
+        vision,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // Flat startup knobs, validated before model load.
+pub(crate) fn load_with_kv(
+    path: &str,
+    context_size: usize,
+    threads: usize,
+    weight_mode: &str,
+    gpu_weight_mode: GpuWeightMode,
+    kv_cache_quant: crate::kv_cache_quant::Mode,
+    draft_tokens: Option<usize>,
+    vision: crate::vision::Mode,
+) -> Result<LoadedModel, String> {
     if context_size == 0 {
         return Err("context_size must be > 0".into());
     }
+    validate_kv_cache_quant(kv_cache_quant)?;
     let dir = checkpoint_dir(Path::new(path));
     let config_path = dir.join("config.json");
     let raw = std::fs::read_to_string(&config_path)
@@ -225,6 +264,7 @@ pub(crate) fn load(
             draft_tokens,
             vision,
             gpu_weight_mode,
+            kv_cache_quant,
         ),
         _ => Err(format!("unsupported model architecture `{arch}`")),
     }

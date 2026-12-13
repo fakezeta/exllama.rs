@@ -780,18 +780,129 @@ is unused ✅; streaming holdback verified for partial JSON ✅.
 Upstream pairs paged KV with a quantized-cache attention path (`qc`) and
 disk/CPU offload; we store FP16 KV in row-advancing slots.
 
-- G3a: quantized KV behind `--kv-cache-quant fp16|K[:V]`, default `fp16`
-  (today's behavior). K and V independently take 2–8 bits, mirroring
+- G3a (complete 2026-12-13): quantized KV behind `--kv-cache-quant
+  fp16|K[:V]`, with FP16 remaining the default. K and V independently take 2–8 bits, mirroring
   upstream's `CacheLayer_quant` scheme: 32-value groups rotated by H32,
-  absmax-scaled to [-1, 1] with FP16 group scales, bit-packed into uint32
-  words. Upstream's cubic companding (`compand_a`) stays at its default off;
-  expose it only if measurements justify it. Start with dequantize-then-attend
-  (upstream's `EXL3_QC_STAGING=2` equivalent); the direct `qc` attention path
-  (upstream's default level 1, online dequant inside the attention kernels)
-  lands with G5c's kernel port — dependency chain G3a storage → G3b paging →
-  G5c kernels. Measure VRAM and maximum context on 9B/27B per selectable
-  level; document greedy drift per level like the FLA BF16 note — numerics
-  change is expected, parity is not promised.
+  absmax-scaled to [-1, 1] with FP16 group scales, with midpoint codes packed
+  into uint32 words in descending power-of-two bit planes. Upstream's cubic
+  companding (`compand_a`) stays at its default off; expose it only if
+  measurements justify it. Start with dequantize-then-attend
+  (upstream's `EXL3_QC_STAGING=2` equivalent); direct `qc` attention, with
+  online dequantization in both decode and prefill and no separate staging
+  buffer, lands with G5c's kernel port — dependency chain G3a storage → G3b paging →
+  G5c kernels. VRAM, context extension on the fixed-budget probe grid,
+  and greedy drift are recorded below for each symmetric bit width and the
+  asymmetric `4:6` example on 9B/27B. Quantization can change output.
+  The scalar reference and fixture cover every width. The CUDA
+  row store uses packed words plus FP16 scales in a single allocation and
+  decodes row spans into caller-owned scratch. Its PTX assembles for `sm_80`.
+  The opt-in CUDA path is wired into prompt chunks and eager (including
+  cross-request batched) decode, with one lazily grown staging pair per
+  instance and packed prefix snapshots. MTP uses the same widths for
+  target and draft layers and supports eager and contiguous batched
+  verification; the packed verification guard charges staging growth.
+  Quantized KV does not use indexed verification writes, decode graphs, or
+  target-layer verification graphs. The stateless LM-head graph is opt-in
+  through `EXLLAMA_MTP_VERIFY_GRAPH=1`. The native Windows RTX 5060 Ti serial `cuda_` suite passed
+  **31 tests / 5 ignored**. Coverage includes the all-width codec fixture,
+  folded-FP16/packed runner prefill and ragged decode, draft snapshot/restore,
+  contiguous verification dispatch, and exact rollback at all four
+  accepted-prefix lengths with rejected-suffix isolation.
+
+**G3a real-checkpoint A/B (2026-12-13):** Windows RTX
+5060 Ti (driver 621.14), native release `gpu-cuda`, packed weights, eager
+CUDA decode, one instance, ten threads, context 4096. One fresh process per
+mode in table order, one warmup and two timed requests using the same
+1,074-token prompt, 64 generated tokens, greedy sampling, seed 42, and
+logprobs. Throughput is the timed median; memory is board-wide usage
+sampled every 50 ms across warmup and both timed requests, excluding
+startup. `–` means no differing token ID in the 64-token completion. All
+9B arms repeated their own token IDs on all three requests.
+
+| `qwen3.5_9B_4.0bpw` KV | Idle / sampled peak (MiB) | Prefill tok/s | Decode tok/s | First greedy difference vs FP16 (1-based) |
+|---|---:|---:|---:|---:|
+| FP16 | 6,345 / 6,565 | 615.48 | 21.48 | – |
+| 2 | 6,217 / 6,277 | 671.04 | 21.40 | 19 |
+| 3 | 6,217 / 6,309 | 684.52 | 21.37 | 3 |
+| 4 | 6,249 / 6,309 | 690.85 | 21.37 | – |
+| 5 | 6,249 / 6,309 | 688.72 | 21.37 | 22 |
+| 6 | 6,249 / 6,309 | 669.17 | 21.33 | – |
+| 7 | 6,249 / 6,341 | 667.72 | 21.30 | – |
+| 8 | 6,281 / 6,341 | 673.36 | 21.44 | – |
+| 4:6 | 6,249 / 6,309 | 673.41 | 21.44 | 22 |
+
+Observed 9B sampled peak declined by 224–288 MiB, with decode within 1% of
+FP16 on this prompt. Board usage is not an allocator high-water mark or
+isolated cache size. Fixed-order arms and one prompt do not establish a
+prefill speedup or characterize quality.
+
+27B results under the same protocol (all arms repeated internally; the
+last two were run after a pause):
+
+| `qwen3.8_27B_3bpw` KV | Idle / sampled peak (MiB) | Prefill tok/s | Decode tok/s | First greedy difference vs FP16 (1-based) |
+|---|---:|---:|---:|---:|
+| FP16 | 15,433 / 15,879 | 252.72 | 17.75 | – |
+| 2 | 15,209 / 15,303 | 265.84 | 17.66 | 5 |
+| 3 | 15,241 / 15,303 | 266.17 | 17.68 | 5 |
+| 4 | 15,241 / 15,335 | 266.17 | 17.66 | 41 |
+| 5 | 15,273 / 15,335 | 264.53 | 17.63 | 41 |
+| 6 | 15,273 / 15,367 | 265.51 | 17.66 | 41 |
+| 7 | 15,305 / 15,367 | 266.50 | 17.63 | 57 |
+| 8 | 15,305 / 15,399 | 264.21 | 17.63 | – |
+| 4:6 | 15,273 / 15,335 | 263.89 | 17.61 | 57 |
+
+**Near-context probes (without MTP):** One short warmup and one timed
+request per arm, 4,050 / 8,146 prompt tokens and eight generated tokens for
+configured contexts 4096 / 8192. Sampled board budgets were 6,650 MiB on
+9B and 15,950 MiB on 27B. The FP16 4096 probes fit at 6,565 and 15,879 MiB,
+respectively. At 8192, every quantized arm fit both budgets:
+
+| KV mode | 9B sampled peak (MiB) | 27B sampled peak (MiB) |
+|---|---:|---:|
+| FP16 (over budget) | 6,821 | 16,009 |
+| 2 | 6,373 | 15,399 |
+| 3 | 6,373 | 15,431 |
+| 4 | 6,405 | 15,463 |
+| 5 | 6,405 | 15,495 |
+| 6 | 6,437 | 15,527 |
+| 7 | 6,437 | 15,559 |
+| 8 | 6,469 | 15,591 |
+| 4:6 | 6,405 | 15,495 |
+
+This doubles the largest **tested** context within budget on the 4096/8192
+grid; it does not establish a hardware or allocator maximum. FP16
+completed both 8192 probes but exceeded the sampled-usage budgets. The 27B
+3/5/6/7-bit probes were resumed in a follow-up session with the same prompt,
+settings and sampling. Raw logs are under
+`C:\Users\fakez\exllama-ab\src-tree\g3a-4096` and `g3a-probe-*`. No MTP
+performance inference follows from these non-MTP measurements.
+
+**Quantized MTP smoke:** Native Windows RTX 5060 Ti, packed
+`qwen3.5_9B_mtp_bench`, `--kv-cache-quant 4:6 --mtp --draft-tokens 3`,
+context 512, one instance, four threads, adaptive cooldown and graphs off.
+The 34-token greedy counting prompt generated 64 tokens twice per arm.
+Eager and packed verification matched visible output hashes across all
+four responses and accepted 47/49 draft tokens per response. Packed made
+17 target batches per response (eager: zero). This is an HTTP dispatch and
+output smoke test, not a throughput or broad parity benchmark. Logs:
+`C:\Users\fakez\exllama-ab\src-tree\g3a-mtp-smoke`.
+
+**Quantized MTP LM-head graph A/B:** Same host and 9B checkpoint, `4:6` KV,
+context 512, one instance, four threads, fixed three-token drafts, packed
+contiguous verification, and target-layer graphs off. With the optional
+LM-head graph off → on, one fresh process per arm in that order, one
+warmup and three measured 256-token counting requests per arm: median decode
+**55.03 → 57.32 tok/s** (+4.2%), ranges 53.64–58.15 and 56.95–57.92 tok/s.
+All responses matched visible output hashes, accepted 191/193 proposals,
+and ran 65 target batches each. The tail captured without logged fallback;
+the targeted CUDA test proved one replay and bit-exact hidden/logit and
+continuation parity across a changed input and rejection. Guard estimate
+324 → 340 MiB; minimum sampled board free VRAM (including startup)
+9,864 → 9,832 MiB. The ranges overlap and this fixed-order, single-prompt
+A/B does not establish a general speedup; keep the tail opt-in until its
+G5c default-policy review. Logs:
+`C:\Users\fakez\exllama-ab\src-tree\g3a-mtp-tail-ab`.
+
 - G3b: paged KV for slot reuse and between-token eviction, extending the
   "continuous slot eviction" Priority 1 excluded. Largest blast radius here:
   engine state, snapshot/restore, decode-batching lanes and MTP rollback all
@@ -810,11 +921,10 @@ disk/CPU offload; we store FP16 KV in row-advancing slots.
   fingerprint discipline (mirroring upstream's `EXL3RCS1` state records);
   in-memory rewind stays owned by the MTP rollback.
 
-*Acceptance:* G3a ships the `--kv-cache-quant` option validating K and V
-against 2–8 bits like `--gpu-weight-mode` validates its modes, reports
-measured VRAM reduction and context extension at fixed VRAM per level, with
-a drift report; G3b preserves output parity under paging and serves more
-than 16 concurrent long-context requests with eviction; G3c restores an
+*Acceptance:* G3a met: `--kv-cache-quant` validates independent 2–8-bit K/V
+widths and the tables report measured VRAM savings, fixed-budget context
+extension and greedy drift. G3b must preserve output parity under paging and
+serve more than 16 concurrent long-context requests with eviction; G3c restores an
 evicted page from RAM faster than re-prefilling it on a fixture prompt,
 survives a restart from the disk tier with fingerprint invalidation tested,
 round-trips a persisted recurrent state to an identical decode continuation,
@@ -865,16 +975,28 @@ packed replay is broken.
 - G5c: port upstream's Triton paged-attention decode/prefill kernels to AOT
   PTX with the proven [FLA recipe](third_party/exllamav3/fla/README.md)
   (hash-checked extraction, `ptxas` validation, Candle loader), including the
-  FP16-KV and quantized-KV (`qc`, upstream `EXL3_QC_STAGING=1` equivalent)
-  direct paths and graph-capture compatibility. This also closes the
-  attention gap (FA2 prefill only versus paged decode kernels) and lands
-  G3a's online-dequant attention.
+  FP16-KV and quantized-KV (`qc`) direct paths and graph-capture
+  compatibility. Direct quantized prefill and decode must read packed KV and
+  dequantize inside attention, with no separate FP16 KV staging buffer in
+  device memory. Enable the MTP target-layer graph for eligible quantized
+  KV on this direct path: write packed words and scales using device-side
+  slot indices, and update slot indices and valid extent in place without
+  changing captured buffer addresses. Keep the MTP LM-head graph opt-in
+  until G5c. In G5c, benchmark it on and off with the quantized target graph
+  enabled, and promote it only if matched runs show a consistent decode win
+  with output parity and acceptable peak VRAM. This also closes the attention gap
+  (FA2 prefill only versus paged decode kernels) and lands G3a's online-dequant
+  attention.
 
 *Acceptance:* G5a passes the recorded packed A/B acceptance (matching greedy
 SHA, repeated replay, peak VRAM, decode tok/s on 2B and 27B); G5b ceilings
 are VRAM-guarded with eager fallback; G5c matches the F32 reference bit-exact
 or with documented drift, validates on `sm_80` PTX, and reports a
-long-context decode throughput A/B.
+long-context decode throughput and peak-VRAM A/B. Verify that neither
+quantized direct path allocates a separate FP16 KV staging buffer. On real
+CUDA hardware, verify repeated quantized MTP target-graph replay with
+changing positions, accepted/rejected prefixes, and wrap/extent boundaries;
+compare against the non-graphed direct path and retain guarded fallback.
 
 #### G6 — Decoder math and state parity (M)
 

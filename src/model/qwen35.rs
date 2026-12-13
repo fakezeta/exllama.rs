@@ -210,6 +210,7 @@ struct ModelCore {
 fn build_tables_and_states(
     config: &Qwen35Config,
     context_size: usize,
+    host_state: bool,
 ) -> (
     Vec<f32>,
     Vec<f32>,
@@ -234,6 +235,9 @@ fn build_tables_and_states(
 
     let mut full_states = Vec::new();
     let mut linear_states = Vec::new();
+    if !host_state {
+        return (rope_cos, rope_sin, rope_half, full_states, linear_states);
+    }
     for i in 0..config.num_layers {
         if config.is_full_layer(i) {
             let kv = config.num_key_value_heads * config.head_dim;
@@ -332,7 +336,7 @@ fn token_ids(value: &Json) -> Vec<u32> {
 }
 
 impl Qwen35 {
-    // The nine arguments are flat load-time knobs; bundling them would only
+    // The arguments are flat load-time knobs; bundling them would only
     // add an intermediate struct used at a single call site.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn load(
@@ -345,6 +349,7 @@ impl Qwen35 {
         draft_tokens: Option<usize>,
         vision_mode: crate::vision::Mode,
         #[cfg_attr(not(feature = "gpu"), allow(unused_variables))] gpu_weight_mode: GpuWeightMode,
+        kv_cache_quant: crate::kv_cache_quant::Mode,
     ) -> Result<LoadedModel, String> {
         let tc = cfg.get("text_config").unwrap_or(cfg);
 
@@ -418,8 +423,11 @@ impl Qwen35 {
             },
             embeddings: &[if has_nested { nested } else { flat }],
         };
-        let (rope_cos, rope_sin, rope_half, full_states, linear_states) =
-            build_tables_and_states(&config, context_size);
+        let (rope_cos, rope_sin, rope_half, full_states, linear_states) = build_tables_and_states(
+            &config,
+            context_size,
+            kv_cache_quant == crate::kv_cache_quant::Mode::Fp16,
+        );
 
         let mut mrope_section = [11, 11, 10];
         if let Some(sections) = rope.get("mrope_section").and_then(|v| v.as_array()) {
@@ -471,7 +479,7 @@ impl Qwen35 {
                 if packed { "packed" } else { "f16" },
             );
             (
-                Some(GpuRunner::new(weights)?),
+                Some(GpuRunner::new_with_kv(weights, kv_cache_quant)?),
                 crate::exl3::HostWeights::default(),
             )
         } else {
@@ -2117,7 +2125,8 @@ impl Qwen35 {
         rope_half: usize,
     ) -> Qwen35 {
         validate_model_config(&config).expect("parity test config must be valid");
-        let (_, _, _, full_states, linear_states) = build_tables_and_states(&config, context_size);
+        let (_, _, _, full_states, linear_states) =
+            build_tables_and_states(&config, context_size, true);
         let core = Arc::new(ModelCore {
             cpu_batch_prefill: true,
             cpu_f32_projections: true,
@@ -2405,7 +2414,7 @@ mod tests {
             core.weights
                 .insert(format!("{norm}{suffix}"), Matrix::from_vec(out, 4, values));
         }
-        let (_, _, _, _, linear) = build_tables_and_states(&core.config, core.context_size);
+        let (_, _, _, _, linear) = build_tables_and_states(&core.config, core.context_size, true);
         core.linear_template = linear.clone();
         batched.linear_states = linear;
         batched

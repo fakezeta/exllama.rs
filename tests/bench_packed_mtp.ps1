@@ -9,13 +9,19 @@ param(
     [int]$Context = 512,
     [int]$Port = 18904,
     [string]$Output = 'packed-mtp-bench',
-    [switch]$FixedDraft
+    [ValidatePattern('^(fp16|[2-8](:[2-8])?)$')][string]$KvCacheQuant = 'fp16',
+    [switch]$FixedDraft,
+    [switch]$LmHeadGraph
 )
 $ErrorActionPreference = 'Stop'
+if ($Mode -eq 'graph' -and $KvCacheQuant -ne 'fp16') { throw 'Quantized KV does not support target layer graphs' }
+if ($LmHeadGraph -and $Mode -eq 'eager') { throw 'The LM-head graph requires batched verification' }
 $Model = (Resolve-Path $Model).Path
 $Server = (Resolve-Path $Server).Path
 New-Item -ItemType Directory -Force $Output | Out-Null
-$name = Join-Path (Resolve-Path $Output).Path "$(Split-Path -Leaf $Model)-$Mode-$Prompt-fixed$FixedDraft"
+$kvTag = if ($KvCacheQuant -eq 'fp16') { '' } else { '-kv' + $KvCacheQuant.Replace(':', '_') }
+$tailTag = if ($LmHeadGraph) { '-lmhead-graph' } else { '' }
+$name = Join-Path (Resolve-Path $Output).Path "$(Split-Path -Leaf $Model)-$Mode-$Prompt-fixed$FixedDraft$kvTag$tailTag"
 $env:EXLLAMA_DEBUG = '1'
 $env:EXLLAMA_BATCHED_PREFILL = '0'
 $env:EXLLAMA_CUDA_GRAPH = '0'
@@ -23,7 +29,7 @@ $env:EXLLAMA_MTP_BATCHED_VERIFY = if ($Mode -eq 'eager') { '0' } else { '1' }
 $env:EXLLAMA_MTP_PACKED_VERIFY = $env:EXLLAMA_MTP_BATCHED_VERIFY
 $env:EXLLAMA_MTP_PACKED_TILE = 'auto'
 $env:EXLLAMA_MTP_VERIFY_INDEXED = '0'
-$env:EXLLAMA_MTP_VERIFY_GRAPH = '0'
+$env:EXLLAMA_MTP_VERIFY_GRAPH = if ($LmHeadGraph) { '1' } else { '0' }
 $env:EXLLAMA_MTP_VERIFY_TARGET_GRAPH = if ($Mode -eq 'graph') { '1' } else { '0' }
 $env:EXLLAMA_MTP_GRAPH_MEMORY_PROFILE = '0'
 $env:EXLLAMA_MTP_ADAPTIVE = if ($FixedDraft) { '0' } else { '1' }
@@ -33,7 +39,7 @@ $env:EXL3_GEMV_SMEM = '0'
 $base = "http://127.0.0.1:$Port"
 $opts = @('--model', ('"' + $Model + '"'), '--compute', 'gpu', '--gpu-weight-mode', 'packed',
     '--host', '127.0.0.1', '--port', "$Port", '--context-size', "$Context",
-    '--threads', '4', '--mtp', '--draft-tokens', '3', '--instances', '1')
+    '--threads', '4', '--mtp', '--draft-tokens', '3', '--instances', '1', '--kv-cache-quant', $KvCacheQuant)
 $gpu = Get-Command nvidia-smi.exe
 $mem = Start-Process $gpu.Source -ArgumentList @('--id=0','--query-gpu=memory.free',
     '--format=csv,noheader,nounits','-lms','50') -PassThru -RedirectStandardOutput "$name.vram.csv" -RedirectStandardError "$name.vram.err.log"
@@ -70,9 +76,15 @@ try {
         $new = Get-Content "$name.err.log" | Select-Object -Skip $before
         $done = $new | Select-String -SimpleMatch '[done]' | Select-Object -Last 1 -ExpandProperty Line
         $stats = $new | Select-String -SimpleMatch '[mtp]' | Select-Object -Last 1 -ExpandProperty Line
-        $new | Select-String -Pattern '\[mtp-memory\]|CUDA graph captured \(MTP target layers|target graph disabled' |
+        $new | Select-String -Pattern '\[mtp-memory\]|CUDA graph captured \(MTP (target layers|verification tail)|graph disabled' |
             ForEach-Object { "$(Split-Path -Leaf $name)/$i $($_.Line)" }
         "$(Split-Path -Leaf $name)/$i prompt=$($r.usage.prompt_tokens) requested=$Tokens hash=$hash $done $stats"
+    }
+    if ($LmHeadGraph -and !(Select-String -Path "$name.err.log" -SimpleMatch 'CUDA graph captured (MTP verification tail' -Quiet)) {
+        throw 'Verification tail graph did not capture; not a valid tail-graph comparison'
+    }
+    if ($LmHeadGraph -and (Select-String -Path "$name.err.log" -SimpleMatch 'MTP verification tail graph disabled' -Quiet)) {
+        throw 'Verification tail graph fell back; not a valid tail-graph comparison'
     }
 } catch {
     if (Test-Path "$name.err.log") { Get-Content "$name.err.log" -Tail 16 }

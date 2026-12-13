@@ -26,6 +26,8 @@ mod attention;
 mod fla;
 #[cfg(all(test, feature = "gpu-cuda"))]
 mod fla_aot_probe;
+#[cfg(feature = "gpu-cuda")]
+mod kv_cache_quant;
 mod topk;
 
 trait CandleExt<T> {
@@ -825,11 +827,17 @@ impl GpuWeights {
     }
 }
 
+type KvCacheMode = crate::kv_cache_quant::Mode;
+
 /// Mutable per-instance device state.
 pub(crate) struct GpuState {
     position: usize,
-    /// (context, nkv * hd), fp16 bits.
+    /// (context, nkv * hd), FP16. Empty for quantized mode.
     full: Vec<(Tensor, Tensor)>,
+    #[cfg(feature = "gpu-cuda")]
+    quantized_full: Vec<(kv_cache_quant::PackedRows, kv_cache_quant::PackedRows)>,
+    #[cfg(feature = "gpu-cuda")]
+    kv_staging: kv_cache_quant::Staging,
     /// conv (hist, conv_dim) and recurrent state (nvh, kd, vd), fp32.
     linear: Vec<(Tensor, usize, Tensor)>,
     /// Logits from the most recent forward, kept on device for sampling.
@@ -841,6 +849,8 @@ pub(crate) struct GpuState {
 pub(crate) struct GpuSnapshot {
     position: usize,
     full: Vec<(Tensor, Tensor)>,
+    #[cfg(feature = "gpu-cuda")]
+    quantized_full: Vec<(kv_cache_quant::PackedPrefix, kv_cache_quant::PackedPrefix)>,
     linear: Vec<(Tensor, usize, Tensor)>,
     /// Post-prefill logits, so `n > 1` choices can sample without a host copy.
     logits: Option<Tensor>,
@@ -848,24 +858,39 @@ pub(crate) struct GpuSnapshot {
 }
 
 impl GpuState {
-    fn new(w: &GpuWeights) -> Result<Self, String> {
+    fn new(w: &GpuWeights, mode: KvCacheMode) -> Result<Self, String> {
         let cfg = &w.cfg;
+        let kv = cfg.num_key_value_heads * cfg.head_dim;
         if cfg.context_size > 8192 {
             // KV caches are allocated for the full context up front; at very
             // large values this is the dominant VRAM cost and a likely OOM.
             let nfull = (0..cfg.num_layers).filter(|&i| w.is_full(i)).count();
-            let kv = cfg.num_key_value_heads * cfg.head_dim;
-            let mib = (nfull * 2 * cfg.context_size * kv * 2) as f64 / 1048576.0;
+            let values = (cfg.context_size * kv) as f64;
+            let bytes_per_layer = match mode {
+                KvCacheMode::Fp16 => 4.0 * values,
+                #[cfg(feature = "gpu-cuda")]
+                KvCacheMode::Quantized { k, v } => values * f64::from(k.get() + v.get() + 1) / 8.0,
+                #[cfg(not(feature = "gpu-cuda"))]
+                KvCacheMode::Quantized { .. } => return Err("quantized KV requires CUDA".into()),
+            };
+            let mib = nfull as f64 * bytes_per_layer / 1048576.0;
             eprintln!(
                 "[gpu] warning: context_size={} reserves ~{:.1} MiB of KV cache on device (reduce --context-size if OOM)",
                 cfg.context_size, mib
             );
         }
         let mut full = Vec::new();
+        #[cfg(feature = "gpu-cuda")]
+        let mut quantized_full = Vec::new();
         let mut linear = Vec::new();
         for i in 0..cfg.num_layers {
             if w.is_full(i) {
-                let shape = (cfg.context_size, cfg.num_key_value_heads * cfg.head_dim);
+                #[cfg(feature = "gpu-cuda")]
+                if let KvCacheMode::Quantized { k, v } = mode {
+                    quantized_full.push(Self::new_packed_kv(w, k, v)?);
+                    continue;
+                }
+                let shape = (cfg.context_size, kv);
                 full.push((
                     Tensor::zeros(shape, DType::F16, &w.device).ce()?,
                     Tensor::zeros(shape, DType::F16, &w.device).ce()?,
@@ -894,10 +919,43 @@ impl GpuState {
         Ok(Self {
             position: 0,
             full,
+            #[cfg(feature = "gpu-cuda")]
+            quantized_full,
+            #[cfg(feature = "gpu-cuda")]
+            kv_staging: kv_cache_quant::Staging::default(),
             linear,
             logits: None,
             mtp_hidden: None,
         })
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    fn new_packed_kv(
+        w: &GpuWeights,
+        k: crate::kv_cache_quant::Bits,
+        v: crate::kv_cache_quant::Bits,
+    ) -> Result<(kv_cache_quant::PackedRows, kv_cache_quant::PackedRows), String> {
+        let cfg = &w.cfg;
+        let width = cfg.num_key_value_heads * cfg.head_dim;
+        let packed =
+            |bits| kv_cache_quant::PackedRows::new(&w.device, cfg.context_size, width, bits).ce();
+        Ok((packed(k)?, packed(v)?))
+    }
+
+    fn full_layer_count(&self) -> usize {
+        let count = self.full.len();
+        #[cfg(feature = "gpu-cuda")]
+        let count = count + self.quantized_full.len();
+        count
+    }
+
+    fn attention_kv(&mut self, layer: usize, len: usize) -> Result<(Tensor, Tensor), String> {
+        #[cfg(feature = "gpu-cuda")]
+        if let Some((k, v)) = self.quantized_full.get(layer) {
+            return self.kv_staging.stage(k, v, len).ce();
+        }
+        let (k, v) = &self.full[layer];
+        Ok((k.narrow(0, 0, len).ce()?, v.narrow(0, 0, len).ce()?))
     }
 
     fn snapshot(&self) -> Result<GpuSnapshot, String> {
@@ -914,6 +972,12 @@ impl GpuState {
                     ))
                 })
                 .collect::<Result<Vec<_>, String>>()?,
+            #[cfg(feature = "gpu-cuda")]
+            quantized_full: self
+                .quantized_full
+                .iter()
+                .map(|(k, v)| Ok((k.snapshot(used).ce()?, v.snapshot(used).ce()?)))
+                .collect::<Result<Vec<_>, String>>()?,
             linear: self
                 .linear
                 .iter()
@@ -925,6 +989,19 @@ impl GpuState {
     }
 
     fn restore(&mut self, w: &GpuWeights, snap: &GpuSnapshot) -> Result<(), String> {
+        if self.full.len() != snap.full.len() || snap.position > w.cfg.context_size {
+            return Err("incompatible GPU KV snapshot".into());
+        }
+        #[cfg(feature = "gpu-cuda")]
+        {
+            if self.quantized_full.len() != snap.quantized_full.len() {
+                return Err("incompatible quantized GPU KV snapshot".into());
+            }
+            for ((k, v), (sk, sv)) in self.quantized_full.iter_mut().zip(&snap.quantized_full) {
+                k.restore(snap.position, sk).ce()?;
+                v.restore(snap.position, sv).ce()?;
+            }
+        }
         self.position = snap.position;
         for ((k, v), (sk, sv)) in self.full.iter_mut().zip(&snap.full) {
             let zeros_k = Tensor::zeros(k.shape(), DType::F16, &w.device).ce()?;
@@ -1139,6 +1216,7 @@ impl MtpPhase {
 /// A device-resident runner: shared immutable weights + per-instance state.
 pub(crate) struct GpuRunner {
     weights: Arc<GpuWeights>,
+    kv_cache_mode: KvCacheMode,
     state: GpuState,
     /// Dtype of the eager per-token residual stream and projections.
     activation_dtype: DType,
@@ -1233,8 +1311,41 @@ fn mtp_verification_policy(batched: Option<&str>, packed: Option<&str>) -> (bool
 }
 
 impl GpuRunner {
+    #[cfg(test)]
     pub(crate) fn new(weights: Arc<GpuWeights>) -> Result<Self, String> {
-        let state = GpuState::new(&weights)?;
+        Self::new_with_kv(weights, KvCacheMode::Fp16)
+    }
+
+    pub(crate) fn new_with_kv(
+        weights: Arc<GpuWeights>,
+        kv_cache_mode: KvCacheMode,
+    ) -> Result<Self, String> {
+        let quantized = kv_cache_mode != KvCacheMode::Fp16;
+        if quantized {
+            #[cfg(not(feature = "gpu-cuda"))]
+            return Err("quantized --kv-cache-quant requires the gpu-cuda build feature".into());
+            #[cfg(feature = "gpu-cuda")]
+            {
+                let cuda = weights
+                    .device
+                    .as_cuda_device()
+                    .map_err(|_| "quantized --kv-cache-quant requires CUDA")?;
+                let (major, _) = cuda
+                    .cuda_stream()
+                    .context()
+                    .compute_capability()
+                    .map_err(|e| e.to_string())?;
+                if major < 8 {
+                    return Err("quantized --kv-cache-quant requires SM 8.0 or newer".into());
+                }
+                if !weights.cfg.head_dim.is_multiple_of(32) {
+                    return Err(
+                        "quantized --kv-cache-quant requires head_dim divisible by 32".into(),
+                    );
+                }
+            }
+        }
+        let state = GpuState::new(&weights, kv_cache_mode)?;
         let packed = !weights.all_dense();
         let (activation_dtype, _graph_decode) = if weights.device.is_cuda() {
             let flag = |name: &str| std::env::var_os(name).map(|value| value == "1");
@@ -1271,8 +1382,13 @@ impl GpuRunner {
                 weights.cfg.linear_value_head_dim,
             ),
         );
+        #[cfg(feature = "gpu-cuda")]
+        if _graph_decode && quantized {
+            eprintln!("[gpu] quantized KV uses eager decode; CUDA graph replay disabled");
+        }
         let runner = Self {
             weights,
+            kv_cache_mode,
             state,
             activation_dtype,
             flash_prefill,
@@ -1295,7 +1411,7 @@ impl GpuRunner {
             mtp_profile: None,
             visual_prompt: None,
             #[cfg(feature = "gpu-cuda")]
-            graph_decode: _graph_decode,
+            graph_decode: _graph_decode && !quantized,
             #[cfg(feature = "gpu-cuda")]
             graphs: None,
             #[cfg(feature = "gpu-cuda")]
@@ -1320,7 +1436,7 @@ impl GpuRunner {
     }
 
     pub(crate) fn spawn(&self) -> Result<Self, String> {
-        let mut runner = Self::new(Arc::clone(&self.weights))?;
+        let mut runner = Self::new_with_kv(Arc::clone(&self.weights), self.kv_cache_mode)?;
         runner.batched_verify = self.batched_verify;
         #[cfg(feature = "gpu-cuda")]
         {
@@ -1351,7 +1467,23 @@ impl GpuRunner {
             self.verify_target_warmed = false;
         }
         self.mtp_profile = None;
-        self.state = GpuState::new(&self.weights)?;
+        #[cfg(feature = "gpu-cuda")]
+        if self.kv_cache_mode != KvCacheMode::Fp16 {
+            // Old packed rows are invisible once the logical position is
+            // reset, and every new row is overwritten before attention reads it.
+            self.state.position = 0;
+            self.state.logits = None;
+            self.state.mtp_hidden = None;
+            self.state.kv_staging = kv_cache_quant::Staging::default();
+            for (conv, pos, recurrent) in &mut self.state.linear {
+                conv.zero_set().ce()?;
+                *pos = 0;
+                recurrent.zero_set().ce()?;
+            }
+            self.visual_prompt = None;
+            return Ok(());
+        }
+        self.state = GpuState::new(&self.weights, self.kv_cache_mode)?;
         self.allocate_mtp_cache(self.mtp_layers)?;
         self.visual_prompt = None;
         // State tensors are freshly allocated; captured graphs hold stale pointers.
@@ -1389,6 +1521,15 @@ impl GpuRunner {
 
     fn allocate_mtp_cache(&mut self, layers: usize) -> Result<(), String> {
         let w = &self.weights;
+        #[cfg(feature = "gpu-cuda")]
+        if let KvCacheMode::Quantized { k, v } = self.kv_cache_mode {
+            for _ in 0..layers {
+                self.state
+                    .quantized_full
+                    .push(GpuState::new_packed_kv(w, k, v)?);
+            }
+            return Ok(());
+        }
         let cfg = &w.cfg;
         let shape = (cfg.context_size, cfg.num_key_value_heads * cfg.head_dim);
         for _ in 0..layers {
@@ -1417,7 +1558,7 @@ impl GpuRunner {
         x: &Tensor,
         rope: (usize, Option<&(Tensor, Tensor)>),
     ) -> Result<Tensor, String> {
-        let idx = self.state.full.len() - self.mtp_layers + i;
+        let idx = self.state.full_layer_count() - self.mtp_layers + i;
         let layer = format!("mtp.layers.{i}");
         let attn = self.forward_full_attn(&layer, x, idx, rope)?;
         let x = x.add(&attn).ce()?;
@@ -1467,7 +1608,7 @@ impl GpuRunner {
         let kp = w.linear(&format!("{layer}.self_attn.k_proj"), &xn)?;
         let vp = w.linear(&format!("{layer}.self_attn.v_proj"), &xn)?;
         let k = self.full_attention_key(&layer, &kp, rope)?;
-        self.write_full_attention_kv(self.state.full.len() - 1, &k, &vp)
+        self.write_full_attention_kv(self.state.full_layer_count() - 1, &k, &vp)
     }
 
     pub(crate) fn begin_mtp_profile(&mut self) {
@@ -1614,11 +1755,15 @@ impl GpuRunner {
         let linear_layers = self.state.linear.len();
         let kv_width = cfg.num_key_value_heads.saturating_mul(cfg.head_dim);
         let end = self.state.position.saturating_add(rows);
-        let ordinary_extent = if rows == 4 && indexed_verify_enabled() {
-            verification_attention_extent(end, cfg.context_size)
-        } else {
-            end
-        };
+        let ordinary_extent =
+            if self.kv_cache_mode == KvCacheMode::Fp16 && rows == 4 && indexed_verify_enabled() {
+                verification_attention_extent(end, cfg.context_size)
+            } else {
+                end
+            };
+        let staging_growth = self.state.quantized_full.first().map_or(0, |(k, _)| {
+            self.state.kv_staging.growth_bytes(k, ordinary_extent)
+        });
         let needed = |extent| {
             packed_mtp_bytes(
                 recurrent_bytes,
@@ -1629,6 +1774,9 @@ impl GpuRunner {
                 rows,
                 cfg.vocab_size,
             )
+            .saturating_add(staging_growth)
+            // Tail capture is independent of KV storage. Reserve its
+            // workspace even when the target layers cannot be graphed.
             .saturating_add(if crate::fused::mtp_verify_graph_enabled() {
                 16 * MIB
             } else {
@@ -2179,6 +2327,7 @@ impl GpuRunner {
 
         #[cfg(feature = "gpu-cuda")]
         let indexed = if checkpoints.is_some()
+            && self.kv_cache_mode == KvCacheMode::Fp16
             && tile.is_some()
             && n == 4
             && self.weights.device.is_cuda()
@@ -2366,8 +2515,9 @@ impl GpuRunner {
         let q = self.full_attention_rope(&qn, nh, rope)?;
         let k = self.full_attention_key(layer, kp, rope)?;
         self.write_full_attention_kv(idx, &k, vp)?;
-        let (kc, vc) = &self.state.full[idx];
-        gqa_attention(kc, vc, &q, &gate, self.state.position + 1, nh, nkv, hd)
+        let len = self.state.position + 1;
+        let (kc, vc) = self.state.attention_kv(idx, len)?;
+        gqa_attention(&kc, &vc, &q, &gate, nh, nkv, hd)
     }
 
     fn full_attention_key(
@@ -2407,11 +2557,38 @@ impl GpuRunner {
         v: &Tensor,
     ) -> Result<(), String> {
         let kv = self.weights.cfg.num_key_value_heads * self.weights.cfg.head_dim;
-        let (kc, vc) = &mut self.state.full[idx];
         let krow = k.reshape((1, kv)).ce()?.to_dtype(DType::F16).ce()?;
         let vrow = v.reshape((1, kv)).ce()?.to_dtype(DType::F16).ce()?;
-        crate::fused::write_kv_row(kc, &krow, self.state.position)?;
-        crate::fused::write_kv_row(vc, &vrow, self.state.position)
+        let pos = self.state.position;
+        Self::write_attention_span(&mut self.state, idx, pos, &krow, &vrow, None)
+    }
+
+    fn write_attention_span(
+        state: &mut GpuState,
+        idx: usize,
+        start: usize,
+        k: &Tensor,
+        v: &Tensor,
+        indices: Option<&Tensor>,
+    ) -> Result<(), String> {
+        #[cfg(feature = "gpu-cuda")]
+        if let Some((kc, vc)) = state.quantized_full.get_mut(idx) {
+            if indices.is_some() {
+                return Err("indexed attention writes are unsupported for quantized KV".into());
+            }
+            kc.write(start, &k.contiguous().ce()?).ce()?;
+            return vc.write(start, &v.contiguous().ce()?).ce();
+        }
+        let (kc, vc) = &mut state.full[idx];
+        if let Some(indices) = indices {
+            kc.scatter_set(indices, &k.contiguous().ce()?, 0).ce()?;
+            return vc.scatter_set(indices, &v.contiguous().ce()?, 0).ce();
+        }
+        for i in 0..k.dim(0).ce()? {
+            crate::fused::write_kv_row(kc, &k.narrow(0, i, 1).ce()?, start + i)?;
+            crate::fused::write_kv_row(vc, &v.narrow(0, i, 1).ce()?, start + i)?;
+        }
+        Ok(())
     }
 
     fn forward_linear_attn(&mut self, layer: usize, x: &Tensor) -> Result<Tensor, String> {
@@ -2670,31 +2847,21 @@ impl GpuRunner {
             k_rot = self.rope_batched(&kn, &cos, &sin, hd, half)?;
         }
 
-        // Write this chunk's K/V rows into the fp16 cache (same in-place
-        // kernel the decode path uses).
         let k_fp16 = k_rot.to_dtype(DType::F16).ce()?;
         let v_fp16 = vp.to_dtype(DType::F16).ce()?;
-        {
-            let (kc, vc) = &mut self.state.full[state_idx];
-            if let Some(indexed) = indexed {
-                kc.scatter_set(&indexed.kv_rows, &k_fp16.contiguous().ce()?, 0)
-                    .ce()?;
-                vc.scatter_set(&indexed.kv_rows, &v_fp16.contiguous().ce()?, 0)
-                    .ce()?;
-            } else {
-                for i in 0..k {
-                    let krow = k_fp16.narrow(0, i, 1).ce()?;
-                    let vrow = v_fp16.narrow(0, i, 1).ce()?;
-                    crate::fused::write_kv_row(kc, &krow, start_pos + i)?;
-                    crate::fused::write_kv_row(vc, &vrow, start_pos + i)?;
-                }
-            }
-        }
+        Self::write_attention_span(
+            &mut self.state,
+            state_idx,
+            start_pos,
+            &k_fp16,
+            &v_fp16,
+            indexed.map(|data| &data.kv_rows),
+        )?;
 
         let tlen = indexed.map_or(start_pos + k, |data| data.extent);
-        let (kc, vc) = &self.state.full[state_idx];
-        let kmat = kc.narrow(0, 0, tlen).ce()?.reshape((tlen, nkv, hd)).ce()?;
-        let vmat = vc.narrow(0, 0, tlen).ce()?.reshape((tlen, nkv, hd)).ce()?;
+        let (kc, vc) = self.state.attention_kv(state_idx, tlen)?;
+        let kmat = kc.reshape((tlen, nkv, hd)).ce()?;
+        let vmat = vc.reshape((tlen, nkv, hd)).ce()?;
         let mask = indexed.map_or(attention::Mask::CausalSuffix, |data| {
             attention::Mask::Additive(&data.mask)
         });
@@ -3418,13 +3585,11 @@ pub(crate) fn fold_hadamards(w: &Tensor, h128: &Tensor) -> Result<Tensor, String
 /// batched matmuls. The math is identical to that loop;
 /// `gqa_batched_matches_per_head` pins it against a literal transcription of
 /// the old implementation.
-#[allow(clippy::too_many_arguments)]
 fn gqa_attention(
     kc: &Tensor,
     vc: &Tensor,
     q: &Tensor,
     gate: &Tensor,
-    tlen: usize,
     nh: usize,
     nkv: usize,
     hd: usize,
@@ -3432,21 +3597,9 @@ fn gqa_attention(
     let scale = 1.0 / (hd as f32).sqrt();
     let groups = nh / nkv;
     let dtype = q.dtype();
-    // Cache row layout is (nkv, hd); select the used prefix only.
-    let kmat = kc
-        .narrow(0, 0, tlen)
-        .ce()?
-        .reshape((tlen, nkv, hd))
-        .ce()?
-        .to_dtype(dtype)
-        .ce()?;
-    let vmat = vc
-        .narrow(0, 0, tlen)
-        .ce()?
-        .reshape((tlen, nkv, hd))
-        .ce()?
-        .to_dtype(dtype)
-        .ce()?;
+    let tlen = kc.dim(0).ce()?;
+    let kmat = kc.reshape((tlen, nkv, hd)).ce()?.to_dtype(dtype).ce()?;
+    let vmat = vc.reshape((tlen, nkv, hd)).ce()?.to_dtype(dtype).ce()?;
     let qg = q.reshape((nkv, groups, hd)).ce()?;
     let gate2 = gate.reshape((nkv, groups, hd)).ce()?;
     // scores[kh, t, g] = sum_d kmat[kh, t, d] * qg[kh, g, d]
@@ -3685,7 +3838,8 @@ impl GpuRunner {
     fn verify_target_extent(&self, rows: usize, tile: Option<usize>) -> Option<usize> {
         let cfg = &self.weights.cfg;
         let extent = cfg.context_size.min(256);
-        if crate::fused::mtp_target_graph_mode() == 0
+        if self.kv_cache_mode != KvCacheMode::Fp16
+            || crate::fused::mtp_target_graph_mode() == 0
             || self.verify_target_failed
             || self.weights.all_dense()
             || (!cfg!(test) && !self.packed_verification_enabled())
@@ -3844,6 +3998,8 @@ impl GpuRunner {
         let shadow = GpuState {
             position: start,
             full: self.state.full.clone(),
+            quantized_full: Vec::new(),
+            kv_staging: kv_cache_quant::Staging::default(),
             linear: self
                 .state
                 .linear
@@ -5306,7 +5462,7 @@ mod tests {
         let q = Tensor::from_slice(&qd, (nh * hd,), &dev).unwrap();
         let gate = Tensor::from_slice(&gd, (nh * hd,), &dev).unwrap();
 
-        let got = gqa_attention(&kc, &vc, &q, &gate, tlen, nh, nkv, hd)
+        let got = gqa_attention(&kc, &vc, &q, &gate, nh, nkv, hd)
             .unwrap()
             .to_vec1::<f32>()
             .unwrap();
@@ -5676,13 +5832,23 @@ mod tests {
         intermediate: usize,
         ctx: usize,
     ) -> Arc<GpuWeights> {
+        tiny_forward_weights_with_head_dim(dev, hidden, intermediate, ctx, 4)
+    }
+
+    fn tiny_forward_weights_with_head_dim(
+        dev: &Device,
+        hidden: usize,
+        intermediate: usize,
+        ctx: usize,
+        hd: usize,
+    ) -> Arc<GpuWeights> {
         let cfg = GpuCfg {
             num_layers: 2,
             hidden_size: hidden,
             vocab_size: 4,
             num_attention_heads: 2,
             num_key_value_heads: 1,
-            head_dim: 4,
+            head_dim: hd,
             layer_types: vec!["linear_attention".into(), "full_attention".into()],
             full_attention_interval: 1,
             linear_conv_kernel_dim: 4,
@@ -5716,11 +5882,11 @@ mod tests {
         m("layers.0.mlp.gate_proj", intermediate, hidden, &mut mats);
         m("layers.0.mlp.up_proj", intermediate, hidden, &mut mats);
         m("layers.0.mlp.down_proj", hidden, intermediate, &mut mats);
-        // Layer 1: full attention (nh=2, hd=4 -> q_proj out = 2*2*4).
-        m("layers.1.self_attn.q_proj", 16, hidden, &mut mats);
-        m("layers.1.self_attn.k_proj", 4, hidden, &mut mats);
-        m("layers.1.self_attn.v_proj", 4, hidden, &mut mats);
-        m("layers.1.self_attn.o_proj", hidden, 8, &mut mats);
+        // Layer 1: full attention (two query/gate heads, one KV head).
+        m("layers.1.self_attn.q_proj", 4 * hd, hidden, &mut mats);
+        m("layers.1.self_attn.k_proj", hd, hidden, &mut mats);
+        m("layers.1.self_attn.v_proj", hd, hidden, &mut mats);
+        m("layers.1.self_attn.o_proj", hidden, 2 * hd, &mut mats);
         m("layers.1.mlp.gate_proj", intermediate, hidden, &mut mats);
         m("layers.1.mlp.up_proj", intermediate, hidden, &mut mats);
         m("layers.1.mlp.down_proj", hidden, intermediate, &mut mats);
@@ -5738,8 +5904,8 @@ mod tests {
         v("layers.0.linear_attn.A_log", 4, &mut vecs);
         v("layers.0.linear_attn.dt_bias", 4, &mut vecs);
         v("layers.0.linear_attn.norm.weight", 2, &mut vecs);
-        v("layers.1.self_attn.q_norm.weight", 4, &mut vecs);
-        v("layers.1.self_attn.k_norm.weight", 4, &mut vecs);
+        v("layers.1.self_attn.q_norm.weight", hd, &mut vecs);
+        v("layers.1.self_attn.k_norm.weight", hd, &mut vecs);
 
         Arc::new(GpuWeights {
             device: dev.clone(),
@@ -5755,7 +5921,11 @@ mod tests {
     }
 
     fn tiny_packed_weights(dev: &Device, ctx: usize) -> Arc<GpuWeights> {
-        let mut weights = tiny_forward_weights(dev, 128, 128, ctx);
+        tiny_packed_weights_with_head_dim(dev, ctx, 4)
+    }
+
+    fn tiny_packed_weights_with_head_dim(dev: &Device, ctx: usize, hd: usize) -> Arc<GpuWeights> {
+        let mut weights = tiny_forward_weights_with_head_dim(dev, 128, 128, ctx, hd);
         let w = Arc::get_mut(&mut weights).unwrap();
         let layout = PackedLayout {
             k: 128,
@@ -5803,6 +5973,74 @@ mod tests {
         assert!(!w.all_dense());
         assert!(w.supports_packed_prefill());
         weights
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_quantized_kv_eager_prefill_ragged_decode_and_snapshot() {
+        let dev = Device::new_cuda(0).unwrap();
+        let mode = "4:6".parse().unwrap();
+        let compare = |got: &[f32], expected: &[f32]| {
+            assert_eq!(got.len(), expected.len());
+            for (g, e) in got.iter().zip(expected) {
+                assert!((g - e).abs() < 0.025 + 0.002 * e.abs(), "{g} != {e}");
+            }
+        };
+        for weights in [
+            tiny_forward_weights_with_head_dim(&dev, 16, 16, 16, 32),
+            tiny_packed_weights_with_head_dim(&dev, 16, 32),
+        ] {
+            let mut chunk = GpuRunner::new_with_kv(weights, mode).unwrap();
+            assert!(!chunk.graph_decode);
+            assert!(chunk.state.full.is_empty());
+            assert_eq!(chunk.state.quantized_full.len(), 1);
+            let mut seq = chunk.spawn().unwrap();
+            assert_eq!(seq.kv_cache_mode, mode);
+            // Avoid differences from FA2 in the chunk-vs-loop comparison.
+            chunk.flash_prefill = false;
+            chunk.forward_chunk(&[0, 1], false).unwrap();
+            chunk.forward_chunk(&[2, 3, 0], true).unwrap();
+            seq.forward_loop(&[0, 1, 2, 3, 0], true).unwrap();
+            compare(&chunk.read_logits().unwrap(), &seq.read_logits().unwrap());
+
+            // Five rows give an odd number of FP16 scales in the snapshot.
+            let snap = chunk.snapshot().unwrap();
+            let mut restored = chunk.spawn().unwrap();
+            restored.restore(&snap).unwrap();
+            assert_eq!(restored.position(), 5);
+            assert_eq!(
+                chunk.read_logits().unwrap(),
+                restored.read_logits().unwrap()
+            );
+            let expected = chunk.forward(&[1]).unwrap();
+            assert_eq!(expected, restored.forward(&[1]).unwrap());
+            restored.reset().unwrap();
+            restored.restore(&snap).unwrap();
+            assert_eq!(expected, restored.forward(&[1]).unwrap());
+
+            let expected_a = chunk.forward(&[0]).unwrap();
+            chunk.restore(&snap).unwrap();
+            let expected_b = chunk.forward(&[2]).unwrap();
+            let mut b = restored.spawn().unwrap();
+            b.restore(&snap).unwrap();
+            GpuRunner::advance_decode_batch(&mut [&mut b, &mut restored], &[2, 0]).unwrap();
+            assert_eq!((b.position(), restored.position()), (6, 7));
+            compare(&b.read_logits().unwrap(), &expected_b);
+            compare(&restored.read_logits().unwrap(), &expected_a);
+
+            // Reuse a dirty cache from position zero. If FA2 is available,
+            // also exercise the staged, contiguous FP16 views on that path.
+            let mut clean = restored.spawn().unwrap();
+            restored.reset().unwrap();
+            assert_eq!(restored.position(), 0);
+            let prompt = [3, 1, 0];
+            restored.forward_chunk(&prompt, true).unwrap();
+            clean.forward_chunk(&prompt, true).unwrap();
+            assert_eq!(
+                restored.read_logits().unwrap(),
+                clean.read_logits().unwrap()
+            );
+        }
     }
 
     fn check_packed_prefill(dev: &Device) {
@@ -5891,20 +6129,11 @@ mod tests {
                 .unwrap();
             r.verification_oracle_prefix = None;
 
-            let keep_kv = |runner: &GpuRunner| -> Vec<_> {
-                runner
-                    .state
-                    .full
-                    .iter()
-                    .take(runner.state.full.len() - runner.mtp_layers)
-                    .map(|(k, v)| {
-                        let rows = |x: &Tensor| {
-                            x.narrow(0, 0, start + keep)
-                                .unwrap()
-                                .to_vec2::<f16>()
-                                .unwrap()
-                        };
-                        (rows(k), rows(v))
+            let keep_kv = |runner: &mut GpuRunner| -> Vec<_> {
+                (0..runner.state.full_layer_count() - runner.mtp_layers)
+                    .map(|layer| {
+                        let (k, v) = runner.state.attention_kv(layer, start + keep).unwrap();
+                        (k.to_vec2::<f16>().unwrap(), v.to_vec2::<f16>().unwrap())
                     })
                     .collect()
             };
@@ -5995,8 +6224,10 @@ mod tests {
         }
     }
 
-    fn check_synthetic_packed_mtp(dev: &Device) {
-        let mut r = GpuRunner::new(with_tiny_mtp(tiny_packed_weights(dev, 16))).unwrap();
+    fn check_synthetic_packed_mtp(dev: &Device, mode: KvCacheMode) {
+        let hd = if mode == KvCacheMode::Fp16 { 4 } else { 32 };
+        let weights = with_tiny_mtp(tiny_packed_weights_with_head_dim(dev, 16, hd));
+        let mut r = GpuRunner::new_with_kv(weights, mode).unwrap();
         r.enable_mtp(1, 3).unwrap();
         let prompt = [1, 2, 0, 3, 1];
         check_forced_mtp_prefixes(&mut r, &prompt, [2, 1, 0, 3], 2);
@@ -6024,7 +6255,79 @@ mod tests {
 
     #[test]
     fn packed_mtp_forced_prefix_parity_on_cpu_device() {
-        check_synthetic_packed_mtp(&Device::Cpu);
+        check_synthetic_packed_mtp(&Device::Cpu, KvCacheMode::Fp16);
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_quantized_kv_mtp_forced_prefixes_and_rejected_suffix() {
+        check_synthetic_packed_mtp(&Device::new_cuda(0).unwrap(), "4:6".parse().unwrap());
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_quantized_kv_mtp_draft_snapshot_and_verification_dispatch() {
+        let dev = Device::new_cuda(0).unwrap();
+        let mut weights = with_tiny_mtp(tiny_packed_weights_with_head_dim(&dev, 16, 32));
+        let w = Arc::get_mut(&mut weights).unwrap();
+        w.cfg.vocab_size = 128;
+        w.mats
+            .insert("embed_tokens.weight".into(), tiny_mat(&dev, 128, 128));
+        w.mats.remove("lm_head.weight").unwrap();
+        let name = "layers.0.mlp.gate_proj";
+        let head = w.qhat.remove(name).unwrap();
+        w.qhat.insert("lm_head.weight".into(), head);
+        w.mats.insert(name.into(), tiny_mat(&dev, 128, 128));
+        let mut runner = GpuRunner::new_with_kv(weights, "4:6".parse().unwrap()).unwrap();
+        runner.packed_verify = true;
+        runner.enable_mtp(1, 3).unwrap();
+        assert_eq!(runner.state.full_layer_count(), 2);
+        assert!(runner.state.full.is_empty());
+        runner.forward_chunk(&[0, 1, 2, 1, 3], true).unwrap();
+        let snap = runner.snapshot().unwrap();
+        let mut restored = runner.spawn().unwrap();
+        restored.restore(&snap).unwrap();
+        assert_eq!(
+            runner.read_logits().unwrap(),
+            restored.read_logits().unwrap()
+        );
+        // Run with EXLLAMA_MTP_VERIFY_GRAPH=1 to cover replay through
+        // production dispatch; the default run covers opt-out.
+        restored.verify_tail_failed = true;
+        for seed in [1, 76] {
+            let start = runner.position();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let proposals = runner.draft_mtp(seed, 3, deadline).unwrap();
+            assert_eq!(proposals.len(), 3);
+            assert_eq!(proposals, restored.draft_mtp(seed, 3, deadline).unwrap());
+            assert!(runner.begin_mtp_verification(seed, &proposals).unwrap());
+            assert!(restored.begin_mtp_verification(seed, &proposals).unwrap());
+            assert!(runner.verify_target_graph.is_none());
+            let pending = runner.verification.as_ref().unwrap();
+            let ordinary = restored.verification.as_ref().unwrap();
+            for (a, b) in [
+                (&pending.hidden, &ordinary.hidden),
+                (&pending.logits, &ordinary.logits),
+            ] {
+                assert_eq!(a.to_vec2::<f32>().unwrap(), b.to_vec2::<f32>().unwrap());
+            }
+            for token in [proposals[0], proposals[1], (proposals[2] + 1) % 128] {
+                runner.forward_logits(&[token], true).unwrap();
+                restored.forward_logits(&[token], true).unwrap();
+                assert_eq!(
+                    runner.read_logits().unwrap(),
+                    restored.read_logits().unwrap()
+                );
+            }
+            assert_eq!(runner.position(), start + 4);
+            assert!(runner.verification.is_none());
+            assert!(runner.read_logits().unwrap().iter().all(|v| v.is_finite()));
+        }
+        if crate::fused::mtp_verify_graph_enabled() {
+            assert_eq!(runner.verify_tail_graph.as_ref().unwrap().replays, 1);
+        } else {
+            assert!(runner.verify_tail_graph.is_none());
+        }
     }
 
     #[cfg(feature = "gpu-cuda")]
@@ -6079,7 +6382,7 @@ mod tests {
     #[cfg(feature = "gpu-cuda")]
     #[test]
     fn cuda_packed_mtp_forced_prefix_parity() {
-        check_synthetic_packed_mtp(&Device::new_cuda(0).unwrap());
+        check_synthetic_packed_mtp(&Device::new_cuda(0).unwrap(), KvCacheMode::Fp16);
     }
 
     #[cfg(feature = "gpu-cuda")]
