@@ -2,6 +2,46 @@
 
 Historical behavior and benchmark results. For current usage and limits, see the [README](../../README.md) and [improvement plan](../../IMPROVEMENT_PLAN.md).
 
+## v0.17.0 — grammar-constrained decoding (G2)
+
+- **`grammar` feature (llguidance):** the opt-in `grammar` feature embeds
+  llguidance 1.9.1 (`default-features = false, features = ["lark"]`) behind a
+  `ConstrainedSampler` trait in `src/constrained.rs`; the engine and API never
+  touch llguidance types. The mask is applied after penalties/logit bias and
+  before temperature/top-k/top-p, and logprobs are measured over the masked
+  distribution (vLLM convention), so `top_logprobs` never lists a disallowed
+  token. MTP speculation is disabled while a constraint is active and
+  constrained requests require `n = 1`. Without the feature, every
+  non-constrained path is byte-identical (the default suite is unchanged).
+- **`response_format: json_schema`:** whole-response schemas compile through
+  llguidance's built-in resolver (local `#/...` `$ref` only; `oneOf`
+  approximated as `anyOf`), so the output is guaranteed schema-valid.
+- **Strict tool-argument values:** `tools` with `"strict": true` functions are
+  constrained at the argument-value level. A static CFG cannot keep the
+  free-form reasoning around a Qwen `<tool_call>` unconstrained (the
+  permissive escape it needs keeps the token mask fully open — measured
+  no-op), so a host-side state machine (`ToolCallSampler`) tracks the
+  committed bytes: prose stays free, and each known `<parameter=key>` value is
+  masked against its property schema (wrapped so the closing tag stays
+  reachable). Required-key completeness, unknown/`__labels__` keys, and the
+  structure between markers remain template/parser territory.
+- **Constrained GPU sampling:** device-sampling decoders read back retained
+  logits for the host sampler when a constraint is active; the mask tolerates
+  padded model-vocabulary IDs and non-finite logits. Constrained requests skip
+  MTP drafting.
+- **Packed-2B decode overhead (RTX 5060 Ti, context 1024, graph replay off,
+  greedy, logprobs on):** JSON-schema decoding cost 3.2% (`qwen3.5_2_4bpw`,
+  37.72 → 36.50 tok/s) and 1.2% (`qwen3.8_2` at 8 bpw, 32.19 → 31.79 tok/s)
+  against plain decode — within the ≤10% target. All 24 timed responses parsed
+  as the exact requested integer array and finished with `stop`.
+
+Validation: `cargo test` 165 passed (default) / 172 (`--features grammar`) /
+224 (`gpu`) / 231 (`gpu,grammar`), fmt + clippy clean across all combos. The
+grammar-feature tests run against a synthetic tiny-tokenizer fixture (no model
+download); the GPU A/B used the packed 2B checkpoints on the CUDA host. The
+pre-built release archives enable `hf-tokenizer`/`hf-chat-template` (and GPU
+where applicable); the `grammar` feature is opt-in via `--features grammar`.
+
 ## v0.16.0 — determinism and sampling hygiene (G1)
 
 - **Shared stochastic sampling core (G1.2):** the device and CPU samplers
