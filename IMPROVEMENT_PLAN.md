@@ -4,7 +4,7 @@ This is the source of truth for open priorities and acceptance criteria.
 For implementation details, see the [architecture guide](docs/architecture.md);
 for the historical checklist, see the [archive](docs/archive/todo.md).
 
-> **Status (v0.15.2):** Dense Qwen3.5 supports still-image chat through a
+> **Status (v0.17.0):** Dense Qwen3.5 supports still-image chat through a
 > config-driven Qwen-vision-family tower with deepstack taps and the
 > image-prefill reset fix, plus GPU-first MTP with CPU fallback. Eligible
 > explicit CUDA `--mtp` runs default to guarded packed verification and target
@@ -20,11 +20,15 @@ for the historical checklist, see the [archive](docs/archive/todo.md).
 > measured 2.88× faster prefill at 1,401 tokens with matched greedy output.
 > Eligible GPU MTP text prompts now use batched prefill. The CLI exposes
 > separate prompt chunk and cross-request decode batch sizes. The CUDA server
-> uses an explicit stream across request threads to keep GPU work ordered.
+> uses an explicit stream across request threads to keep GPU work ordered. The
+> opt-in `grammar` feature adds llguidance-backed constrained decoding:
+> `response_format: json_schema` guarantees schema-valid output, and strict
+> tool-argument values are masked against their schemas by a host-side state
+> machine around the Qwen `<tool_call>` protocol.
 
 ## Current state
 
-- Branch `main`, release version `0.15.2`.
+- Branch `main`, release version `0.17.0`.
 - v0.15.1 layout validation: default features **152 passed / 12 ignored**;
   `gpu` (Candle CPU device) **201 / 12**. The native Windows build on the
   RTX 5060 Ti passed layout dispatch and both targeted CUDA FLA tests across
@@ -661,7 +665,7 @@ checkpoints with no 1024 regression; fixed-seed sampling keeps distribution
 parity with fewer transferred bytes; the CPU A/B rerun reaches ≥1.0× or the
 regression is documented with a gating rule.
 
-#### G2 — Constrained decoding (L; D1 resolved: llguidance approved)
+#### G2 — Constrained decoding (L; D1 resolved: llguidance approved; COMPLETE 2026-12-13, released in v0.17.0)
 
 Upstream enforces grammars with formatron/llguidance filters; ours is a
 `json_object` prompt hint. Build a constrained sampler:
@@ -765,11 +769,11 @@ per-arm VRAM result or general throughput bound is claimed. Raw logs and
 harness: `C:\Users\fakez\exllama-ab\src-tree\g2py-*.jsonl`, adjacent `.stderr`
 files, and `g2-ab.py` on the CUDA host.
 
-*Acceptance:* 100% schema-valid output on a fixture corpus (synthetic,
-fresh-clone runnable); a fixture Lark CFG validates through the same mask
-path; decode overhead measured and bounded (target ≤10% tok/s on packed 2B);
-zero output change when the feature is unused; streaming holdback verified
-for partial JSON.
+*Acceptance:* all met — 100% schema-valid output on a fixture corpus
+(synthetic, fresh-clone runnable) ✅; a fixture Lark CFG validates through
+the same mask path ✅; decode overhead measured and bounded (target ≤10%
+tok/s on packed 2B) ✅ (3.2% / 1.2%); zero output change when the feature
+is unused ✅; streaming holdback verified for partial JSON ✅.
 
 #### G3 — KV cache economics (L)
 
