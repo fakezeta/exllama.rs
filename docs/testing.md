@@ -35,6 +35,20 @@ packed GEMV/GEMM/INT8 kernels, half-output variants, graph replay, radix
 selection and CDF-sampling parity, and `cuda_ragged_decode_batch_matches_eager`
 (dense and packed decode). For changes to PTX, also assemble the affected modules with `ptxas -arch=sm_80`; run the new kernel's parity test under `compute-sanitizer --tool memcheck`, then rerun the serial suite. See the [kernel guide](../third_party/exllamav3/README.md).
 
+Use the `cuda_paged_kv_` filter for G3b's CUDA fixtures. They use synthetic
+weights to compare staged paged and contiguous FP16/packed KV across page
+boundaries, ragged decode, snapshot restoration, and MTP rollback with page
+reuse. `cuda_paged_kv_replay_evicts_twenty_long_context_requests_with_parity`
+then exercises 20 simultaneous requests against a one-context arena,
+checking sampled token IDs and logprobs after replay. For an HTTP smoke on
+real weights run [`check_kv_replay_server.py`](../tests/check_kv_replay_server.py)
+with `--server`, `--model`, and a fresh `--output` directory. It compares
+concurrent results with uncontended ones and checks the eviction log.
+Repeat with `--ram-mib 1024` to require every eviction to restore from pinned
+RAM. The script reports median copy-out, restore or replay times and retains
+responses for cross-arm parity. This tests one forced-eviction workload, not
+normal serving throughput.
+
 Tests requiring extra files or real checkpoints are ignored by default. Run
 only the relevant filter with `-- --ignored --nocapture`. Named fixtures
 include `/tmp/qwen35/tokenizer.json`, `/tmp/unstable_tok.json`, and

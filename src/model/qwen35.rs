@@ -350,6 +350,7 @@ impl Qwen35 {
         vision_mode: crate::vision::Mode,
         #[cfg_attr(not(feature = "gpu"), allow(unused_variables))] gpu_weight_mode: GpuWeightMode,
         kv_cache_quant: crate::kv_cache_quant::Mode,
+        kv_pages: Option<usize>,
     ) -> Result<LoadedModel, String> {
         let tc = cfg.get("text_config").unwrap_or(cfg);
 
@@ -401,6 +402,10 @@ impl Qwen35 {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
+        #[cfg(feature = "gpu-cuda")]
+        if kv_pages.is_some_and(|pages| pages < context_size.div_ceil(crate::kv_pages::PAGE_ROWS)) {
+            return Err("--kv-cache-pages must cover at least one full context".into());
+        }
         let checkpoint = Checkpoint::open(dir, draft_tokens.is_some())?;
         // Use shard names, not the config wrapper or loaded weight map. Some
         // checkpoints put text blocks under language_model but the plain
@@ -426,7 +431,7 @@ impl Qwen35 {
         let (rope_cos, rope_sin, rope_half, full_states, linear_states) = build_tables_and_states(
             &config,
             context_size,
-            kv_cache_quant == crate::kv_cache_quant::Mode::Fp16,
+            kv_cache_quant == crate::kv_cache_quant::Mode::Fp16 && kv_pages.is_none(),
         );
 
         let mut mrope_section = [11, 11, 10];
@@ -478,10 +483,28 @@ impl Qwen35 {
                 weight_mode,
                 if packed { "packed" } else { "f16" },
             );
-            (
-                Some(GpuRunner::new_with_kv(weights, kv_cache_quant)?),
-                crate::exl3::HostWeights::default(),
-            )
+            let runner = match kv_pages {
+                #[cfg(feature = "gpu-cuda")]
+                Some(pages) => {
+                    let runner = GpuRunner::new_with_pages(
+                        weights,
+                        kv_cache_quant,
+                        pages,
+                        if draft_tokens.is_some() {
+                            mtp_layers
+                        } else {
+                            0
+                        },
+                    )?;
+                    eprintln!(
+                        "[gpu] shared paged KV enabled: {pages} pages of {} rows",
+                        crate::kv_pages::PAGE_ROWS
+                    );
+                    runner
+                }
+                _ => GpuRunner::new_with_kv(weights, kv_cache_quant)?,
+            };
+            (Some(runner), crate::exl3::HostWeights::default())
         } else {
             (None, checkpoint.load_host(&selection, weight_mode)?)
         };
@@ -2002,6 +2025,44 @@ impl Decoder for Qwen35 {
         Ok(())
     }
 
+    #[cfg(feature = "gpu-cuda")]
+    fn enable_kv_replay(&mut self) -> bool {
+        self.gpu.as_mut().is_some_and(GpuRunner::enable_kv_replay)
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    fn release_paged_kv(&mut self) {
+        if self.gpu.as_mut().is_some_and(GpuRunner::release_paged_kv) {
+            self.position = 0;
+            self.visual_prompt = None;
+        }
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    fn offload_to_ram(
+        &self,
+        budget: &Arc<crate::kv_ram::Budget>,
+    ) -> Result<Option<Snapshot>, String> {
+        let Some(gpu) = &self.gpu else {
+            return Ok(None);
+        };
+        Ok(gpu
+            .offload_to_ram(budget)?
+            .map(|image| Box::new((image, self.visual_prompt.clone())) as Snapshot))
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    fn restore_from_ram(&mut self, snapshot: &Snapshot) -> Result<(), String> {
+        let (image, visual_prompt) = snapshot
+            .downcast_ref::<(crate::gpu::RamSnapshot, Option<Arc<crate::vision::Prompt>>)>()
+            .ok_or("invalid pinned Qwen3.5 snapshot")?;
+        let gpu = self.gpu.as_mut().ok_or("pinned KV restore requires GPU")?;
+        gpu.restore_from_ram(image)?;
+        self.position = gpu.position();
+        self.set_visual_prompt(visual_prompt.clone());
+        Ok(())
+    }
+
     fn advance(&mut self, ids: &[u32], need_logits: bool) -> Result<Vec<f32>, String> {
         #[cfg(feature = "gpu")]
         if self.samples_on_device() {
@@ -2158,6 +2219,14 @@ impl Qwen35 {
             mat_scratch: Mutex::new(Vec::new()),
             gpu: None,
         }
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    pub(crate) fn with_test_gpu(gpu: GpuRunner, context: usize) -> Qwen35 {
+        let mut model = Self::tiny();
+        Arc::get_mut(&mut model.core).unwrap().context_size = context;
+        model.gpu = Some(gpu);
+        model
     }
 
     /// Deterministic tiny full-attention model used by HTTP/engine tests.

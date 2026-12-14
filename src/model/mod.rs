@@ -21,6 +21,26 @@ pub(crate) trait Decoder: Any + Send {
     fn snapshot(&self) -> Snapshot;
     fn restore(&mut self, snapshot: &Snapshot) -> Result<(), String>;
 
+    /// Configure exact token-history replay. Backends that support it must
+    /// use singleton target decode without deferred verification rows.
+    fn enable_kv_replay(&mut self) -> bool {
+        false
+    }
+
+    /// Return diskless paged storage to the pool at the end of a lease.
+    fn release_paged_kv(&mut self) {}
+
+    fn offload_to_ram(
+        &self,
+        _budget: &std::sync::Arc<crate::kv_ram::Budget>,
+    ) -> Result<Option<Snapshot>, String> {
+        Ok(None)
+    }
+
+    fn restore_from_ram(&mut self, _snapshot: &Snapshot) -> Result<(), String> {
+        Err("decoder does not support pinned KV restore".into())
+    }
+
     /// Advance over a nonempty chunk. Return last-token host logits only when
     /// requested and sampling on the host. Otherwise return an empty vector.
     fn advance(&mut self, ids: &[u32], need_logits: bool) -> Result<Vec<f32>, String>;
@@ -226,6 +246,7 @@ pub(crate) fn load(
         weight_mode,
         gpu_weight_mode,
         crate::kv_cache_quant::Mode::Fp16,
+        None,
         draft_tokens,
         vision,
     )
@@ -239,6 +260,7 @@ pub(crate) fn load_with_kv(
     weight_mode: &str,
     gpu_weight_mode: GpuWeightMode,
     kv_cache_quant: crate::kv_cache_quant::Mode,
+    kv_pages: Option<usize>,
     draft_tokens: Option<usize>,
     vision: crate::vision::Mode,
 ) -> Result<LoadedModel, String> {
@@ -246,6 +268,16 @@ pub(crate) fn load_with_kv(
         return Err("context_size must be > 0".into());
     }
     validate_kv_cache_quant(kv_cache_quant)?;
+    if kv_pages.is_some() {
+        #[cfg(feature = "gpu-cuda")]
+        let supported = crate::compute::backend() == crate::compute::Backend::Gpu
+            && crate::compute::device().is_some_and(|d| d.is_cuda());
+        #[cfg(not(feature = "gpu-cuda"))]
+        let supported = false;
+        if !supported {
+            return Err("--kv-cache-pages requires the gpu-cuda feature and a CUDA decoder".into());
+        }
+    }
     let dir = checkpoint_dir(Path::new(path));
     let config_path = dir.join("config.json");
     let raw = std::fs::read_to_string(&config_path)
@@ -265,6 +297,7 @@ pub(crate) fn load_with_kv(
             vision,
             gpu_weight_mode,
             kv_cache_quant,
+            kv_pages,
         ),
         _ => Err(format!("unsupported model architecture `{arch}`")),
     }

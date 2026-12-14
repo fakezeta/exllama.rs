@@ -277,19 +277,21 @@ impl OutputRouter {
 /// every connection thread can block in `run_chat` while holding a parsed
 /// request; excess callers get a prompt 429 instead of piling up.
 const MAX_QUEUED_REQUESTS: usize = 16;
+const MAX_REPLAY_REQUESTS: usize = 32;
 
 struct Admission {
     active: AtomicUsize,
+    limit: usize,
 }
 
 impl Admission {
     fn try_acquire(&self) -> bool {
         // `AtomicUsize::try_update` is still unstable on the minimum supported
         // Rust version, so use a plain CAS loop. The counter only ever moves
-        // between 0 and MAX_QUEUED_REQUESTS, so it cannot overflow here.
+        // between zero and the configured limit, so it cannot overflow.
         let mut cur = self.active.load(Ordering::Acquire);
         loop {
-            if cur >= MAX_QUEUED_REQUESTS {
+            if cur >= self.limit {
                 return false;
             }
             match self.active.compare_exchange_weak(
@@ -399,9 +401,42 @@ struct ModelLease<'a> {
     engine: &'a Engine,
     guard: Option<MutexGuard<'a, Model>>,
     idx: usize,
+    leased: bool,
+    turn: Option<crate::kv_replay::Turn<'a>>,
 }
 
 impl ModelLease<'_> {
+    fn release(&mut self) {
+        if !self.leased {
+            return;
+        }
+        if let Some(model) = self.guard.as_mut() {
+            model.release_paged_kv();
+        }
+        self.guard.take(); // release the model before advertising the slot
+        {
+            let mut available = self
+                .engine
+                .available
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            available.push(self.idx);
+            self.engine.ready.notify_one();
+        }
+        self.leased = false;
+        self.turn.take(); // let the next resident in only after page release
+    }
+
+    fn handoff(&mut self, deadline: Instant) -> bool {
+        self.release();
+        if let Ok(lease) = self.engine.acquire_request_model(Some(deadline)) {
+            *self = lease;
+            true
+        } else {
+            false
+        }
+    }
+
     fn decode(&mut self, token: u32, deadline: Instant) -> Result<Vec<f32>, String> {
         let engine = self.engine;
         // MTP draft state and image rows only advance on the per-token path.
@@ -535,14 +570,7 @@ impl DecodeBatcher {
 
 impl Drop for ModelLease<'_> {
     fn drop(&mut self) {
-        self.guard.take(); // release the model before advertising the slot
-        let mut available = self
-            .engine
-            .available
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        available.push(self.idx);
-        self.engine.ready.notify_one();
+        self.release();
     }
 }
 
@@ -562,11 +590,22 @@ impl DerefMut for ModelLease<'_> {
 pub(crate) const DEFAULT_PREFILL_BATCH_SIZE: usize = 32;
 pub(crate) const DEFAULT_DECODE_BATCH_SIZE: usize = 8;
 
+struct KvReplay {
+    residency: crate::kv_replay::Residency,
+    quantum: std::num::NonZeroUsize,
+    ram: Option<std::sync::Arc<crate::kv_ram::Budget>>,
+}
+
 pub struct Engine {
     prefill_batch_size: std::num::NonZeroUsize,
     /// Independent instances sharing the loaded weights (Arc-shared core).
     models: Vec<Mutex<Model>>,
     decode_batch: Option<DecodeBatcher>,
+    kv_replay: Option<KvReplay>,
+    #[cfg(test)]
+    kv_evictions: AtomicUsize,
+    #[cfg(test)]
+    kv_ram_restores: AtomicUsize,
     available: Mutex<Vec<usize>>,
     ready: Condvar,
     tokenizer: Tokenizer,
@@ -641,6 +680,11 @@ impl Engine {
             prefill_batch_size: std::num::NonZeroUsize::new(DEFAULT_PREFILL_BATCH_SIZE).unwrap(),
             models,
             decode_batch: None,
+            kv_replay: None,
+            #[cfg(test)]
+            kv_evictions: AtomicUsize::new(0),
+            #[cfg(test)]
+            kv_ram_restores: AtomicUsize::new(0),
             available: Mutex::new((0..instances).collect()),
             ready: Condvar::new(),
             tokenizer,
@@ -654,6 +698,7 @@ impl Engine {
             default_enable_thinking,
             admission: Admission {
                 active: AtomicUsize::new(0),
+                limit: MAX_QUEUED_REQUESTS,
             },
         }
     }
@@ -662,7 +707,41 @@ impl Engine {
         self.prefill_batch_size = size;
     }
 
+    pub(crate) fn enable_kv_replay(
+        &mut self,
+        quantum: std::num::NonZeroUsize,
+    ) -> Result<(), &'static str> {
+        for model in &mut self.models {
+            if !model
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .enable_kv_replay()
+            {
+                return Err("--kv-evict-quantum requires --kv-cache-pages and a CUDA decoder");
+            }
+        }
+        self.kv_replay = Some(KvReplay {
+            residency: crate::kv_replay::Residency::default(),
+            quantum,
+            ram: None,
+        });
+        self.decode_batch = None;
+        self.admission.limit = MAX_REPLAY_REQUESTS;
+        Ok(())
+    }
+
+    pub(crate) fn set_kv_offload_ram(&mut self, bytes: usize) {
+        let replay = self
+            .kv_replay
+            .as_mut()
+            .expect("RAM offload requires replay eviction");
+        replay.ram = Some(std::sync::Arc::new(crate::kv_ram::Budget::new(bytes)));
+    }
+
     pub(crate) fn enable_decode_batching(&mut self, max_batch_size: usize) -> bool {
+        if self.kv_replay.is_some() {
+            return false;
+        }
         let width = self.models.len().min(max_batch_size);
         let model = &**self.models[0].get_mut().unwrap_or_else(|e| e.into_inner());
         if width < 2 || !crate::model::supports_decode_batch(model) {
@@ -698,7 +777,24 @@ impl Engine {
             engine: self,
             guard: Some(guard),
             idx,
+            leased: true,
+            turn: None,
         }
+    }
+
+    fn acquire_request_model(&self, deadline: Option<Instant>) -> Result<ModelLease<'_>, String> {
+        let turn = match &self.kv_replay {
+            Some(replay) => Some(
+                replay
+                    .residency
+                    .acquire(deadline)
+                    .ok_or("deadline exceeded waiting for paged KV residency")?,
+            ),
+            None => None,
+        };
+        let mut model = self.acquire_model();
+        model.turn = turn;
+        Ok(model)
     }
 
     /// Try to reserve one of the bounded request slots. `None` means the
@@ -716,7 +812,7 @@ impl Engine {
         prompt_ids: &[u32],
         deadline: Option<Instant>,
     ) -> Result<PrefillState, String> {
-        let mut model = self.acquire_model();
+        let mut model = self.acquire_request_model(deadline)?;
         let (logits, _) = self.prefill(&mut **model, prompt_ids, deadline)?;
         Ok(PrefillState {
             model: model.snapshot(),
@@ -735,7 +831,7 @@ impl Engine {
             return Err("empty prompt: no tokens to generate from".into());
         }
         model.reset();
-        self.prefill_chunks(model, prompt_ids, deadline)
+        self.prefill_chunks(model, prompt_ids, deadline, true)
     }
 
     /// Prompt forward without the leading reset. Callers must reset first;
@@ -746,6 +842,7 @@ impl Engine {
         model: &mut dyn Decoder,
         prompt_ids: &[u32],
         deadline: Option<Instant>,
+        report_progress: bool,
     ) -> Result<(Vec<f32>, f64), String> {
         if prompt_ids.is_empty() {
             return Err("empty prompt: no tokens to generate from".into());
@@ -768,14 +865,43 @@ impl Engine {
             }
             processed += chunk.len();
             let secs = prompt_start.elapsed().as_secs_f64().max(1e-6);
-            eprintln!(
-                "[prompt] {}/{} tokens  ({:.1} tok/s)",
-                processed,
-                prompt_ids.len(),
-                processed as f64 / secs
-            );
+            if report_progress {
+                eprintln!(
+                    "[prompt] {}/{} tokens  ({:.1} tok/s)",
+                    processed,
+                    prompt_ids.len(),
+                    processed as f64 / secs
+                );
+            }
         }
         Ok((logits, prompt_start.elapsed().as_secs_f64().max(1e-6)))
+    }
+
+    fn replay_prefix(
+        &self,
+        model: &mut dyn Decoder,
+        prompt_ids: &[u32],
+        prefill: Option<&PrefillState>,
+        committed: &[u32],
+        deadline: Instant,
+    ) -> Result<Vec<f32>, String> {
+        // Use the same chunking and singleton forwards as the original turn.
+        // Restore an existing prefill snapshot for n>1/vision, never take a
+        // new KV snapshot when parking and never resample emitted tokens.
+        if let Some(ps) = prefill {
+            model.restore(&ps.model)?;
+        } else {
+            model.reset();
+            self.prefill_chunks(model, prompt_ids, Some(deadline), false)?;
+        }
+        let mut logits = Vec::new();
+        for (i, &id) in committed.iter().enumerate() {
+            if Instant::now() >= deadline {
+                return Err("deadline exceeded during paged KV replay".into());
+            }
+            logits = model.advance(&[id], i + 1 == committed.len())?;
+        }
+        Ok(logits)
     }
 
     /// Shared generation core. `prompt_ids` is the already-tokenized prompt.
@@ -836,7 +962,7 @@ impl Engine {
             .deadline
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(MAX_GENERATION_SECONDS));
 
-        let mut model = self.acquire_model();
+        let mut model = self.acquire_request_model(Some(deadline))?;
         #[cfg(feature = "gpu")]
         let device_sampling = model.samples_on_device();
         #[cfg(not(feature = "gpu"))]
@@ -946,6 +1072,78 @@ impl Engine {
             if Instant::now() >= deadline {
                 finish = "length".into();
                 break;
+            }
+            if self.kv_replay.as_ref().is_some_and(|replay| {
+                step != 0
+                    && step.is_multiple_of(replay.quantum.get())
+                    && replay.residency.has_waiters()
+            }) {
+                if debug {
+                    eprintln!("[kv-replay] evicting after {step} generated tokens");
+                }
+                #[cfg(test)]
+                self.kv_evictions.fetch_add(1, Ordering::Relaxed);
+                let mut offload_time = Duration::ZERO;
+                let parked = self
+                    .kv_replay
+                    .as_ref()
+                    .and_then(|r| r.ram.as_ref())
+                    .and_then(|budget| {
+                        let started = Instant::now();
+                        let image = match model.offload_to_ram(budget) {
+                            Ok(image) => image,
+                            Err(error) => {
+                                if debug {
+                                    eprintln!("[kv-ram] park failed; replaying on resume: {error}");
+                                }
+                                None
+                            }
+                        };
+                        offload_time = started.elapsed();
+                        image
+                    });
+                if !model.handoff(deadline) {
+                    finish = "length".into();
+                    break;
+                }
+                let started = Instant::now();
+                let rebuilt = if let Some(image) = parked {
+                    // The pinned tier is CUDA-only; device logits are included.
+                    model.restore_from_ram(&image)?;
+                    #[cfg(test)]
+                    self.kv_ram_restores.fetch_add(1, Ordering::Relaxed);
+                    if debug {
+                        eprintln!(
+                            "[kv-ram] restored prefix: copy-out {:.3}ms, restore {:.3}ms",
+                            offload_time.as_secs_f64() * 1000.0,
+                            started.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    Ok(Vec::new())
+                } else {
+                    let result = self.replay_prefix(
+                        &mut **model,
+                        prompt_ids,
+                        prefill,
+                        &completion,
+                        deadline,
+                    );
+                    if debug && result.is_ok() {
+                        eprintln!(
+                            "[kv-replay] rebuilt prefix in {:.3}ms",
+                            started.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    result
+                };
+                match rebuilt {
+                    Ok(rebuilt) => logits = rebuilt,
+                    Err(_) if Instant::now() >= deadline => {
+                        finish = "length".into();
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             if debug && step < 5 && !device_sampling {
                 let mut stats = logits.iter().fold(
@@ -1193,7 +1391,9 @@ impl Engine {
                 );
             }
         }
-        model.finish_mtp_verification()?;
+        if model.leased {
+            model.finish_mtp_verification()?;
+        }
         if debug && proposed_count != 0 {
             let skipped = adaptive_mtp.as_ref().map_or(0, |policy| policy.skipped);
             eprintln!("[mtp] accepted {accepted_count}/{proposed_count} draft tokens, {verification_batches} target batches, {skipped} cooldown steps");
@@ -1355,11 +1555,11 @@ impl Engine {
             return Err("image markers in the prompt do not match the image inputs".into());
         }
         let markers = self.tokenizer.encode(marker)?;
-        let mut model = self.acquire_model();
+        let mut model = self.acquire_request_model(params.deadline)?;
         model.reset();
         let ids = model.prepare_visual_prompt(sections, images, &markers, params.deadline)?;
         // Not `prefill`: its reset would clear the visual prompt.
-        let (logits, _) = self.prefill_chunks(&mut **model, &ids, params.deadline)?;
+        let (logits, _) = self.prefill_chunks(&mut **model, &ids, params.deadline, true)?;
         Ok(PrefillState {
             model: model.snapshot(),
             logits,
@@ -2426,6 +2626,114 @@ mod tests {
         let batch = engine.decode_batch.as_ref().unwrap();
         assert_eq!(batch.grouped_steps.load(Ordering::Relaxed), 1);
         assert_eq!(engine.available.lock().unwrap().len(), 3);
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_paged_kv_replay_evicts_twenty_long_context_requests_with_parity() {
+        check_paged_kv_parking(0);
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_paged_kv_ram_restores_twenty_long_context_requests_with_parity() {
+        check_paged_kv_parking(32 * 1024 * 1024);
+        // Cannot fit even one arena image: the same path must replay instead.
+        check_paged_kv_parking(1);
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    fn check_paged_kv_parking(ram_bytes: usize) {
+        const REQUESTS: usize = 20;
+        let context = 2048;
+        let mut engine = Engine::new(
+            crate::gpu::paged_replay_fixture(context),
+            Tokenizer::tiny(),
+            "paged-replay".into(),
+            3,
+            false,
+        );
+        engine.set_prefill_batch_size(std::num::NonZeroUsize::new(128).unwrap());
+        engine
+            .enable_kv_replay(std::num::NonZeroUsize::new(1).unwrap())
+            .unwrap();
+        assert!(!engine.enable_decode_batching(2));
+        if ram_bytes != 0 {
+            engine.set_kv_offload_ram(ram_bytes);
+        }
+        let prompts: [Vec<u32>; 2] =
+            std::array::from_fn(|i| (0..context - 15).map(|p| ((p + i) % 4) as u32).collect());
+        let params = Params {
+            max_tokens: 3,
+            temperature: 0.0,
+            seed: Some(23),
+            logprobs: true,
+            top_logprobs: 2,
+            ..Params::default()
+        };
+        let expected = prompts
+            .iter()
+            .map(|p| {
+                engine
+                    .generate(p.clone(), &params, false, false, |_, _| true)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let replay = engine.kv_replay.as_ref().unwrap();
+        std::thread::scope(|scope| {
+            // Every request should be admitted and waiting before the first
+            // prefill. The physical arena only holds one full context.
+            let gate = replay.residency.acquire(None).unwrap();
+            let queued = Instant::now() + Duration::from_secs(10);
+            let mut workers = Vec::new();
+            for i in 0..REQUESTS {
+                let prompt = &prompts[i % 2];
+                let expected = &expected[i % 2];
+                let engine = &engine;
+                let params = &params;
+                workers.push(scope.spawn(move || {
+                    let _admit = engine.try_admit().unwrap();
+                    let result = engine
+                        .generate(prompt.clone(), params, false, false, |_, _| true)
+                        .unwrap();
+                    assert_eq!(
+                        (result.prompt_tokens, result.completion_tokens),
+                        (context - 15, 3)
+                    );
+                    assert_eq!(result.finish_reason, expected.finish_reason);
+                    assert_eq!(result.text, expected.text);
+                    let tokens = |r: &GenResult| {
+                        r.logprobs
+                            .iter()
+                            .map(|t| {
+                                (
+                                    t.token_id,
+                                    t.logprob.to_bits(),
+                                    t.top
+                                        .iter()
+                                        .map(|p| (p.token_id, p.logprob.to_bits()))
+                                        .collect::<Vec<_>>(),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(tokens(&result), tokens(expected));
+                }));
+            }
+            while replay.residency.waiter_count() < REQUESTS && Instant::now() < queued {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(replay.residency.waiter_count(), REQUESTS);
+            drop(gate);
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+        let evictions = engine.kv_evictions.load(Ordering::Relaxed);
+        assert_eq!(evictions, 2 * REQUESTS);
+        let restores = engine.kv_ram_restores.load(Ordering::Relaxed);
+        assert_eq!(restores, if ram_bytes > 1 { evictions } else { 0 });
+        eprintln!("[kv-replay test] {REQUESTS} requests, {evictions} slot evictions, {restores} pinned restores, bit-exact token logprobs");
     }
 
     #[test]

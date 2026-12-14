@@ -61,6 +61,34 @@ A forward failure after mutation fails the whole group instead of retrying a
 partially advanced lane. Subsequent requests reset or restore the instance as
 usual. Dropping a lease (including on error) returns the instance to the pool.
 
+## Replay eviction for CUDA paged KV
+
+`--kv-cache-pages <pages>` plus `--kv-evict-quantum <tokens>`
+selects a separate, opt-in scheduler. It admits up to 32 requests and hands
+one resident model slot at a time to them in FIFO order. While contended,
+a sequence gives up its pages and model slot at a decode token boundary
+(every configured quantum). Uncontended requests never replay. A resumed
+request reconstructs KV and DeltaNet state with the original prompt
+chunks and committed singleton token forwards, or restores an existing
+shared/image prefill snapshot before replaying the committed tokens. It
+keeps the original sampler, RNG, output stream and deadline; replay does
+not produce text or spend random draws.
+
+This mode deliberately disables cross-request decode batching and batched
+MTP verification: replay must match the executed target operation shapes
+without retaining another request's activations or tentative rows. Eager
+MTP remains available. The mode trades compute for memory and interleaving,
+not aggregate throughput. It does not keep multiple active residents or
+preempt a prompt chunk or a GPU forward.
+
+With `--kv-offload-ram <MiB>`, a paused request can keep a lossless image of
+its committed KV, convolution rings and cursor positions, DeltaNet state,
+retained logits, and MTP hidden state in pinned host memory. Each image is
+charged to the shared budget before allocation and held only until resume
+or cancellation. Push and restore batch their copies on the ordered CUDA
+stream. An image that exceeds the budget falls back to replay. RAM offload
+does not enable multi-resident batching or persist across restarts.
+
 ## Validation and rollout
 
 - Synthetic hybrid models: compare separate and grouped decode at different

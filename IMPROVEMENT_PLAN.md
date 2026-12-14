@@ -64,9 +64,9 @@ for the historical checklist, see the [archive](docs/archive/todo.md).
 
 Priority 1 is complete within its decode-only scheduler scope. Priority 2 was
 resolved on 2026-12-12: the owner judged the documented manual GPU-host
-protocol adequate, so no CI GPU gate is added. Execution continues with
-**G1**, then the Priority 4 sequencing (G2 → G3a → G4 → G6 → G5 → G3b →
-G3c); Priority 3 stays optional. Cross-request prefill and continuous slot
+protocol adequate, so no CI GPU gate is added. G3a and G3b are complete;
+G3c offload is in progress. Priority 3 stays optional. Cross-request
+prefill and continuous slot
 eviction remain outside the Priority 1 scheduler scope. See the
 [contributor guide](AGENTS.md) for project constraints. **Priority 4 —
 upstream gap closure** was adopted on 2026-12-11 with its decisions D1–D4
@@ -903,15 +903,58 @@ A/B does not establish a general speedup; keep the tail opt-in until its
 G5c default-policy review. Logs:
 `C:\Users\fakez\exllama-ab\src-tree\g3a-mtp-tail-ab`.
 
-- G3b: paged KV for slot reuse and between-token eviction, extending the
+- G3b (complete within the single-resident replay scope): paged KV for slot reuse
+  and between-token eviction, extending the
   "continuous slot eviction" Priority 1 excluded. Largest blast radius here:
   engine state, snapshot/restore, decode-batching lanes and MTP rollback all
-  touch KV addressing.
-- G3c: RAM/SSD KV offload tiers, un-deferred 2026-12-11 and dependent on
-  G3b's paging. Mirrors upstream's `CPUPageCache`/`DiskPageCache`:
+  touch KV addressing. First slice (`src/kv_pages.rs`): model-free allocator
+  and per-request block tables using upstream's 256-row pages. Reservations
+  are atomic on exhaustion; rewinds return whole suffix pages while keeping
+  the partial page. `--kv-cache-pages` opts into a fixed shared
+  CUDA arena for FP16 or packed KV. Both use the same logical row spans,
+  staged attention, and independent snapshots (packed snapshots copy the
+  original words and scales). Unused pages return to the pool on reset or
+  rollback; if all pages are owned, mandatory forwards fail before writing.
+  Native RTX 5060 Ti serial `cuda_`: **33 passed / 5 ignored**. Synthetic
+  FP16 and packed fixtures matched contiguous logits across interleaved
+  page boundaries, ragged decode and snapshot restore. The MTP fixture
+  verified a rejected suffix returns its page, an exhausted append leaves
+  logits and position unchanged, and continuation matches after reuse.
+  `--kv-evict-quantum` opts into FIFO, one-resident replay eviction
+  with up to 32 admitted requests. On a contested token boundary, a request
+  releases its model slot and KV pages; it re-creates KV and recurrent
+  state before it resumes, without sampling or emitting the prefix again.
+  This mode trades throughput for memory: target decode is singleton and
+  MTP verification is eager so replay uses the same operation shapes.
+  Requests using existing shared or image prefill snapshots restore those
+  instead of re-running prompt preparation. Default scheduling is unchanged;
+  paged requests return their arena rows when their lease ends.
+
+**G3b replay acceptance:** Native Windows RTX 5060 Ti serial `cuda_` suite:
+**34 passed / 5 ignored**. With an eight-page arena, the synthetic packed
+`4:6` KV + eager MTP test ran 20 concurrent requests with 2,033-token prompts,
+40 between-token evictions, and bit-exact token IDs and logprobs versus
+uncontended execution. On the same device, the `qwen3.5_08` packed real
+checkpoint HTTP smoke (no MTP, `4:6`, one 2,048-token arena, quantum 1) served
+20 concurrent 1,842-token prompts and three generated tokens per request,
+performed 40 evictions, and matched uncontended outputs and logprobs. Raw
+logs: `C:\Users\fakez\exllama-ab\src-tree\g3b-replay-smoke`. This validates
+concurrent serving and reclamation, not a throughput gain or a multi-resident
+batch scheduler.
+
+- G3c: RAM/SSD KV offload tiers, dependent on G3b's paging. The RAM
+  implementation stores one lossless pinned image per parked request.
+  It charges the shared cap before pinning and falls back to replay when
+  the budget is exhausted. It copies raw FP16 or packed KV segments and
+  the recurrent state, convolution cursors, logits and MTP hidden state
+  directly, synchronizing once per push or restore. On the RTX 5060 Ti,
+  native serial CUDA passed **35 tests / 5 ignored**: the synthetic eager
+  MTP fixture preserved bit-exact selected and top logprobs over 40 pinned
+  restores and again over 40 forced replay fallbacks. SSD persistence is
+  still open. Reference: upstream's `CPUPageCache`/`DiskPageCache`:
   `--kv-offload-ram <MiB>` keeps evicted pages in pinned host memory with
   stream-ordered push/restore on the server's explicit stream, so a restore
-  replaces a re-prefill with one H2D copy per layer tensor; `--kv-offload-disk
+  replaces re-prefill with H2D copies of the saved segments; `--kv-offload-disk
   <dir>:<budgetGiB>` adds a persistent tier with upstream's fingerprint
   discipline — model identity, cache layer, `--kv-cache-quant` level and a
   format version — so stale pages can never be restored after a
@@ -921,10 +964,23 @@ G5c default-policy review. Logs:
   fingerprint discipline (mirroring upstream's `EXL3RCS1` state records);
   in-memory rewind stays owned by the MTP rollback.
 
+**G3c RAM A/B:** Native Windows RTX 5060 Ti, packed `qwen3.5_08`, `4:6` KV,
+context 2048, eight pages, one resident, quantum 1, no MTP. Two serial
+reference requests per arm, followed by 20 concurrent requests with
+1,842 prompt tokens and three generated tokens each. Both arms had 40
+evictions and identical response-file SHA-256 (including logprobs).
+Replay median rebuild **1,992.854 ms**; under `--kv-offload-ram 1024`, all
+40 restored from RAM, with median copy-out **7.786 ms** and median restore
+**2.570 ms**. Observed concurrent wall time was **119.95 → 40.50 s** for
+this forced-eviction workload, one fresh process per arm in fixed order.
+This is not a general throughput or peak-memory benchmark. Raw logs are
+under `C:\Users\fakez\exllama-ab\src-tree\g3c-replay-control` and
+`g3c-pinned-ram`. SSD restart and fingerprint acceptance remain open.
+
 *Acceptance:* G3a met: `--kv-cache-quant` validates independent 2–8-bit K/V
 widths and the tables report measured VRAM savings, fixed-budget context
-extension and greedy drift. G3b must preserve output parity under paging and
-serve more than 16 concurrent long-context requests with eviction; G3c restores an
+extension and greedy drift. G3b met: paged parity and more than 16
+concurrent long-context requests with eviction are verified above. G3c restores an
 evicted page from RAM faster than re-prefilling it on a fixture prompt,
 survives a restart from the disk tier with fingerprint invalidation tested,
 round-trips a persisted recurrent state to an identical decode continuation,

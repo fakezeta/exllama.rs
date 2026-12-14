@@ -22,6 +22,10 @@ mod gpu;
 mod http;
 mod json;
 mod kv_cache_quant;
+#[cfg(any(test, feature = "gpu-cuda"))]
+mod kv_pages;
+mod kv_ram;
+mod kv_replay;
 mod model;
 mod params;
 #[cfg(any(not(feature = "hf-tokenizer"), test))]
@@ -37,6 +41,7 @@ mod vision;
 
 use std::env;
 use std::net::{TcpListener, ToSocketAddrs};
+use std::num::NonZeroUsize;
 use std::process::ExitCode;
 
 use api::{handle_chat, handle_completions};
@@ -62,6 +67,9 @@ struct Cli {
     /// (use the on-disk EXL3 trellis verbatim).
     gpu_weight_mode: GpuWeightMode,
     kv_cache_quant: kv_cache_quant::Mode,
+    kv_cache_pages: Option<NonZeroUsize>,
+    kv_evict_quantum: Option<NonZeroUsize>,
+    kv_offload_ram_bytes: Option<usize>,
     /// Compute backend: "auto" (best available), "blas", "gpu", "scalar".
     compute: String,
     /// Number of decoding instances sharing the loaded weights.
@@ -99,6 +107,9 @@ fn print_usage() {
                --weight-mode <MODE>  f32 (fast, default) | f16 | packed (lowest RAM, slow)\n\
                --gpu-weight-mode <M> packed (CUDA default) | f16 (other GPU default)\n\
                --kv-cache-quant <M>  fp16 (default) | K[:V] (2..=8, CUDA only)\n\
+               --kv-cache-pages <N>  Shared CUDA KV pool of N 256-token pages (opt-in)\n\
+               --kv-evict-quantum <N>  Yield every N decode tokens under contention (requires paging)\n\
+               --kv-offload-ram <MiB>  Bound pinned RAM for paused requests (requires eviction)\n\
                --compute <BACKEND>   auto (best, default) | blas | gpu | scalar\n\
                --instances <N>       Concurrent decoding instances (default 1)\n\
                --decode-batch-size <N>  Maximum requests per decode batch (1..=64, default 8)\n\
@@ -127,6 +138,9 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         weight_mode: "f32".into(),
         gpu_weight_mode: GpuWeightMode::Default,
         kv_cache_quant: kv_cache_quant::Mode::default(),
+        kv_cache_pages: None,
+        kv_evict_quantum: None,
+        kv_offload_ram_bytes: None,
         compute: "auto".into(),
         instances: 1,
         decode_batch_size: engine::DEFAULT_DECODE_BATCH_SIZE,
@@ -190,6 +204,29 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                 };
             }
             "--kv-cache-quant" => cli.kv_cache_quant = value()?.parse()?,
+            "--kv-cache-pages" => {
+                cli.kv_cache_pages = Some(
+                    value()?
+                        .parse()
+                        .map_err(|_| "--kv-cache-pages must be a positive page count")?,
+                )
+            }
+            "--kv-evict-quantum" => {
+                cli.kv_evict_quantum = Some(
+                    value()?
+                        .parse()
+                        .map_err(|_| "--kv-evict-quantum must be a positive token count")?,
+                )
+            }
+            "--kv-offload-ram" => {
+                cli.kv_offload_ram_bytes = Some(
+                    value()?
+                        .parse::<NonZeroUsize>()
+                        .ok()
+                        .and_then(|mib| mib.get().checked_mul(1024 * 1024))
+                        .ok_or("--kv-offload-ram must be a positive, representable MiB budget")?,
+                );
+            }
             "--compute" => {
                 cli.compute = value()?;
                 if !matches!(cli.compute.as_str(), "auto" | "blas" | "gpu" | "scalar") {
@@ -243,6 +280,12 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     }
     if cli.instances == 0 || cli.instances > MAX_INSTANCES {
         return Err(format!("--instances must be in 1..={}", MAX_INSTANCES));
+    }
+    if cli.kv_evict_quantum.is_some() && cli.kv_cache_pages.is_none() {
+        return Err("--kv-evict-quantum requires --kv-cache-pages".into());
+    }
+    if cli.kv_offload_ram_bytes.is_some() && cli.kv_evict_quantum.is_none() {
+        return Err("--kv-offload-ram requires --kv-evict-quantum and --kv-cache-pages".into());
     }
     Ok(cli)
 }
@@ -300,6 +343,7 @@ fn main() -> ExitCode {
         &cli.weight_mode,
         cli.gpu_weight_mode,
         cli.kv_cache_quant,
+        cli.kv_cache_pages.map(NonZeroUsize::get),
         cli.mtp.then_some(cli.draft_tokens),
         cli.vision,
     ) {
@@ -352,6 +396,20 @@ fn main() -> ExitCode {
         cli.instances,
     );
     engine.set_prefill_batch_size(cli.prefill_batch_size);
+    if let Some(quantum) = cli.kv_evict_quantum {
+        if let Err(e) = engine.enable_kv_replay(quantum) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+        eprintln!("[init] paged KV replay eviction enabled (up to {quantum} tokens per turn when contended)");
+    }
+    if let Some(bytes) = cli.kv_offload_ram_bytes {
+        engine.set_kv_offload_ram(bytes);
+        eprintln!(
+            "[init] pinned KV offload limit: {} MiB",
+            bytes / (1024 * 1024)
+        );
+    }
     eprintln!("[init] prefill batch size: {}", cli.prefill_batch_size);
     if cli.instances > 1 {
         // G1.4 gate: batched decode is a measured win only on GPU backends
@@ -513,6 +571,68 @@ mod tests {
         assert!(parse_cli(&args(&["-c", "0"])).is_err());
         assert!(parse_cli(&args(&["--threads", "0"])).is_err());
         assert!(parse_cli(&args(&["--max-tokens", "0"])).is_err());
+    }
+
+    #[test]
+    fn cli_paging_requires_a_pool_for_eviction() {
+        let cli = parse_cli(&args(&[
+            "--kv-cache-pages",
+            "32",
+            "--kv-evict-quantum",
+            "16",
+        ]))
+        .unwrap();
+        assert_eq!(cli.kv_cache_pages.unwrap().get(), 32);
+        assert_eq!(cli.kv_evict_quantum.unwrap().get(), 16);
+        let paged = parse_cli(&args(&["--kv-cache-pages", "64"])).unwrap();
+        assert_eq!(paged.kv_cache_pages.unwrap().get(), 64);
+        assert!(paged.kv_evict_quantum.is_none());
+        assert!(parse_cli(&args(&["--kv-evict-quantum", "16"]))
+            .err()
+            .unwrap()
+            .contains("requires --kv-cache-pages"));
+
+        for flag in ["--kv-cache-pages", "--kv-evict-quantum"] {
+            for invalid in ["0", "-1", "abc"] {
+                assert!(parse_cli(&args(&["--kv-cache-pages", "32", flag, invalid])).is_err());
+            }
+            assert!(parse_cli(&args(&["--kv-cache-pages", "32", flag])).is_err());
+        }
+        let default = parse_cli(&args(&[])).unwrap();
+        assert_eq!(
+            (default.kv_cache_pages, default.kv_evict_quantum),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn cli_ram_offload_needs_replay_and_checks_mib_budget() {
+        let cli = parse_cli(&args(&[
+            "--kv-cache-pages",
+            "16",
+            "--kv-evict-quantum",
+            "8",
+            "--kv-offload-ram",
+            "64",
+        ]))
+        .unwrap();
+        assert_eq!(cli.kv_offload_ram_bytes, Some(64 * 1024 * 1024));
+        assert!(parse_cli(&args(&["--kv-cache-pages", "16", "--kv-offload-ram", "64"])).is_err());
+        for invalid in ["0", "-1", &usize::MAX.to_string()] {
+            assert!(parse_cli(&args(&[
+                "--kv-cache-pages",
+                "16",
+                "--kv-evict-quantum",
+                "8",
+                "--kv-offload-ram",
+                invalid
+            ]))
+            .is_err());
+        }
+        assert!(parse_cli(&args(&[]))
+            .unwrap()
+            .kv_offload_ram_bytes
+            .is_none());
     }
 
     #[test]

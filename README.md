@@ -214,6 +214,9 @@ Run `--help` for the binary's option list. `--tokenizer` defaults to
     --weight-mode <MODE>  f32 (fast, default) | f16 | packed (lowest RAM, slow; CPU only)
     --gpu-weight-mode <M> packed (CUDA default) | f16 (other GPU default)
     --kv-cache-quant <M>  fp16 (default) | K[:V] (2..=8, CUDA only)
+    --kv-cache-pages <N>  Shared CUDA KV pool of N 256-token pages (opt-in)
+    --kv-evict-quantum <N>  Decode tokens per turn under contention (requires paging)
+    --kv-offload-ram <MiB>  Pinned host RAM cap for paused requests (requires eviction)
     --compute <BACKEND>   auto (best, default) | blas | gpu | scalar
     --instances <N>       Concurrent decoding instances sharing weights (default 1)
     --vision <cpu|gpu>    Enable the vision tower (off by default)
@@ -257,6 +260,29 @@ Expect possible output drift from FP16. Each instance stages the used KV
 prefix into one reusable FP16 pair for the current layer, so the packed
 allocation savings are not the same as peak VRAM savings. See the
 [G3a VRAM, context, and output-drift measurements](IMPROVEMENT_PLAN.md#g3--kv-cache-economics-l).
+
+**Experimental CUDA KV paging:** Set `--kv-cache-pages <N>` to allocate
+256-token pages shared by all instances of the loaded decoder.
+The pool must cover at least one full configured context. FP16 and
+quantized KV both work with paging; the existing attention kernels still
+use a staged FP16 prefix. Decode and MTP target-layer graphs and indexed
+verification writes stay off with paging. Also set
+`--kv-evict-quantum <tokens>` to opt into between-token eviction:
+when another request is waiting, the resident request yields after that
+many decode steps. The server frees its pages and rebuilds its state on
+resume, without resampling or resending tokens. This uses one resident
+request at a time (up to 32 admitted), disables cross-request decode
+batching and keeps MTP on eager verification. See
+[replay eviction](docs/decode-batching.md#replay-eviction-for-cuda-paged-kv)
+for the tradeoffs. Without the eviction flag, paging can return an
+exhaustion error. Without `--kv-cache-pages`, the per-instance cache is
+unchanged.
+
+Add `--kv-offload-ram <MiB>` to keep paused requests in pinned RAM rather
+than replaying their tokens on resume. It requires both paging and replay
+eviction flags. The cap applies to pinned images of KV, recurrent state,
+and logits, not total process RAM. If an image cannot fit, that request
+replays as before. SSD persistence is not available yet.
 
 ## Opt-in flags and overrides
 

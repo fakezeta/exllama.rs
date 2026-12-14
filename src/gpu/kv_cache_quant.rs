@@ -52,7 +52,7 @@ impl PackedRows {
 
     /// Write a contiguous FP16 `(rows, width)` span at `start`. Logical cache
     /// length is caller-owned (discarding an MTP suffix need not clear bytes).
-    pub(super) fn write(&mut self, start: usize, input: &Tensor) -> Result<()> {
+    pub(super) fn write(&self, start: usize, input: &Tensor) -> Result<()> {
         let rows = input.dim(0)?;
         let op = self.span(start, rows, input, Direction::Write)?;
         self.data.inplace_op2(input, &op)
@@ -60,26 +60,36 @@ impl PackedRows {
 
     /// Decode exactly `rows` cache rows into the start of caller-owned FP16
     /// scratch. Return a view valid until the caller next writes the scratch.
-    pub(super) fn stage(&self, start: usize, rows: usize, scratch: &mut Tensor) -> Result<Tensor> {
+    pub(super) fn stage(&self, start: usize, rows: usize, scratch: &Tensor) -> Result<Tensor> {
         let op = self.span(start, rows, scratch, Direction::Stage)?;
         let dst = scratch.narrow(0, 0, rows)?;
         dst.inplace_op2(&self.data, &op)?;
         Ok(dst)
     }
 
-    fn prefix_views(&self, rows: usize) -> Result<(Tensor, Tensor)> {
-        if rows > self.capacity {
+    pub(super) fn snapshot_views(&self, start: usize, rows: usize) -> Result<(Tensor, Tensor)> {
+        if start > self.capacity || rows > self.capacity - start {
             candle_core::bail!("packed KV snapshot exceeds capacity");
+        }
+        let first = start * (self.width / GROUP);
+        if !first.is_multiple_of(2) {
+            candle_core::bail!("packed KV snapshot must start on a scale-word boundary");
         }
         let groups = rows * (self.width / GROUP);
         Ok((
-            self.data.narrow(0, 0, groups * self.bits as usize)?,
-            self.data.narrow(0, self.scale_base, groups.div_ceil(2))?,
+            self.data
+                .narrow(0, first * self.bits as usize, groups * self.bits as usize)?,
+            self.data
+                .narrow(0, self.scale_base + first / 2, groups.div_ceil(2))?,
         ))
     }
 
     pub(super) fn snapshot(&self, rows: usize) -> Result<PackedPrefix> {
-        let (words, scales) = self.prefix_views(rows)?;
+        self.snapshot_at(0, rows)
+    }
+
+    pub(super) fn snapshot_at(&self, start: usize, rows: usize) -> Result<PackedPrefix> {
+        let (words, scales) = self.snapshot_views(start, rows)?;
         Ok(PackedPrefix {
             bits: self.bits,
             width: self.width,
@@ -88,8 +98,17 @@ impl PackedRows {
         })
     }
 
-    pub(super) fn restore(&mut self, rows: usize, prefix: &PackedPrefix) -> Result<()> {
-        let (words, scales) = self.prefix_views(rows)?;
+    pub(super) fn restore(&self, rows: usize, prefix: &PackedPrefix) -> Result<()> {
+        self.restore_at(0, rows, prefix)
+    }
+
+    pub(super) fn restore_at(
+        &self,
+        start: usize,
+        rows: usize,
+        prefix: &PackedPrefix,
+    ) -> Result<()> {
+        let (words, scales) = self.snapshot_views(start, rows)?;
         if prefix.bits != self.bits
             || prefix.width != self.width
             || prefix.words.shape() != words.shape()
@@ -140,19 +159,23 @@ impl PackedRows {
 pub(super) struct Staging(Option<(Tensor, Tensor)>);
 
 impl Staging {
-    fn growth_rows(&self, cache: &PackedRows, rows: usize) -> Option<usize> {
+    fn growth_rows(&self, capacity: usize, rows: usize) -> Option<usize> {
         self.0
             .as_ref()
             .is_none_or(|(buf, _)| buf.dims()[0] < rows)
-            .then(|| rows.next_power_of_two().min(cache.capacity))
+            .then(|| rows.next_power_of_two().min(capacity))
     }
 
     /// Charge the full replacement pair; its predecessor may not be returned
     /// to the driver in time to satisfy this allocation.
     pub(super) fn growth_bytes(&self, cache: &PackedRows, rows: usize) -> u64 {
-        self.growth_rows(cache, rows).map_or(0, |capacity| {
+        self.growth_bytes_for(cache.capacity, cache.width, rows)
+    }
+
+    pub(super) fn growth_bytes_for(&self, capacity: usize, width: usize, rows: usize) -> u64 {
+        self.growth_rows(capacity, rows).map_or(0, |capacity| {
             (capacity as u64)
-                .saturating_mul(cache.width as u64)
+                .saturating_mul(width as u64)
                 .saturating_mul(4)
         })
     }
@@ -163,15 +186,25 @@ impl Staging {
         v: &PackedRows,
         rows: usize,
     ) -> Result<(Tensor, Tensor)> {
-        if let Some(capacity) = self.growth_rows(k, rows) {
-            let zeros = || Tensor::zeros((capacity, k.width), DType::F16, k.data.device());
+        let (kc, vc) = self.buffers(k.data.device(), k.capacity, k.width, rows)?;
+        Ok((k.stage(0, rows, kc)?, v.stage(0, rows, vc)?))
+    }
+
+    pub(super) fn buffers(
+        &mut self,
+        device: &Device,
+        capacity: usize,
+        width: usize,
+        rows: usize,
+    ) -> Result<&(Tensor, Tensor)> {
+        if let Some(capacity) = self.growth_rows(capacity, rows) {
+            let zeros = || Tensor::zeros((capacity, width), DType::F16, device);
             // Old scratch is not part of any cache snapshot. Release it
             // before growing rather than allocating two pairs at once.
             self.0 = None;
             self.0 = Some((zeros()?, zeros()?));
         }
-        let (kc, vc) = self.0.as_mut().unwrap();
-        Ok((k.stage(0, rows, kc)?, v.stage(0, rows, vc)?))
+        Ok(self.0.as_ref().unwrap())
     }
 }
 
@@ -182,7 +215,7 @@ pub(super) struct PackedPrefix {
     scales: Tensor,
 }
 
-struct CopyWords;
+pub(super) struct CopyWords;
 
 impl InplaceOp2 for CopyWords {
     fn name(&self) -> &'static str {
@@ -287,7 +320,7 @@ mod tests {
         values[5 * GROUP..6 * GROUP].copy_from_slice(&input.map(f16::from_bits));
         let source = Tensor::from_vec(values, (6, GROUP), &device)?;
         for (bits, expected_scale, expected_words, expected_output) in cases {
-            let mut store = PackedRows::new(&device, 7, GROUP, bits)?;
+            let store = PackedRows::new(&device, 7, GROUP, bits)?;
             // Five groups so both launches cross a block boundary. The first
             // and last written groups contain data, with zeros between them.
             store.write(1, &source.narrow(0, 1, 5)?)?;
@@ -302,8 +335,8 @@ mod tests {
             assert_eq!(raw[store.scale_base + 2] >> 16, u32::from(expected_scale));
             assert_eq!(raw[store.scale_base + 3], 0);
             let backing = Tensor::full(f16::ONE, (8, GROUP), &device)?;
-            let mut scratch = backing.narrow(0, 1, 6)?;
-            let staged = store.stage(1, 5, &mut scratch)?.to_vec2::<f16>()?;
+            let scratch = backing.narrow(0, 1, 6)?;
+            let staged = store.stage(1, 5, &scratch)?.to_vec2::<f16>()?;
             for i in [0, 4] {
                 assert_eq!(
                     staged[i].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
@@ -320,7 +353,7 @@ mod tests {
                 vec![vec![f16::ONE; GROUP]; 2]
             );
             assert!(store.write(4, &source).is_err());
-            assert!(store.stage(6, 2, &mut scratch).is_err());
+            assert!(store.stage(6, 2, &scratch).is_err());
         }
         Ok(())
     }

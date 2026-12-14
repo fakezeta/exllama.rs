@@ -28,6 +28,10 @@ mod fla;
 mod fla_aot_probe;
 #[cfg(feature = "gpu-cuda")]
 mod kv_cache_quant;
+#[cfg(feature = "gpu-cuda")]
+mod kv_pages;
+#[cfg(feature = "gpu-cuda")]
+mod kv_ram;
 mod topk;
 
 trait CandleExt<T> {
@@ -838,6 +842,8 @@ pub(crate) struct GpuState {
     quantized_full: Vec<(kv_cache_quant::PackedRows, kv_cache_quant::PackedRows)>,
     #[cfg(feature = "gpu-cuda")]
     kv_staging: kv_cache_quant::Staging,
+    #[cfg(feature = "gpu-cuda")]
+    paged: Option<kv_pages::PagedKv>,
     /// conv (hist, conv_dim) and recurrent state (nvh, kd, vd), fp32.
     linear: Vec<(Tensor, usize, Tensor)>,
     /// Logits from the most recent forward, kept on device for sampling.
@@ -851,17 +857,52 @@ pub(crate) struct GpuSnapshot {
     full: Vec<(Tensor, Tensor)>,
     #[cfg(feature = "gpu-cuda")]
     quantized_full: Vec<(kv_cache_quant::PackedPrefix, kv_cache_quant::PackedPrefix)>,
+    #[cfg(feature = "gpu-cuda")]
+    paged: Option<kv_pages::Snapshot>,
     linear: Vec<(Tensor, usize, Tensor)>,
     /// Post-prefill logits, so `n > 1` choices can sample without a host copy.
     logits: Option<Tensor>,
     mtp_hidden: Option<Tensor>,
 }
 
+#[cfg(feature = "gpu-cuda")]
+pub(crate) struct RamSnapshot {
+    position: usize,
+    conv_positions: Vec<usize>,
+    logits: Option<(candle_core::Shape, DType)>,
+    mtp_hidden: Option<(candle_core::Shape, DType)>,
+    image: kv_ram::Image,
+}
+
 impl GpuState {
-    fn new(w: &GpuWeights, mode: KvCacheMode) -> Result<Self, String> {
+    #[cfg(feature = "gpu-cuda")]
+    fn ram_views(&self, len: usize) -> Result<Vec<Tensor>, String> {
+        let paged = self.paged.as_ref().ok_or("pinned KV requires paging")?;
+        let mut views = paged.ram_views(len)?;
+        for (conv, _, recurrent) in &self.linear {
+            // Some models have a length-one convolution kernel (no ring).
+            views.extend(
+                [conv, recurrent]
+                    .into_iter()
+                    .filter(|t| t.elem_count() != 0)
+                    .cloned(),
+            );
+        }
+        Ok(views)
+    }
+
+    fn new(
+        w: &GpuWeights,
+        mode: KvCacheMode,
+        #[cfg(feature = "gpu-cuda")] paged: Option<kv_pages::PagedKv>,
+    ) -> Result<Self, String> {
         let cfg = &w.cfg;
         let kv = cfg.num_key_value_heads * cfg.head_dim;
-        if cfg.context_size > 8192 {
+        #[cfg(feature = "gpu-cuda")]
+        let uses_pages = paged.is_some();
+        #[cfg(not(feature = "gpu-cuda"))]
+        let uses_pages = false;
+        if cfg.context_size > 8192 && !uses_pages {
             // KV caches are allocated for the full context up front; at very
             // large values this is the dominant VRAM cost and a likely OOM.
             let nfull = (0..cfg.num_layers).filter(|&i| w.is_full(i)).count();
@@ -885,6 +926,9 @@ impl GpuState {
         let mut linear = Vec::new();
         for i in 0..cfg.num_layers {
             if w.is_full(i) {
+                if uses_pages {
+                    continue;
+                }
                 #[cfg(feature = "gpu-cuda")]
                 if let KvCacheMode::Quantized { k, v } = mode {
                     quantized_full.push(Self::new_packed_kv(w, k, v)?);
@@ -923,6 +967,8 @@ impl GpuState {
             quantized_full,
             #[cfg(feature = "gpu-cuda")]
             kv_staging: kv_cache_quant::Staging::default(),
+            #[cfg(feature = "gpu-cuda")]
+            paged,
             linear,
             logits: None,
             mtp_hidden: None,
@@ -942,7 +988,37 @@ impl GpuState {
         Ok((packed(k)?, packed(v)?))
     }
 
+    fn is_paged(&self) -> bool {
+        #[cfg(feature = "gpu-cuda")]
+        {
+            self.paged.is_some()
+        }
+        #[cfg(not(feature = "gpu-cuda"))]
+        {
+            false
+        }
+    }
+
+    fn reserve_kv(&mut self, _end: usize) -> Result<(), String> {
+        #[cfg(feature = "gpu-cuda")]
+        if let Some(paged) = &mut self.paged {
+            paged.reserve(_end).map_err(kv_pages::page_error)?;
+        }
+        Ok(())
+    }
+
+    fn trim_kv(&mut self) {
+        #[cfg(feature = "gpu-cuda")]
+        if let Some(paged) = &mut self.paged {
+            paged.truncate(self.position);
+        }
+    }
+
     fn full_layer_count(&self) -> usize {
+        #[cfg(feature = "gpu-cuda")]
+        if let Some(paged) = &self.paged {
+            return paged.layer_count();
+        }
         let count = self.full.len();
         #[cfg(feature = "gpu-cuda")]
         let count = count + self.quantized_full.len();
@@ -950,6 +1026,10 @@ impl GpuState {
     }
 
     fn attention_kv(&mut self, layer: usize, len: usize) -> Result<(Tensor, Tensor), String> {
+        #[cfg(feature = "gpu-cuda")]
+        if let Some(paged) = &self.paged {
+            return paged.stage(layer, len, &mut self.kv_staging);
+        }
         #[cfg(feature = "gpu-cuda")]
         if let Some((k, v)) = self.quantized_full.get(layer) {
             return self.kv_staging.stage(k, v, len).ce();
@@ -978,6 +1058,8 @@ impl GpuState {
                 .iter()
                 .map(|(k, v)| Ok((k.snapshot(used).ce()?, v.snapshot(used).ce()?)))
                 .collect::<Result<Vec<_>, String>>()?,
+            #[cfg(feature = "gpu-cuda")]
+            paged: self.paged.as_ref().map(|p| p.snapshot(used)).transpose()?,
             linear: self
                 .linear
                 .iter()
@@ -994,6 +1076,11 @@ impl GpuState {
         }
         #[cfg(feature = "gpu-cuda")]
         {
+            match (&mut self.paged, &snap.paged) {
+                (Some(paged), Some(saved)) => paged.restore(snap.position, saved)?,
+                (None, None) => (),
+                _ => return Err("incompatible GPU KV paging snapshot".into()),
+            }
             if self.quantized_full.len() != snap.quantized_full.len() {
                 return Err("incompatible quantized GPU KV snapshot".into());
             }
@@ -1320,6 +1407,30 @@ impl GpuRunner {
         weights: Arc<GpuWeights>,
         kv_cache_mode: KvCacheMode,
     ) -> Result<Self, String> {
+        Self::new_inner(
+            weights,
+            kv_cache_mode,
+            #[cfg(feature = "gpu-cuda")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    pub(crate) fn new_with_pages(
+        weights: Arc<GpuWeights>,
+        mode: KvCacheMode,
+        pages: usize,
+        draft_layers: usize,
+    ) -> Result<Self, String> {
+        let paged = kv_pages::PagedKv::new(&weights, mode, pages, draft_layers)?;
+        Self::new_inner(weights, mode, Some(paged))
+    }
+
+    fn new_inner(
+        weights: Arc<GpuWeights>,
+        kv_cache_mode: KvCacheMode,
+        #[cfg(feature = "gpu-cuda")] paged: Option<kv_pages::PagedKv>,
+    ) -> Result<Self, String> {
         let quantized = kv_cache_mode != KvCacheMode::Fp16;
         if quantized {
             #[cfg(not(feature = "gpu-cuda"))]
@@ -1345,7 +1456,12 @@ impl GpuRunner {
                 }
             }
         }
-        let state = GpuState::new(&weights, kv_cache_mode)?;
+        let state = GpuState::new(
+            &weights,
+            kv_cache_mode,
+            #[cfg(feature = "gpu-cuda")]
+            paged,
+        )?;
         let packed = !weights.all_dense();
         let (activation_dtype, _graph_decode) = if weights.device.is_cuda() {
             let flag = |name: &str| std::env::var_os(name).map(|value| value == "1");
@@ -1383,8 +1499,10 @@ impl GpuRunner {
             ),
         );
         #[cfg(feature = "gpu-cuda")]
-        if _graph_decode && quantized {
-            eprintln!("[gpu] quantized KV uses eager decode; CUDA graph replay disabled");
+        let _graph_eligible = !quantized && !state.is_paged();
+        #[cfg(feature = "gpu-cuda")]
+        if _graph_decode && !_graph_eligible {
+            eprintln!("[gpu] quantized or paged KV uses eager decode; CUDA graph replay disabled");
         }
         let runner = Self {
             weights,
@@ -1411,7 +1529,7 @@ impl GpuRunner {
             mtp_profile: None,
             visual_prompt: None,
             #[cfg(feature = "gpu-cuda")]
-            graph_decode: _graph_decode && !quantized,
+            graph_decode: _graph_decode && _graph_eligible,
             #[cfg(feature = "gpu-cuda")]
             graphs: None,
             #[cfg(feature = "gpu-cuda")]
@@ -1436,7 +1554,16 @@ impl GpuRunner {
     }
 
     pub(crate) fn spawn(&self) -> Result<Self, String> {
-        let mut runner = Self::new_with_kv(Arc::clone(&self.weights), self.kv_cache_mode)?;
+        let mut runner = Self::new_inner(
+            Arc::clone(&self.weights),
+            self.kv_cache_mode,
+            #[cfg(feature = "gpu-cuda")]
+            self.state
+                .paged
+                .as_ref()
+                .map(kv_pages::PagedKv::spawn)
+                .transpose()?,
+        )?;
         runner.batched_verify = self.batched_verify;
         #[cfg(feature = "gpu-cuda")]
         {
@@ -1458,6 +1585,35 @@ impl GpuRunner {
         self.packed_verify = false;
     }
 
+    #[cfg(feature = "gpu-cuda")]
+    pub(crate) fn enable_kv_replay(&mut self) -> bool {
+        if !self.state.is_paged() {
+            return false;
+        }
+        // Replay reproduces the original operation shapes: prompt chunks,
+        // then individual committed target steps (with eager draft commits).
+        self.batched_verify = false;
+        self.packed_verify = false;
+        true
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    pub(crate) fn release_paged_kv(&mut self) -> bool {
+        if !self.state.is_paged() {
+            return false;
+        }
+        self.verification = None;
+        self.state.position = 0;
+        self.state.trim_kv();
+        self.state.logits = None;
+        self.state.mtp_hidden = None;
+        self.state.kv_staging = kv_cache_quant::Staging::default();
+        self.visual_prompt = None;
+        // Recurrent/conv tensors are reset or restored before the slot's
+        // next forward; no queued device work is reordered by this release.
+        true
+    }
+
     pub(crate) fn reset(&mut self) -> Result<(), String> {
         self.verification = None;
         #[cfg(feature = "gpu-cuda")]
@@ -1468,10 +1624,11 @@ impl GpuRunner {
         }
         self.mtp_profile = None;
         #[cfg(feature = "gpu-cuda")]
-        if self.kv_cache_mode != KvCacheMode::Fp16 {
-            // Old packed rows are invisible once the logical position is
+        if self.kv_cache_mode != KvCacheMode::Fp16 || self.state.is_paged() {
+            // Old rows are invisible once the logical position is
             // reset, and every new row is overwritten before attention reads it.
             self.state.position = 0;
+            self.state.trim_kv();
             self.state.logits = None;
             self.state.mtp_hidden = None;
             self.state.kv_staging = kv_cache_quant::Staging::default();
@@ -1483,7 +1640,12 @@ impl GpuRunner {
             self.visual_prompt = None;
             return Ok(());
         }
-        self.state = GpuState::new(&self.weights, self.kv_cache_mode)?;
+        self.state = GpuState::new(
+            &self.weights,
+            self.kv_cache_mode,
+            #[cfg(feature = "gpu-cuda")]
+            None,
+        )?;
         self.allocate_mtp_cache(self.mtp_layers)?;
         self.visual_prompt = None;
         // State tensors are freshly allocated; captured graphs hold stale pointers.
@@ -1520,6 +1682,14 @@ impl GpuRunner {
     }
 
     fn allocate_mtp_cache(&mut self, layers: usize) -> Result<(), String> {
+        #[cfg(feature = "gpu-cuda")]
+        if let Some(paged) = &self.state.paged {
+            return if paged.draft_layers() == layers {
+                Ok(())
+            } else {
+                Err("paged KV arena has the wrong number of MTP layers".into())
+            };
+        }
         let w = &self.weights;
         #[cfg(feature = "gpu-cuda")]
         if let KvCacheMode::Quantized { k, v } = self.kv_cache_mode {
@@ -1662,8 +1832,12 @@ impl GpuRunner {
             .draft_tokens
             .min(remaining)
             .min(self.weights.cfg.context_size.saturating_sub(start));
-        if self.batched_verification_enabled() {
+        let batched = self.batched_verification_enabled();
+        if batched {
             count = count.min(self.verification_limit());
+            if self.state.is_paged() {
+                count = count.min(self.weights.cfg.context_size.saturating_sub(start + 1));
+            }
         }
         #[cfg(feature = "gpu-cuda")]
         if count != 0
@@ -1674,7 +1848,22 @@ impl GpuRunner {
             // Eager decode will still maintain the committed draft KV cache.
             return Ok(std::collections::VecDeque::new());
         }
-        let result = (|| {
+        #[cfg(feature = "gpu-cuda")]
+        if let Some(paged) = &mut self.state.paged {
+            // Draft K/V must retain its physical slots through verification.
+            // Include the additional target row before any speculative writes.
+            paged.truncate(start);
+            if count != 0 {
+                match paged.reserve(start + count + usize::from(batched)) {
+                    Ok(()) => (),
+                    Err(crate::kv_pages::PageError::Exhausted { .. }) => {
+                        return Ok(std::collections::VecDeque::new())
+                    }
+                    Err(e) => return Err(kv_pages::page_error(e)),
+                }
+            }
+        }
+        let result: Result<std::collections::VecDeque<u32>, String> = (|| {
             let mut proposals = std::collections::VecDeque::new();
             let mut previous = self.state.mtp_hidden.clone();
             for pos in start..start + count {
@@ -1704,6 +1893,11 @@ impl GpuRunner {
         // Tentative KV rows are overwritten by the target; the committed cursor
         // must not move, even if a device operation failed.
         self.state.position = start;
+        #[cfg(feature = "gpu-cuda")]
+        if let Some(paged) = &mut self.state.paged {
+            let written = result.as_ref().map_or(0, |p| p.len());
+            paged.truncate(start + written + usize::from(batched && written != 0));
+        }
         result
     }
 
@@ -1755,15 +1949,22 @@ impl GpuRunner {
         let linear_layers = self.state.linear.len();
         let kv_width = cfg.num_key_value_heads.saturating_mul(cfg.head_dim);
         let end = self.state.position.saturating_add(rows);
-        let ordinary_extent =
-            if self.kv_cache_mode == KvCacheMode::Fp16 && rows == 4 && indexed_verify_enabled() {
-                verification_attention_extent(end, cfg.context_size)
-            } else {
-                end
-            };
-        let staging_growth = self.state.quantized_full.first().map_or(0, |(k, _)| {
-            self.state.kv_staging.growth_bytes(k, ordinary_extent)
-        });
+        let ordinary_extent = if !self.state.is_paged()
+            && self.kv_cache_mode == KvCacheMode::Fp16
+            && rows == 4
+            && indexed_verify_enabled()
+        {
+            verification_attention_extent(end, cfg.context_size)
+        } else {
+            end
+        };
+        let staging_growth = if let Some(paged) = &self.state.paged {
+            paged.stage_growth_bytes(&self.state.kv_staging, ordinary_extent)
+        } else {
+            self.state.quantized_full.first().map_or(0, |(k, _)| {
+                self.state.kv_staging.growth_bytes(k, ordinary_extent)
+            })
+        };
         let needed = |extent| {
             packed_mtp_bytes(
                 recurrent_bytes,
@@ -1966,6 +2167,8 @@ impl GpuRunner {
         pending.consumed += 1;
         if pending.consumed < pending.ids.len() {
             self.verification = Some(pending);
+        } else {
+            self.state.trim_kv();
         }
         Ok(true)
     }
@@ -1995,11 +2198,67 @@ impl GpuRunner {
             }
             *state = committed;
         }
+        self.state.trim_kv();
         self.mtp_profile_end(MtpPhase::Rollback, time)
     }
 
     pub(crate) fn set_visual_prompt(&mut self, prompt: Option<Arc<crate::vision::Prompt>>) {
         self.visual_prompt = prompt;
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    pub(crate) fn offload_to_ram(
+        &self,
+        budget: &Arc<crate::kv_ram::Budget>,
+    ) -> Result<Option<RamSnapshot>, String> {
+        if self.verification.is_some() {
+            return Err("cannot offload an uncommitted MTP verification block".into());
+        }
+        let s = &self.state;
+        let mut views = s.ram_views(s.position)?;
+        views.extend(s.logits.iter().chain(&s.mtp_hidden).cloned());
+        let Some(image) = kv_ram::Image::capture(&self.weights.device, &views, budget).ce()? else {
+            return Ok(None);
+        };
+        let layout = |x: &Tensor| (x.shape().clone(), x.dtype());
+        Ok(Some(RamSnapshot {
+            position: s.position,
+            conv_positions: s.linear.iter().map(|(_, pos, _)| *pos).collect(),
+            logits: s.logits.as_ref().map(layout),
+            mtp_hidden: s.mtp_hidden.as_ref().map(layout),
+            image,
+        }))
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    pub(crate) fn restore_from_ram(&mut self, snapshot: &RamSnapshot) -> Result<(), String> {
+        let s = &mut self.state;
+        if snapshot.conv_positions.len() != s.linear.len()
+            || snapshot.position > self.weights.cfg.context_size
+        {
+            return Err("incompatible recurrent state in pinned KV image".into());
+        }
+        s.reserve_kv(snapshot.position)?;
+        let mut views = s.ram_views(snapshot.position)?;
+        let device = &self.weights.device;
+        let allocate = |spec: &Option<(candle_core::Shape, DType)>| {
+            spec.as_ref()
+                .map(|(shape, dtype)| Tensor::zeros(shape, *dtype, device).ce())
+                .transpose()
+        };
+        let logits = allocate(&snapshot.logits)?;
+        let mtp_hidden = allocate(&snapshot.mtp_hidden)?;
+        views.extend(logits.iter().chain(&mtp_hidden).cloned());
+        snapshot.image.restore(device, &views).ce()?;
+        for ((_, pos, _), saved) in s.linear.iter_mut().zip(&snapshot.conv_positions) {
+            *pos = *saved;
+        }
+        s.position = snapshot.position;
+        s.trim_kv();
+        s.logits = logits;
+        s.mtp_hidden = mtp_hidden;
+        self.verification = None;
+        Ok(())
     }
 
     pub(crate) fn snapshot(&self) -> Result<GpuSnapshot, String> {
@@ -2083,6 +2342,15 @@ impl GpuRunner {
             return Err("decode batch token is outside embedding range".into());
         }
         let ids = Tensor::from_slice(ids, (ids.len(),), &w.device).ce()?;
+        for i in 0..lanes.len() {
+            let end = lanes[i].position() + 1;
+            if let Err(e) = lanes[i].state.reserve_kv(end) {
+                for lane in &mut lanes[..i] {
+                    lane.state.trim_kv();
+                }
+                return Err(e);
+            }
+        }
         let mut x = table.index_select(&ids, 0).ce()?.to_dtype(dtype).ce()?;
         let project = |name: &str, x: &Tensor| w.linear_batch(name, x)?.to_dtype(x.dtype()).ce();
         let mut full_idx = 0;
@@ -2154,6 +2422,7 @@ impl GpuRunner {
         for (i, lane) in lanes.iter_mut().enumerate() {
             lane.state.logits = Some(logits.get(i).ce()?);
             lane.state.position += 1;
+            lane.state.trim_kv();
         }
         Ok(())
     }
@@ -2237,6 +2506,7 @@ impl GpuRunner {
     /// (`EXLLAMA_BATCHED_PREFILL=0`) and as the reference
     /// implementation the batched path is tested against.
     fn forward_loop(&mut self, ids: &[u32], need_logits: bool) -> Result<(), String> {
+        self.state.reserve_kv(self.state.position + ids.len())?;
         let mut logits = None;
         for (i, &t) in ids.iter().enumerate() {
             let is_last = i == ids.len() - 1;
@@ -2245,6 +2515,7 @@ impl GpuRunner {
             }
         }
         self.state.logits = logits;
+        self.state.trim_kv();
         Ok(())
     }
 
@@ -2259,6 +2530,7 @@ impl GpuRunner {
         if self.mtp_layers != 0 {
             self.seed_mtp_prompt(ids, &x, start)?;
         }
+        self.state.trim_kv();
         self.state.logits = if need_logits {
             let w = &self.weights;
             let xf = match &self.state.mtp_hidden {
@@ -2316,6 +2588,7 @@ impl GpuRunner {
     ) -> Result<Tensor, String> {
         let n = ids.len();
         let start_pos = self.state.position;
+        self.state.reserve_kv(start_pos + n)?;
         let ids_t = Tensor::from_slice(ids, (n,), &self.weights.device).ce()?;
         let positions: Option<Vec<u32>> = checkpoints
             .is_some()
@@ -2327,6 +2600,7 @@ impl GpuRunner {
 
         #[cfg(feature = "gpu-cuda")]
         let indexed = if checkpoints.is_some()
+            && !self.state.is_paged()
             && self.kv_cache_mode == KvCacheMode::Fp16
             && tile.is_some()
             && n == 4
@@ -2571,6 +2845,13 @@ impl GpuRunner {
         v: &Tensor,
         indices: Option<&Tensor>,
     ) -> Result<(), String> {
+        #[cfg(feature = "gpu-cuda")]
+        if let Some(paged) = &state.paged {
+            if indices.is_some() {
+                return Err("indexed writes are unsupported for paged KV".into());
+            }
+            return paged.write(idx, start, k, v);
+        }
         #[cfg(feature = "gpu-cuda")]
         if let Some((kc, vc)) = state.quantized_full.get_mut(idx) {
             if indices.is_some() {
@@ -3838,7 +4119,8 @@ impl GpuRunner {
     fn verify_target_extent(&self, rows: usize, tile: Option<usize>) -> Option<usize> {
         let cfg = &self.weights.cfg;
         let extent = cfg.context_size.min(256);
-        if self.kv_cache_mode != KvCacheMode::Fp16
+        if self.state.is_paged()
+            || self.kv_cache_mode != KvCacheMode::Fp16
             || crate::fused::mtp_target_graph_mode() == 0
             || self.verify_target_failed
             || self.weights.all_dense()
@@ -4000,6 +4282,7 @@ impl GpuRunner {
             full: self.state.full.clone(),
             quantized_full: Vec::new(),
             kv_staging: kv_cache_quant::Staging::default(),
+            paged: None,
             linear: self
                 .state
                 .linear
@@ -5074,6 +5357,9 @@ fn try_capture_graph(
     }))
 }
 
+#[cfg(all(test, feature = "gpu-cuda"))]
+pub(crate) use tests::paged_replay_fixture;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6040,6 +6326,95 @@ mod tests {
                 restored.read_logits().unwrap(),
                 clean.read_logits().unwrap()
             );
+        }
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    pub(crate) fn paged_replay_fixture(context: usize) -> crate::model::Model {
+        let dev = Device::new_cuda(0).unwrap();
+        let weights = with_tiny_mtp(tiny_packed_weights_with_head_dim(&dev, context, 32));
+        let pages = context.div_ceil(crate::kv_pages::PAGE_ROWS);
+        let mut runner =
+            GpuRunner::new_with_pages(weights, "4:6".parse().unwrap(), pages, 1).unwrap();
+        runner.enable_mtp(1, 3).unwrap();
+        Box::new(crate::model::qwen35::Qwen35::with_test_gpu(runner, context))
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_paged_kv_chunked_prefill_ragged_decode_and_snapshot() {
+        let dev = Device::new_cuda(0).unwrap();
+        let page = crate::kv_pages::PAGE_ROWS;
+        let weights = tiny_forward_weights_with_head_dim(&dev, 16, 16, page * 2 + 16, 32);
+        let prompt: Vec<_> = (0..page - 2).map(|p| (p % 4) as u32).collect();
+        for mode in [KvCacheMode::Fp16, "4:6".parse().unwrap()] {
+            let mut a = GpuRunner::new_with_pages(weights.clone(), mode, 7, 0).unwrap();
+            let mut b = a.spawn().unwrap();
+            let mut ea = GpuRunner::new_with_kv(weights.clone(), mode).unwrap();
+            let mut eb = ea.spawn().unwrap();
+            assert!(a.state.full.is_empty() && a.state.quantized_full.is_empty());
+            a.flash_prefill = false;
+            ea.flash_prefill = false;
+            a.forward_chunk(&prompt, false).unwrap(); // physical page 0
+            ea.forward_chunk(&prompt, false).unwrap();
+            assert_eq!(b.forward(&[3]).unwrap(), eb.forward(&[3]).unwrap()); // page 1
+            a.forward_chunk(&[3, 0, 2, 1], true).unwrap(); // crosses into page 2
+            ea.forward_chunk(&[3, 0, 2, 1], true).unwrap();
+            assert_eq!(a.read_logits().unwrap(), ea.read_logits().unwrap());
+
+            let snap = a.snapshot().unwrap();
+            let mut resumed = a.spawn().unwrap();
+            resumed.restore(&snap).unwrap(); // independent physical pages
+            a.reset().unwrap();
+            a.forward_chunk(&prompt, false).unwrap(); // overwrite a recycled page
+            GpuRunner::advance_decode_batch(&mut [&mut b, &mut resumed], &[2, 1]).unwrap();
+            GpuRunner::advance_decode_batch(&mut [&mut eb, &mut ea], &[2, 1]).unwrap();
+            assert_eq!(b.read_logits().unwrap(), eb.read_logits().unwrap());
+            assert_eq!(resumed.read_logits().unwrap(), ea.read_logits().unwrap());
+            assert_eq!(resumed.forward(&[0]).unwrap(), ea.forward(&[0]).unwrap());
+        }
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_paged_kv_mtp_rejection_releases_page_and_preserves_continuation() {
+        let dev = Device::new_cuda(0).unwrap();
+        let page = crate::kv_pages::PAGE_ROWS;
+        let weights = with_tiny_mtp(tiny_packed_weights_with_head_dim(&dev, page + 16, 32));
+        let prompt: Vec<_> = (0..page - 2).map(|p| (p % 4) as u32).collect();
+        let block = [2, 1, 0, 3];
+        for mode in [KvCacheMode::Fp16, "4:6".parse().unwrap()] {
+            let mut a = GpuRunner::new_with_pages(weights.clone(), mode, 2, 1).unwrap();
+            let mut expected = GpuRunner::new_with_kv(weights.clone(), mode).unwrap();
+            for runner in [&mut a, &mut expected] {
+                runner.packed_verify = true;
+                runner.enable_mtp(1, 3).unwrap();
+                runner.flash_prefill = false;
+                runner.forward_chunk(&prompt, true).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(30);
+                assert_eq!(runner.draft_mtp(block[0], 3, deadline).unwrap().len(), 3);
+                runner
+                    .score_mtp_block(block.to_vec(), Some(4), false)
+                    .unwrap();
+                // Reject the first proposal. The cursor is still in the
+                // first page after the committed seed token.
+                assert!(!runner.consume_verified_row(3).unwrap());
+                assert_eq!(runner.position(), page - 1);
+            }
+            let mut b = a.spawn().unwrap();
+            b.forward(&[0]).unwrap(); // claim the released speculative page
+            assert_eq!(a.forward(&[3]).unwrap(), expected.forward(&[3]).unwrap());
+            assert_eq!(a.position(), page);
+            let previous = a.read_logits().unwrap();
+            assert!(a
+                .forward(&[1])
+                .unwrap_err()
+                .contains("paged KV pool exhausted"));
+            assert_eq!(a.position(), page);
+            assert_eq!(a.read_logits().unwrap(), previous);
+            b.reset().unwrap();
+            assert_eq!(a.forward(&[1]).unwrap(), expected.forward(&[1]).unwrap());
+            assert_eq!(a.forward(&[0]).unwrap(), expected.forward(&[0]).unwrap());
         }
     }
 
