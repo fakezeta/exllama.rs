@@ -4,6 +4,11 @@ This is the source of truth for open priorities and acceptance criteria.
 For implementation details, see the [architecture guide](docs/architecture.md);
 for the historical checklist, see the [archive](docs/archive/todo.md).
 
+> **Status (v0.19.0):** Adds opt-in prompt lookup, experimental confidence
+> gates for MTP drafting, streaming loop-detection metadata, and external
+> dense Qwen3.5 drafting. Existing defaults are unchanged. See the
+> [G4 results](#g4--speculation-breadth-and-generation-guards-l).
+>
 > **Status (v0.18.0):** CUDA KV supports quantized 2–8-bit K/V widths
 > with MTP, opt-in shared paging and replay eviction, and RAM/SSD text
 > offload. Defaults remain FP16 KV and unchanged scheduling.
@@ -32,7 +37,7 @@ for the historical checklist, see the [archive](docs/archive/todo.md).
 
 ## Current state
 
-- Branch `main`, release version `0.18.0`.
+- Branch `main`, release version `0.19.0`.
 - v0.15.1 layout validation: default features **152 passed / 12 ignored**;
   `gpu` (Candle CPU device) **201 / 12**. The native Windows build on the
   RTX 5060 Ti passed layout dispatch and both targeted CUDA FLA tests across

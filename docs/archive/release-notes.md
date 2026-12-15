@@ -1,6 +1,27 @@
-# Release notes through v0.17.0
+# Release notes through v0.19.0
 
 Historical behavior and benchmark results. For current usage and limits, see the [README](../../README.md) and [improvement plan](../../IMPROVEMENT_PLAN.md).
+
+## v0.19.0 — Speculation and generation guards (G4)
+
+- **Prompt lookup** (`--mtp --prompt-lookup <N>`) proposes continuations from
+  prior token matches. On two retrieval fixtures it was 7–10% faster than
+  MTP-head drafting, with matching greedy text.
+- **Experimental MTP confidence gates** (`EXLLAMA_MTP_CONFIDENCE=1|2`)
+  offer target-based next-round gating and calibrated sequential truncation.
+  Neither mode is enabled by default; the measured gains did not justify it.
+- **Loop detection** (`detect_loops: true` per request or `--detect-loops`
+  server-wide) flags sustained repetition in final choice metadata without
+  stopping generation. The clean-stream serving A/B did not establish a
+  repeatable slowdown; enabled detection still has nonzero CPU cost.
+- **External drafting** (`--draft-model PATH`) accepts proposals from a
+  separate dense Qwen3.5 text checkpoint on a single target instance. The
+  tokenizer and vocabulary must match. In the CUDA 9B/2B comparison, greedy
+  text matched while counting sped up about 15% and the story slowed about
+  14%. External drafting stays opt-in.
+
+See the [G4 results](../../IMPROVEMENT_PLAN.md#g4--speculation-breadth-and-generation-guards-l)
+for test scope, caveats, and CUDA measurements.
 
 ## v0.18.0 — KV cache economics (G3a–G3c)
 
