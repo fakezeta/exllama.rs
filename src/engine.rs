@@ -397,6 +397,61 @@ impl AdaptiveMtp {
     }
 }
 
+/// G4a prompt-lookup speculation. The history is the committed prompt plus
+/// generated tokens. The recent tail is matched against earlier history at
+/// token granularity; the tokens that followed the earliest earlier
+/// occurrence become the proposals, capped by the configured budget. The
+/// target still samples every emitted token, so a bad lookup only costs the
+/// verification row.
+#[derive(Clone, Debug)]
+struct PromptLookupSpeculator {
+    max: usize,
+    history: Vec<u32>,
+}
+
+impl PromptLookupSpeculator {
+    fn new(max: usize) -> Self {
+        Self {
+            max,
+            history: Vec::new(),
+        }
+    }
+
+    fn seed(&mut self, prompt: &[u32]) {
+        self.history.clear();
+        self.history.extend_from_slice(prompt);
+    }
+
+    fn push(&mut self, token: u32) {
+        self.history.push(token);
+    }
+
+    fn propose(&self) -> std::collections::VecDeque<u32> {
+        let mut proposals = std::collections::VecDeque::new();
+        if self.max == 0 || self.history.len() < 2 {
+            return proposals;
+        }
+        // Match the most recent `ctx_len` tokens against an earlier window.
+        // Overlapping occurrences are allowed; the earliest one wins so the
+        // proposal spans as much unseen continuation as possible.
+        let ctx_len = self.max.min(self.history.len() - 1);
+        let tail = &self.history[self.history.len() - ctx_len..];
+        let mut best = None;
+        for start in 0..self.history.len() - ctx_len {
+            if &self.history[start..start + ctx_len] == tail {
+                best = Some(start);
+                break;
+            }
+        }
+        let Some(start) = best else {
+            return proposals;
+        };
+        let end = (start + ctx_len + self.max).min(self.history.len());
+        proposals.extend(self.history[start + ctx_len..end].iter().copied());
+        proposals
+    }
+}
+
 struct ModelLease<'a> {
     engine: &'a Engine,
     guard: Option<MutexGuard<'a, Model>>,
@@ -689,6 +744,7 @@ pub struct Engine {
     /// Model-size-aware default for chat requests that omit `enable_thinking`.
     pub default_enable_thinking: bool,
     admission: Admission,
+    prompt_lookup_tokens: usize,
 }
 
 impl Engine {
@@ -770,7 +826,15 @@ impl Engine {
                 active: AtomicUsize::new(0),
                 limit: MAX_QUEUED_REQUESTS,
             },
+            prompt_lookup_tokens: 0,
         }
+    }
+
+    /// Enable G4a prompt-lookup speculation. Zero leaves the existing MTP
+    /// drafting path unchanged. The engine caps proposals at this budget and
+    /// the decoder's existing verification limit.
+    pub fn set_prompt_lookup_tokens(&mut self, tokens: usize) {
+        self.prompt_lookup_tokens = tokens;
     }
 
     pub(crate) fn set_prefill_batch_size(&mut self, size: std::num::NonZeroUsize) {
@@ -1153,6 +1217,10 @@ impl Engine {
         let mut proposed_count = 0usize;
         let mut accepted_count = 0usize;
         let mut verification_batches = 0usize;
+        let mut prompt_lookup = PromptLookupSpeculator::new(self.prompt_lookup_tokens);
+        if self.prompt_lookup_tokens != 0 && !constrained {
+            prompt_lookup.seed(prompt_ids);
+        }
         #[cfg(feature = "grammar")]
         let mut adaptive_mtp = if constrained {
             None
@@ -1432,6 +1500,9 @@ impl Engine {
             } else {
                 draft.clear();
             }
+            if self.prompt_lookup_tokens != 0 && !constrained {
+                prompt_lookup.push(tok);
+            }
 
             // Reasoning delimiters toggle the output stream but are never
             // emitted. They must still be fed through the model: skipping
@@ -1496,7 +1567,13 @@ impl Engine {
                     .as_mut()
                     .map_or(remaining, |policy| policy.budget(remaining));
                 if budget != 0 {
-                    draft = model.draft_mtp(tok, budget, deadline)?;
+                    draft = if self.prompt_lookup_tokens != 0 {
+                        let mut proposals = prompt_lookup.propose();
+                        proposals.truncate(budget);
+                        proposals
+                    } else {
+                        model.draft_mtp(tok, budget, deadline)?
+                    };
                     proposed_count += draft.len();
                     if let Some(policy) = &mut adaptive_mtp {
                         policy.start_round(draft.len());
@@ -1504,7 +1581,11 @@ impl Engine {
                     // A one-proposal probe measures acceptance cheaply: use
                     // the eager target instead of launching a two-row batch.
                     if !draft.is_empty() && (adaptive_mtp.is_none() || draft.len() >= 2) {
-                        verified = model.begin_mtp_verification(tok, &draft)?;
+                        verified = model.begin_mtp_verification(
+                            tok,
+                            &draft,
+                            self.prompt_lookup_tokens != 0,
+                        )?;
                         verification_batches += usize::from(verified);
                     }
                 }
@@ -2220,6 +2301,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prompt_lookup_proposes_the_earlier_continuation() {
+        let mut speculator = PromptLookupSpeculator::new(3);
+        speculator.seed(&[1, 2, 3, 4, 1, 2, 3]);
+        let proposals = speculator.propose();
+        assert_eq!(proposals.into_iter().collect::<Vec<_>>(), vec![4, 1, 2]);
+    }
+
+    #[test]
+    fn prompt_lookup_caps_proposals_and_stops_without_a_match() {
+        let mut speculator = PromptLookupSpeculator::new(2);
+        speculator.seed(&[1, 2, 3, 1, 2]);
+        assert_eq!(
+            speculator.propose().into_iter().collect::<Vec<_>>(),
+            vec![3, 1]
+        );
+        speculator.push(4);
+        assert!(speculator.propose().is_empty());
+    }
+
+    #[test]
+    fn prompt_lookup_disabled_returns_nothing() {
+        let mut speculator = PromptLookupSpeculator::new(0);
+        speculator.seed(&[1, 2, 3, 1, 2]);
+        assert!(speculator.propose().is_empty());
+    }
+
+    #[test]
     fn adaptive_mtp_stays_at_full_width_while_proposals_match() {
         let mut policy = AdaptiveMtp::new(3);
         for _ in 0..10 {
@@ -2473,6 +2581,30 @@ mod tests {
         // Repeated history entries must not stack (HashSet dedup).
 
         assert_eq!(sample(&logits, &params, &mut rng, &[5, 5, 5]), 4);
+    }
+
+    #[test]
+    fn prompt_lookup_does_not_change_greedy_output() {
+        // G4a acceptance: the target still samples every emitted token, so
+        // enabling lookup must leave the completion byte-identical.
+        let prompt = vec![10u32, 20, 30, 10, 20, 30, 10, 20, 30, 10];
+        let params = Params {
+            max_tokens: 12,
+            temperature: 0.0,
+            seed: Some(42),
+            ..Params::default()
+        };
+        let off = tiny_engine();
+        let baseline = off
+            .generate(prompt.clone(), &params, false, false, |_, _| true)
+            .unwrap();
+        let mut on = tiny_engine();
+        on.set_prompt_lookup_tokens(3);
+        let lookup = on
+            .generate(prompt, &params, false, false, |_, _| true)
+            .unwrap();
+        assert_eq!(lookup.text, baseline.text);
+        assert_eq!(lookup.completion_tokens, baseline.completion_tokens);
     }
 
     #[test]

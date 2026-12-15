@@ -1014,6 +1014,39 @@ model-free and synthetic CUDA tests cover the storage and continuation paths.
 - G4a: n-gram / SAM-style prompt-lookup speculation reusing the existing
   packed target verification, rollback and adaptive machinery; target-driven
   sampling is unchanged.
+
+  **Implemented (opt-in):**
+  `--prompt-lookup <N>` (requires `--mtp`) swaps the MTP-head drafter for a
+  `PromptLookupSpeculator` in `src/engine.rs`: the committed prompt plus
+  generated tokens form the history, the recent tail (up to `N` tokens) is
+  matched against the earliest earlier occurrence, and the tokens that
+  followed that occurrence are the proposals. Proposals flow through the
+  existing `begin_mtp_verification` / rollback / `AdaptiveMtp` path, so
+  acceptance accounting and cooldowns are shared with MTP drafting. The
+  target samples every emitted token; model-free tests cover match
+  selection, capping, no-match, disabled, and byte-identical greedy output
+  with the feature on vs off (188 default tests pass; fmt/clippy clean).
+  The lookup verifier restores any rejected suffix and writes the committed
+  seed's MTP KV row (lookup replaces the drafter that normally writes it).
+  The CLI caps lookup at three proposals and excludes paged KV.
+
+  **CUDA A/B (2026-12-15):** RTX 5060 Ti, packed `qwen3.5_9B_mtp_bench`,
+  context 512, one instance, four threads, greedy with seed 42, thinking
+  off, 90-token cap, both target graph paths off. One fresh process per arm
+  in fixed order (`--mtp --prompt-lookup 0`, then `--mtp --prompt-lookup 3`),
+  one warmup, one measured request per prompt. The two prompts asked for
+  verbatim copying of the same record, with a distractor record in the second.
+
+  | Prompt | MTP head tok/s | Lookup tok/s | MTP accepted | Lookup accepted | Target batches head → lookup |
+  |---|---:|---:|---:|---:|---:|
+  | Direct copy | 49.86 | 54.64 | 48/51 (94.1%) | 47/50 (94.0%) | 17 → 17 |
+  | Copy with distractor | 48.76 | 52.39 | 48/51 (94.1%) | 43/52 (82.7%) | 17 → 18 |
+
+  All timed runs produced identical text and finish reason (65 tokens,
+  `stop`); token-ID and logit parity were not independently verified. These
+  are +9.6% and +7.4% on the measured requests, not a general speedup claim.
+  Logs and harness: `g4a-ab.log`, `g4a-*.err`, and `g4a.ps1` in the CUDA
+  host scratch checkout.
 - G4b: confidence-gated draft length — extend the adaptive pause policy with
   per-proposal confidence from logits the target already computes (upstream's
   `draft_confidence.py` concept).

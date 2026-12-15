@@ -103,6 +103,7 @@ pub(crate) trait Decoder: Any + Send {
         &mut self,
         _token: u32,
         _proposals: &std::collections::VecDeque<u32>,
+        _prompt_lookup: bool,
     ) -> Result<bool, String> {
         Ok(false)
     }

@@ -223,6 +223,7 @@ Run `--help` for the binary's option list. `--tokenizer` defaults to
     --vision <cpu|gpu>    Enable the vision tower (off by default)
     -mtp, --mtp           Enable MTP on the selected decoder backend
     --draft-tokens <N>   Maximum draft proposals per round (default 3; positive)
+    --prompt-lookup <N>  Maximum prompt-lookup proposals per round (default 0; requires --mtp)
     --decode-batch-size <N>  Maximum requests per decode batch (1..=64; default 8)
     --independent-concurrency  Run instances independently without shared decode batches
 -h, --help                Show help
@@ -310,6 +311,15 @@ verification and target graphs are on by default; batches require
 `EXLLAMA_MTP_PACKED_VERIFY=0` to opt out, or
 `EXLLAMA_MTP_BATCHED_VERIFY=1` to select dense-F16 batching with up to
 seven proposals (packed verification is not selected).
+
+**Prompt-lookup speculation (G4a):** `--prompt-lookup <N>` (requires
+`--mtp`, accepts `0..=3`, and does not support paged KV) replaces MTP-head drafting with n-gram prompt lookup: the recent
+generated tail is matched against earlier prompt/history tokens and the
+tokens that followed the earliest earlier occurrence are proposed, up to
+`N` per round. Proposals still go through the same target verification,
+rollback and adaptive policy, and the target samples every emitted token,
+but batched and eager target logits can differ near ties. Default 0 leaves
+MTP-head drafting in charge.
 
 Packed batches are limited to three proposals and use upstream's small-row
 QTIP GEMV heuristic, falling back to autotuned GEMM.

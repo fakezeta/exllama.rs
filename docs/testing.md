@@ -108,6 +108,7 @@ cargo test --locked vision_cpu_encodes_images_and_matches_split_qkv
 cargo test --locked --features gpu vision_device_encoder_matches_cpu
 cargo test --locked --features gpu vision_packed_batch_matches_folded_cpu_reference
 cargo test --locked mtp_restores_draft_cache_and_limits_proposals
+cargo test --locked prompt_lookup
 cargo test --locked --features gpu device_mtp_preserves_target_logits_and_restores_draft_state
 cargo test --locked --features gpu device_mtp_verification_commits_only_the_matching_prefix
 cargo test --locked --features gpu compact_deltanet_updates_replay_every_prefix_exactly
@@ -126,6 +127,10 @@ compare adaptive and fixed batches without changing the configured draft
 limit. `EXLLAMA_DEBUG=1` reports accepted proposals, target batches, and
 cooldown steps; use the same logging settings in each measured leg. Include
 both a high-acceptance prompt and a low-acceptance prompt.
+For G4a prompt lookup, add a leg with `--mtp --prompt-lookup <N>` on the
+same retrieval-heavy prompts as the MTP A/B; the greedy output must match
+the no-lookup leg byte-for-byte, and `[mtp]` debug lines report the shared
+acceptance accounting. Default `--prompt-lookup 0` keeps MTP-head drafting.
 For phase attribution, run separately with `EXLLAMA_MTP_PROFILE=1` and an
 explicit `--draft-tokens 3`. The server logs per-completion call counts and
 synchronized GPU wall times for the proposal layers, vocabulary projection,

@@ -2163,11 +2163,12 @@ impl Decoder for Qwen35 {
         &mut self,
         token: u32,
         proposals: &std::collections::VecDeque<u32>,
+        prompt_lookup: bool,
     ) -> Result<bool, String> {
         let Some(gpu) = &mut self.gpu else {
             return Ok(false);
         };
-        let started = gpu.begin_mtp_verification(token, proposals)?;
+        let started = gpu.begin_speculative_verification(token, proposals, prompt_lookup)?;
         self.position = gpu.position();
         Ok(started)
     }

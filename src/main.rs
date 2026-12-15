@@ -87,6 +87,8 @@ struct Cli {
     mtp: bool,
     /// Maximum MTP draft tokens per round.
     draft_tokens: usize,
+    /// Maximum prompt-lookup proposals per round (G4a); zero disables it.
+    prompt_lookup_tokens: usize,
     /// Vision tower placement for multimodal checkpoints.
     vision: vision::Mode,
 }
@@ -120,7 +122,9 @@ fn print_usage() {
                --decode-batch-size <N>  Maximum requests per decode batch (1..=64, default 8)\n\
                --independent-concurrency  Run each instance independently instead of batching decode\n\
                -mtp, --mtp              Enable Qwen3.5 MTP drafting (GPU preferred)\n\
-               --draft-tokens <N>   Maximum MTP draft tokens per round (default 3)\n\
+               --draft-tokens <N>   Maximum MTP draft tokens per round (default 3)
+               --prompt-lookup <N>  Maximum prompt-lookup proposals per round (default 0)
+\
                --vision <MODE>     Enable the vision tower on cpu or gpu\n\
            -h, --help                Show this help"
     );
@@ -154,6 +158,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         independent_concurrency: false,
         mtp: false,
         draft_tokens: 3,
+        prompt_lookup_tokens: 0,
         vision: vision::Mode::Off,
     };
     // A single iterator owns argument advancement. The old code incremented
@@ -278,6 +283,10 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                     return Err("--draft-tokens must be > 0".into());
                 }
             }
+            "--prompt-lookup" => {
+                cli.prompt_lookup_tokens =
+                    value()?.parse().map_err(|_| "invalid --prompt-lookup")?;
+            }
             _ => return Err(format!("unknown argument: {}", a)),
         }
     }
@@ -299,6 +308,12 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     }
     if cli.instances == 0 || cli.instances > MAX_INSTANCES {
         return Err(format!("--instances must be in 1..={}", MAX_INSTANCES));
+    }
+    if cli.prompt_lookup_tokens > 3 {
+        return Err("--prompt-lookup must be in 0..=3".into());
+    }
+    if cli.prompt_lookup_tokens > 0 && (!cli.mtp || cli.kv_cache_pages.is_some()) {
+        return Err("--prompt-lookup requires --mtp and does not support paged KV".into());
     }
     if cli.kv_evict_quantum.is_some() && cli.kv_cache_pages.is_none() {
         return Err("--kv-evict-quantum requires --kv-cache-pages".into());
@@ -484,6 +499,13 @@ fn main() -> ExitCode {
         cli.instances,
     );
     engine.set_prefill_batch_size(cli.prefill_batch_size);
+    engine.set_prompt_lookup_tokens(cli.prompt_lookup_tokens);
+    if cli.prompt_lookup_tokens != 0 {
+        eprintln!(
+            "[init] prompt-lookup speculation enabled (up to {} proposals per round)",
+            cli.prompt_lookup_tokens
+        );
+    }
     if let Some(quantum) = cli.kv_evict_quantum {
         if let Err(e) = engine.enable_kv_replay(quantum) {
             eprintln!("error: {e}");
@@ -882,5 +904,15 @@ mod tests {
         assert!(cli.mtp);
         assert_eq!(cli.draft_tokens, 5);
         assert!(parse_cli(&args(&["-mtp", "--draft-tokens", "0"])).is_err());
+    }
+
+    #[test]
+    fn cli_configures_prompt_lookup_and_requires_mtp() {
+        assert_eq!(parse_cli(&args(&[])).unwrap().prompt_lookup_tokens, 0);
+        let cli = parse_cli(&args(&["--mtp", "--prompt-lookup", "3"])).unwrap();
+        assert_eq!(cli.prompt_lookup_tokens, 3);
+        assert!(parse_cli(&args(&["--mtp", "--prompt-lookup", "4"])).is_err());
+        assert!(parse_cli(&args(&["--prompt-lookup", "4"])).is_err());
+        assert!(parse_cli(&args(&["--mtp", "--prompt-lookup", "x"])).is_err());
     }
 }

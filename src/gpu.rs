@@ -2033,11 +2033,24 @@ impl GpuRunner {
 
     /// Run the target on the committed token plus tentative proposals. The
     /// caller still samples each row using the normal request sampler.
+    #[cfg(test)]
     pub(crate) fn begin_mtp_verification(
         &mut self,
         token: u32,
         proposals: &std::collections::VecDeque<u32>,
     ) -> Result<bool, String> {
+        self.begin_speculative_verification(token, proposals, false)
+    }
+
+    pub(crate) fn begin_speculative_verification(
+        &mut self,
+        token: u32,
+        proposals: &std::collections::VecDeque<u32>,
+        prompt_lookup: bool,
+    ) -> Result<bool, String> {
+        if prompt_lookup {
+            self.discard_unverified_suffix()?;
+        }
         if proposals.is_empty() || !self.batched_verification_enabled() {
             return Ok(false);
         }
@@ -2059,6 +2072,14 @@ impl GpuRunner {
         };
         #[cfg(not(feature = "gpu-cuda"))]
         let graph_admitted = false;
+        if prompt_lookup {
+            // Unlike MTP drafting, lookup has not written the seed's draft KV row.
+            let pos = self.state.position;
+            self.state.reserve_kv(pos + proposals.len() + 1)?;
+            let previous = self.state.mtp_hidden.clone();
+            let embedding = self.weights.embedding(token, self.activation_dtype)?;
+            self.commit_mtp_kv(previous.as_ref(), &embedding, (pos, None))?;
+        }
         let ids = std::iter::once(token)
             .chain(proposals.iter().copied())
             .collect();
