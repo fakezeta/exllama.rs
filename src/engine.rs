@@ -44,6 +44,7 @@ pub struct GenResult {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub finish_reason: String,
+    pub loop_detected: bool,
     /// One entry per generated completion token (empty unless `logprobs` is on).
     /// Delimiters and stop tokens are excluded, matching `completion_tokens`.
     pub logprobs: Vec<TokenLogprob>,
@@ -759,6 +760,7 @@ pub struct Engine {
     pub default_max_tokens: usize,
     /// Model-size-aware default for chat requests that omit `enable_thinking`.
     pub default_enable_thinking: bool,
+    detect_loops: bool,
     admission: Admission,
     prompt_lookup_tokens: usize,
 }
@@ -838,6 +840,7 @@ impl Engine {
             model_name,
             default_max_tokens,
             default_enable_thinking,
+            detect_loops: false,
             admission: Admission {
                 active: AtomicUsize::new(0),
                 limit: MAX_QUEUED_REQUESTS,
@@ -851,6 +854,10 @@ impl Engine {
     /// the decoder's existing verification limit.
     pub fn set_prompt_lookup_tokens(&mut self, tokens: usize) {
         self.prompt_lookup_tokens = tokens;
+    }
+
+    pub(crate) fn enable_loop_detection(&mut self) {
+        self.detect_loops = true;
     }
 
     pub(crate) fn set_prefill_batch_size(&mut self, size: std::num::NonZeroUsize) {
@@ -1192,6 +1199,7 @@ impl Engine {
                 prompt_tokens,
                 completion_tokens: 0,
                 finish_reason: "length".into(),
+                loop_detected: false,
                 logprobs: Vec::new(),
                 prefill_seconds: prefill_secs,
                 decode_seconds: 0.0,
@@ -1205,6 +1213,8 @@ impl Engine {
         let mut decoder = self.tokenizer.stream();
         let mut output_stopped = false;
         let mut finish = String::from("length");
+        let detect_loops = self.detect_loops || params.detect_loops;
+        let mut loop_detected = false;
         // Grammar-constrained decoding (G2): one matcher per choice, compiled
         // against this server's tokenizer. MTP speculation stays off while a
         // constraint is active — draft tokens bypass the target sampler, so
@@ -1550,6 +1560,9 @@ impl Engine {
                 continue;
             }
             completion.push(tok);
+            if detect_loops && !loop_detected {
+                loop_detected = crate::loop_detect::check(&completion, false);
+            }
             if let Some(info) = lp_info {
                 logprobs.push(info);
             }
@@ -1673,6 +1686,8 @@ impl Engine {
             prompt_tokens,
             completion_tokens: completion.len(),
             finish_reason: finish,
+            loop_detected: loop_detected
+                || (detect_loops && crate::loop_detect::check(&completion, true)),
             logprobs,
             prefill_seconds: prefill_secs,
             decode_seconds: decode_secs,

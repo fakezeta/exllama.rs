@@ -1163,6 +1163,19 @@ model-free and synthetic CUDA tests cover the storage and continuation paths.
 - G4c: streaming loop detection (upstream's `loop_detect.py` concept: exact
   or near span repetition), host-side std-only; policy is a metadata flag or
   an optional stop.
+
+  **Implemented, opt-in metadata:** `detect_loops: true` adds `loop_detected`
+  to a flagged final choice (including SSE finish chunks), without altering
+  generation. `--detect-loops` enables detection server-wide and cannot be
+  disabled per request. The std-only detector reuses committed output token history,
+  checks every 32 tokens and at finish, and searches at most 1,024-token
+  periods in an 8,192-token suffix. It requires four repeats/256 tokens for
+  exact matches or eight repeats/2,048 tokens with at least 98% aligned
+  agreement for near matches. Fixed alignment does not handle insertion or
+  deletion drift. Synthetic exact, near, and clean fixtures pass; HTTP tests
+  verify both endpoints with and without streaming. Disabled requests do not
+  call the detector or allocate detector state; enabled clean streams incur
+  bounded comparisons and have not been benchmarked.
 - G4d: external AR draft models driving the Qwen3.5 target through the
   existing packed verification, rollback and adaptive machinery (upstream's
   `draft_model` + `draft_cache` concept); drafter architectures limited to

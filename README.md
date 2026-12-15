@@ -560,6 +560,14 @@ See [logprobs, multiple choices, and response format](#logprobs-multiple-choices
 for endpoint-specific options. The `model` field is validated against the
 served name (`--name`); unknown fields are ignored.
 
+Set `"detect_loops": true` on either completions endpoint to flag sustained
+repetition without stopping or changing generation. When detected, the final
+choice includes `"loop_detected": true` (in the finish chunk for SSE). The field
+is absent otherwise. Start the server with `--detect-loops` to enable it for
+all requests, even if a request sets `"detect_loops": false`. Detection checks a bounded suffix of generated token IDs
+for exact or near-exact fixed-period repeats. It is off by default and may miss
+loops with insertions or deletions or flag intentionally repetitive output.
+
 ## Developer documentation
 
 - [Architecture](docs/architecture.md): request lifecycle, CPU/GPU data flow,

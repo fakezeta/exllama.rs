@@ -285,6 +285,19 @@ fn chat_chunk(
     .to_string()
 }
 
+/// Add the extension only to a completed choice, never to intermediate deltas.
+fn with_loop_detection(mut json: Json, detected: bool, chunk: bool) -> Json {
+    if detected {
+        let choice = if chunk {
+            &mut json["choices"][0]
+        } else {
+            &mut json
+        };
+        choice["loop_detected"] = Json::Bool(true);
+    }
+    json
+}
+
 /// Non-streaming chat choice, including optional tool calls and logprobs.
 fn chat_choice(r: &GenResult, index: usize, logprobs: bool, tools_supported: bool) -> Json {
     let (clean_text, calls) = if tools_supported {
@@ -326,38 +339,46 @@ fn chat_choice(r: &GenResult, index: usize, logprobs: bool, tools_supported: boo
             .collect();
         message.push(("tool_calls".into(), Json::Array(arr)));
     }
-    crate::json::object([
-        ("index".into(), Json::from(index)),
-        ("message".into(), crate::json::object(message)),
-        ("finish_reason".into(), Json::String(finish)),
-        (
-            "logprobs".into(),
-            if logprobs {
-                chat_logprobs_json(&r.logprobs)
-            } else {
-                Json::Null
-            },
-        ),
-    ])
+    with_loop_detection(
+        crate::json::object([
+            ("index".into(), Json::from(index)),
+            ("message".into(), crate::json::object(message)),
+            ("finish_reason".into(), Json::String(finish)),
+            (
+                "logprobs".into(),
+                if logprobs {
+                    chat_logprobs_json(&r.logprobs)
+                } else {
+                    Json::Null
+                },
+            ),
+        ]),
+        r.loop_detected,
+        false,
+    )
 }
 
 fn completion_choice(r: &GenResult, index: usize, logprobs: bool) -> Json {
-    crate::json::object([
-        ("text".into(), Json::String(r.text.clone())),
-        ("index".into(), Json::from(index)),
-        (
-            "logprobs".into(),
-            if logprobs {
-                completion_logprobs_json(&r.logprobs)
-            } else {
-                Json::Null
-            },
-        ),
-        (
-            "finish_reason".into(),
-            Json::String(r.finish_reason.clone()),
-        ),
-    ])
+    with_loop_detection(
+        crate::json::object([
+            ("text".into(), Json::String(r.text.clone())),
+            ("index".into(), Json::from(index)),
+            (
+                "logprobs".into(),
+                if logprobs {
+                    completion_logprobs_json(&r.logprobs)
+                } else {
+                    Json::Null
+                },
+            ),
+            (
+                "finish_reason".into(),
+                Json::String(r.finish_reason.clone()),
+            ),
+        ]),
+        r.loop_detected,
+        false,
+    )
 }
 
 fn completion_chunk_json(
@@ -653,17 +674,21 @@ pub fn handle_chat(mut stream: TcpStream, req: Request, engine: &Arc<Engine>) {
                     } else {
                         r.finish_reason.as_str()
                     };
-                    emit(chat_chunk_json(
-                        &id,
-                        &model_name,
-                        i,
-                        None,
-                        None,
-                        None,
-                        Some(finish),
-                        None,
-                        None,
-                        None,
+                    emit(with_loop_detection(
+                        chat_chunk_json(
+                            &id,
+                            &model_name,
+                            i,
+                            None,
+                            None,
+                            None,
+                            Some(finish),
+                            None,
+                            None,
+                            None,
+                        ),
+                        r.loop_detected,
+                        true,
                     ));
                     results.push(r);
                 }
@@ -843,10 +868,23 @@ pub fn handle_completions(mut stream: TcpStream, req: Request, engine: &Arc<Engi
             match res {
                 Ok(r) => {
                     let finish = r.finish_reason.clone();
+                    let loop_detected = r.loop_detected;
                     results.push(r);
                     sse_cell.borrow_mut().write_chunk(&format!(
                         "data: {}\n\n",
-                        completion_chunk_json(&id, &model_name, i, "", None, Some(&finish), None)
+                        with_loop_detection(
+                            completion_chunk_json(
+                                &id,
+                                &model_name,
+                                i,
+                                "",
+                                None,
+                                Some(&finish),
+                                None
+                            ),
+                            loop_detected,
+                            true
+                        )
                     ));
                 }
                 Err(e) => {
@@ -937,6 +975,103 @@ mod tests {
 
     #[test]
 
+    fn loop_detection_is_terminal_metadata_for_both_endpoints() {
+        struct Repeat(u32);
+        impl crate::model::Decoder for Repeat {
+            fn spawn(&self) -> crate::model::Model {
+                Box::new(Self(self.0))
+            }
+            fn context_size(&self) -> usize {
+                512
+            }
+            fn reset(&mut self) {}
+            fn snapshot(&self) -> crate::model::Snapshot {
+                Box::new(())
+            }
+            fn restore(&mut self, _: &crate::model::Snapshot) -> Result<(), String> {
+                Ok(())
+            }
+            fn chat_format(&self) -> Option<crate::chat::ChatFormat> {
+                Some(crate::chat::ChatFormat::Qwen35)
+            }
+            fn advance(&mut self, _: &[u32], need_logits: bool) -> Result<Vec<f32>, String> {
+                if !need_logits {
+                    return Ok(Vec::new());
+                }
+                let mut logits = vec![0.0; 261];
+                logits[self.0 as usize] = 1.0;
+                Ok(logits)
+            }
+        }
+        let start = |forced| {
+            let tokenizer = crate::tokenizer::Tokenizer::tiny();
+            let token = tokenizer.encode("x").unwrap()[0];
+            let mut engine = Engine::new(
+                Box::new(Repeat(token)),
+                tokenizer,
+                "loop-test".into(),
+                280,
+                false,
+            );
+            if forced {
+                engine.enable_loop_detection();
+            }
+            crate::testutil::start_server_with_engine(engine)
+        };
+        let addr = start(false);
+        let forced_addr = start(true);
+        for (path, input) in [
+            ("/v1/completions", r#""prompt":"hi""#),
+            (
+                "/v1/chat/completions",
+                r#""messages":[{"role":"user","content":"hi"}]"#,
+            ),
+        ] {
+            let request = |detect: bool, stream: bool| {
+                let payload = format!(
+                    r#"{{{input},"detect_loops":{detect},"stream":{stream},"temperature":0,"max_tokens":280}}"#
+                );
+                post(addr, path, &payload)
+            };
+            let disabled = crate::json::parse(body(&request(false, false))).unwrap();
+            let enabled = crate::json::parse(body(&request(true, false))).unwrap();
+            let mut choice = enabled["choices"][0].clone();
+            assert_eq!(
+                choice.as_object_mut().unwrap().remove("loop_detected"),
+                Some(Json::Bool(true))
+            );
+            assert_eq!(choice, disabled["choices"][0]);
+            assert_eq!(choice["finish_reason"], "length");
+            assert_eq!(enabled["usage"]["completion_tokens"], 280);
+            for setting in ["", r#", "detect_loops":false"#] {
+                let payload = format!(r#"{{{input},"temperature":0,"max_tokens":280{setting}}}"#);
+                let forced = crate::json::parse(body(&post(forced_addr, path, &payload))).unwrap();
+                assert_eq!(forced["choices"], enabled["choices"]);
+            }
+            let reply = request(true, true);
+            let chunks: Vec<_> = body(&reply)
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|line| crate::json::parse(line).ok())
+                .collect();
+            let flagged: Vec<_> = chunks
+                .iter()
+                .filter(|chunk| chunk["choices"][0]["loop_detected"] == true)
+                .collect();
+            assert_eq!(flagged.len(), 1);
+            assert_eq!(flagged[0]["choices"][0]["finish_reason"], "length");
+        }
+        assert_eq!(
+            status(&post(
+                addr,
+                "/v1/completions",
+                r#"{"prompt":"hi","detect_loops":1}"#
+            )),
+            400
+        );
+    }
+
+    #[test]
     fn chat_chunk_reasoning_delta() {
         let s = chat_chunk("id", "model", None, None, Some("thinking..."), None);
 
@@ -964,6 +1099,7 @@ mod tests {
             completion_tokens: completion,
 
             finish_reason: "stop".into(),
+            loop_detected: false,
 
             logprobs: Vec::new(),
 

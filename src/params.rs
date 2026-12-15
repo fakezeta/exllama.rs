@@ -32,6 +32,7 @@ pub struct Params {
     pub frequency_penalty: f32,
     pub logit_bias: Vec<(u32, f32)>,
     pub stop_tokens: Vec<u32>,
+    pub detect_loops: bool,
     /// Emit a final SSE chunk with usage (`stream_options.include_usage`).
     pub include_usage: bool,
     pub enable_thinking: bool,
@@ -70,6 +71,7 @@ impl Default for Params {
             frequency_penalty: 0.0,
             logit_bias: Vec::new(),
             stop_tokens: Vec::new(),
+            detect_loops: false,
             include_usage: false,
             enable_thinking: true, // Qwen3.5-9B / 4B default
             tools: None,
@@ -363,6 +365,11 @@ fn parse_params_inner(body: &Json, engine: &Engine, chat: bool) -> Result<Params
     p.stop_tokens
         .extend(parse_stop_tokens(body.get("stop_token_ids")));
     p.include_usage = want_usage(body);
+    if let Some(value) = body.get("detect_loops") {
+        p.detect_loops = value
+            .as_bool()
+            .ok_or((400, "detect_loops must be a boolean".into()))?;
+    }
     if let Some(Json::Bool(v)) = body.get("enable_thinking") {
         p.enable_thinking = *v;
     }

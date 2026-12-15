@@ -30,6 +30,7 @@ mod kv_fingerprint;
 mod kv_pages;
 mod kv_ram;
 mod kv_replay;
+mod loop_detect;
 mod model;
 mod params;
 #[cfg(any(not(feature = "hf-tokenizer"), test))]
@@ -84,6 +85,7 @@ struct Cli {
     /// gate (G1.4) distinguishes an explicit request from the default 8.
     decode_batch_explicit: bool,
     independent_concurrency: bool,
+    detect_loops: bool,
     /// Enable the Qwen3.5 MTP draft head on the selected decoder backend.
     mtp: bool,
     /// Maximum MTP draft tokens per round.
@@ -126,6 +128,7 @@ fn print_usage() {
                --draft-tokens <N>   Maximum MTP draft tokens per round (default 3)
                --prompt-lookup <N>  Maximum prompt-lookup proposals per round (default 0)
 \
+               --detect-loops       Report sustained repetition for all requests\n\
                --vision <MODE>     Enable the vision tower on cpu or gpu\n\
            -h, --help                Show this help"
     );
@@ -157,6 +160,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         decode_batch_size: engine::DEFAULT_DECODE_BATCH_SIZE,
         decode_batch_explicit: false,
         independent_concurrency: false,
+        detect_loops: false,
         mtp: false,
         draft_tokens: 3,
         prompt_lookup_tokens: 0,
@@ -270,6 +274,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                 cli.decode_batch_explicit = true;
             }
             "--independent-concurrency" => cli.independent_concurrency = true,
+            "--detect-loops" => cli.detect_loops = true,
             "--vision" => {
                 cli.vision = match value()?.as_str() {
                     "cpu" => vision::Mode::Cpu,
@@ -500,6 +505,9 @@ fn main() -> ExitCode {
         cli.instances,
     );
     engine.set_prefill_batch_size(cli.prefill_batch_size);
+    if cli.detect_loops {
+        engine.enable_loop_detection();
+    }
     engine.set_prompt_lookup_tokens(cli.prompt_lookup_tokens);
     if cli.prompt_lookup_tokens != 0 {
         eprintln!(
@@ -905,6 +913,12 @@ mod tests {
         assert!(cli.mtp);
         assert_eq!(cli.draft_tokens, 5);
         assert!(parse_cli(&args(&["-mtp", "--draft-tokens", "0"])).is_err());
+    }
+
+    #[test]
+    fn cli_enables_loop_detection() {
+        assert!(!parse_cli(&args(&[])).unwrap().detect_loops);
+        assert!(parse_cli(&args(&["--detect-loops"])).unwrap().detect_loops);
     }
 
     #[test]
