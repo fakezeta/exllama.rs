@@ -2185,6 +2185,29 @@ impl GpuRunner {
         Ok(())
     }
 
+    pub(crate) fn proposal_confidence(&self) -> Result<Vec<f32>, String> {
+        let Some(pending) = &self.verification else {
+            return Ok(Vec::new());
+        };
+        // Row i scores the token after ids[i], not ids[i] itself.
+        let proposals = &pending.ids[1..];
+        let rows = pending
+            .logits
+            .narrow(0, 0, proposals.len())
+            .ce()?
+            .to_dtype(DType::F32)
+            .ce()?;
+        let indices =
+            Tensor::from_slice(proposals, (proposals.len(), 1), &self.weights.device).ce()?;
+        softmax_last_dim(&rows, 1)?
+            .gather(&indices, 1)
+            .ce()?
+            .flatten_all()
+            .ce()?
+            .to_vec1::<f32>()
+            .ce()
+    }
+
     fn consume_verified_row(&mut self, token: u32) -> Result<bool, String> {
         let Some(mut pending) = self.verification.take() else {
             return Ok(false);

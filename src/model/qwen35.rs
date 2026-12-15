@@ -2193,6 +2193,13 @@ impl Decoder for Qwen35 {
     }
 
     #[cfg(feature = "gpu")]
+    fn proposal_confidence(&mut self) -> Result<Vec<f32>, String> {
+        self.gpu
+            .as_ref()
+            .map_or(Ok(Vec::new()), |gpu| gpu.proposal_confidence())
+    }
+
+    #[cfg(feature = "gpu")]
     fn finish_mtp_verification(&mut self) -> Result<(), String> {
         if let Some(gpu) = &mut self.gpu {
             gpu.discard_unverified_suffix()?;

@@ -1050,6 +1050,12 @@ model-free and synthetic CUDA tests cover the storage and continuation paths.
 - G4b: confidence-gated draft length — extend the adaptive pause policy with
   per-proposal confidence from logits the target already computes (upstream's
   `draft_confidence.py` concept).
+
+  **Opt-in implementation:** `EXLLAMA_MTP_CONFIDENCE=1` reads each proposal's
+  raw target probability from its preceding verification row, without consuming
+  the pending block. Mean confidence below 0.5 caps the next non-skipped draft
+  budget one token below the adaptive width (minimum one). The acceptance-driven
+  width and default policy are unchanged. Story/counting CUDA A/B pending.
 - G4c: streaming loop detection (upstream's `loop_detect.py` concept: exact
   or near span repetition), host-side std-only; policy is a metadata flag or
   an optional stop.

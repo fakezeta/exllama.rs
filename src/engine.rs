@@ -334,6 +334,7 @@ struct AdaptiveMtp {
     cooldown: usize,
     next_cooldown: usize,
     skipped: usize,
+    shorten_next: bool,
 }
 
 impl AdaptiveMtp {
@@ -350,6 +351,7 @@ impl AdaptiveMtp {
             cooldown: 0,
             next_cooldown: Self::MIN_COOLDOWN,
             skipped: 0,
+            shorten_next: false,
         }
     }
 
@@ -359,12 +361,26 @@ impl AdaptiveMtp {
             self.skipped += 1;
             return 0;
         }
-        remaining.min(self.width)
+        if remaining == 0 {
+            return 0;
+        }
+        let shorten = std::mem::take(&mut self.shorten_next);
+        remaining.min(self.width.saturating_sub(usize::from(shorten)).max(1))
     }
 
     fn start_round(&mut self, offered: usize) {
         self.offered = offered;
         self.accepted = 0;
+    }
+
+    /// G4b: gate the next round by the target's own probability of each
+    /// proposal. A low-confidence round shortens drafting by one proposal;
+    /// acceptance feedback can still lengthen it, preserving the old policy's
+    /// recovery behavior.
+    #[cfg(any(feature = "gpu", test))]
+    fn observe_confidence(&mut self, confidence: &[f32]) {
+        self.shorten_next = confidence.len() > 1
+            && confidence.iter().sum::<f32>() / (confidence.len() as f32) < 0.5;
     }
 
     fn observe(&mut self, matched: bool) {
@@ -1245,6 +1261,8 @@ impl Engine {
                 0
             },
         };
+        #[cfg(feature = "gpu")]
+        let confidence_gate = std::env::var("EXLLAMA_MTP_CONFIDENCE").as_deref() == Ok("1");
         let debug = std::env::var("EXLLAMA_DEBUG").is_ok();
         const DECODE_BATCH: usize = 16;
         model.begin_mtp_profile();
@@ -1587,6 +1605,12 @@ impl Engine {
                             self.prompt_lookup_tokens != 0,
                         )?;
                         verification_batches += usize::from(verified);
+                        #[cfg(feature = "gpu")]
+                        if verified && confidence_gate {
+                            if let Some(policy) = &mut adaptive_mtp {
+                                policy.observe_confidence(&model.proposal_confidence()?);
+                            }
+                        }
                     }
                 }
             }
@@ -2369,6 +2393,17 @@ mod tests {
             policy.observe(true);
         }
         assert_eq!(policy.next_cooldown, AdaptiveMtp::MIN_COOLDOWN);
+    }
+
+    #[test]
+    fn confidence_gate_shortens_low_confidence_drafting() {
+        let mut policy = AdaptiveMtp::new(3);
+        policy.start_round(2);
+        policy.observe_confidence(&[0.2, 0.3]);
+        policy.observe(true);
+        policy.observe(true);
+        assert_eq!(policy.budget(10), 2);
+        assert_eq!(policy.budget(10), 3);
     }
 
     #[test]

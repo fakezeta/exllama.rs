@@ -122,6 +122,12 @@ pub(crate) trait Decoder: Any + Send {
         Ok(())
     }
 
+    /// Target probabilities for the current verification block's proposals.
+    #[cfg(feature = "gpu")]
+    fn proposal_confidence(&mut self) -> Result<Vec<f32>, String> {
+        Ok(Vec::new())
+    }
+
     /// Propose MTP draft tokens after the last accepted token. The default
     /// decoder has no draft head and proposes nothing.
     fn draft_mtp(

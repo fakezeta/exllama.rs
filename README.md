@@ -346,8 +346,11 @@ Dense-F16 batching via `EXLLAMA_MTP_BATCHED_VERIFY=1` remains opt-in.
 
 Batched verification adapts draft length to accepted proposals. When matches
 stay low, it pauses drafting and later tries a one-token probe. Set
-`EXLLAMA_MTP_ADAPTIVE=0` to compare fixed-length batches. Packed verification
-keeps this policy enabled by default. Low-acceptance workloads can still benefit
+`EXLLAMA_MTP_ADAPTIVE=0` to compare fixed-length batches. With adaptive
+verification enabled, `EXLLAMA_MTP_CONFIDENCE=1` experimentally reduces the
+next draft budget by one (minimum one) when the target's mean raw probability
+for a verified block's proposals is below 0.5. Confidence does not change
+sampling or the default adaptive policy. Low-acceptance workloads can still benefit
 from eager verification; matching sampled completions does not guarantee
 bit-identical greedy output to eager kernels.
 
