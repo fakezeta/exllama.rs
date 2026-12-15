@@ -22,6 +22,9 @@ mod gpu;
 mod http;
 mod json;
 mod kv_cache_quant;
+mod kv_disk;
+#[cfg(any(test, feature = "gpu-cuda"))]
+mod kv_fingerprint;
 #[cfg(any(test, feature = "gpu-cuda"))]
 mod kv_pages;
 mod kv_ram;
@@ -70,6 +73,7 @@ struct Cli {
     kv_cache_pages: Option<NonZeroUsize>,
     kv_evict_quantum: Option<NonZeroUsize>,
     kv_offload_ram_bytes: Option<usize>,
+    kv_offload_disk: Option<(std::path::PathBuf, u64)>,
     /// Compute backend: "auto" (best available), "blas", "gpu", "scalar".
     compute: String,
     /// Number of decoding instances sharing the loaded weights.
@@ -110,6 +114,7 @@ fn print_usage() {
                --kv-cache-pages <N>  Shared CUDA KV pool of N 256-token pages (opt-in)\n\
                --kv-evict-quantum <N>  Yield every N decode tokens under contention (requires paging)\n\
                --kv-offload-ram <MiB>  Bound pinned RAM for paused requests (requires eviction)\n\
+               --kv-offload-disk <dir>:<GiB>  Persist text KV in a private SSD directory (requires eviction)\n\
                --compute <BACKEND>   auto (best, default) | blas | gpu | scalar\n\
                --instances <N>       Concurrent decoding instances (default 1)\n\
                --decode-batch-size <N>  Maximum requests per decode batch (1..=64, default 8)\n\
@@ -141,6 +146,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         kv_cache_pages: None,
         kv_evict_quantum: None,
         kv_offload_ram_bytes: None,
+        kv_offload_disk: None,
         compute: "auto".into(),
         instances: 1,
         decode_batch_size: engine::DEFAULT_DECODE_BATCH_SIZE,
@@ -227,6 +233,19 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                         .ok_or("--kv-offload-ram must be a positive, representable MiB budget")?,
                 );
             }
+            "--kv-offload-disk" => {
+                let spec = value()?;
+                let (dir, gib) = spec
+                    .rsplit_once(':')
+                    .filter(|(dir, _)| !dir.is_empty())
+                    .ok_or("--kv-offload-disk must be <dir>:<budgetGiB>")?;
+                let bytes = gib
+                    .parse::<std::num::NonZeroU64>()
+                    .ok()
+                    .and_then(|n| n.get().checked_mul(1 << 30))
+                    .ok_or("--kv-offload-disk requires a positive, representable GiB budget")?;
+                cli.kv_offload_disk = Some((dir.into(), bytes));
+            }
             "--compute" => {
                 cli.compute = value()?;
                 if !matches!(cli.compute.as_str(), "auto" | "blas" | "gpu" | "scalar") {
@@ -287,7 +306,74 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     if cli.kv_offload_ram_bytes.is_some() && cli.kv_evict_quantum.is_none() {
         return Err("--kv-offload-ram requires --kv-evict-quantum and --kv-cache-pages".into());
     }
+    if cli.kv_offload_disk.is_some() && cli.kv_evict_quantum.is_none() {
+        return Err("--kv-offload-disk requires --kv-evict-quantum and --kv-cache-pages".into());
+    }
     Ok(cli)
+}
+
+#[cfg(feature = "gpu-cuda")]
+fn disk_fingerprint(cli: &Cli, model_digest: Option<[u8; 32]>) -> Result<Vec<u8>, String> {
+    use candle_core::cuda_backend::cudarc::driver::sys;
+    use std::{fs, io};
+    let mut hash = crate::kv_fingerprint::Sha256::new();
+    hash.field(b"exllama.rs persistent CUDA text KV layout and numerics v1");
+    hash.field(&model_digest.ok_or("missing KV SSD checkpoint fingerprint")?);
+    // Also fingerprint the executable to invalidate records on a rebuild
+    // that changes numerics, even if the package version is unchanged.
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let mut build = crate::kv_fingerprint::Sha256::new();
+    io::copy(
+        &mut fs::File::open(exe).map_err(|e| e.to_string())?,
+        &mut build,
+    )
+    .map_err(|e| e.to_string())?;
+    hash.field(&build.finish());
+    let device = compute::device().ok_or("KV SSD fingerprint needs a CUDA device")?;
+    let context = device
+        .as_cuda_device()
+        .map_err(|e| e.to_string())?
+        .cuda_stream()
+        .context()
+        .clone();
+    let (major, minor) = context.compute_capability().map_err(|e| e.to_string())?;
+    let mut version = 0;
+    // CUDA writes exactly one integer to a valid output pointer.
+    unsafe { sys::cuDriverGetVersion(&mut version) }
+        .result()
+        .map_err(|e| e.to_string())?;
+    hash.field(context.name().map_err(|e| e.to_string())?.as_bytes());
+    hash.field(
+        format!(
+            "{major}.{minor}:{version}:{:?}:{:?}:{}:{}:{}:{}:{}",
+            cli.gpu_weight_mode,
+            cli.kv_cache_quant,
+            cli.context_size,
+            cli.prefill_batch_size,
+            cli.threads,
+            cli.mtp,
+            cli.draft_tokens
+        )
+        .as_bytes(),
+    );
+    let mut variables: Vec<_> = env::vars_os()
+        .filter(|(k, _)| {
+            ["EXLLAMA_", "EXL3_", "CUBLAS_", "CUDA_"]
+                .into_iter()
+                .any(|prefix| k.as_encoded_bytes().starts_with(prefix.as_bytes()))
+        })
+        .collect();
+    variables.sort();
+    for (key, value) in variables {
+        hash.field(key.as_encoded_bytes());
+        hash.field(value.as_encoded_bytes());
+    }
+    Ok(hash.finish().to_vec())
+}
+
+#[cfg(not(feature = "gpu-cuda"))]
+fn disk_fingerprint(_: &Cli, _model_digest: Option<[u8; 32]>) -> Result<Vec<u8>, String> {
+    Err("--kv-offload-disk requires the gpu-cuda feature".into())
 }
 
 fn main() -> ExitCode {
@@ -344,6 +430,7 @@ fn main() -> ExitCode {
         cli.gpu_weight_mode,
         cli.kv_cache_quant,
         cli.kv_cache_pages.map(NonZeroUsize::get),
+        cli.kv_offload_disk.is_some(),
         cli.mtp.then_some(cli.draft_tokens),
         cli.vision,
     ) {
@@ -379,7 +466,7 @@ fn main() -> ExitCode {
     }
     eprintln!("[init] tokenizer loaded (vocab={})", tokenizer.vocab_size());
 
-    let name = cli.name.unwrap_or_else(|| {
+    let name = cli.name.clone().unwrap_or_else(|| {
         std::path::Path::new(&cli.model)
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -387,6 +474,7 @@ fn main() -> ExitCode {
     });
 
     eprintln!("[init] decoding instances: {}", cli.instances);
+    let disk_model_digest = model.disk_model_digest;
     let mut engine = Engine::new_with_instances(
         model.decoder,
         tokenizer,
@@ -408,6 +496,19 @@ fn main() -> ExitCode {
         eprintln!(
             "[init] pinned KV offload limit: {} MiB",
             bytes / (1024 * 1024)
+        );
+    }
+    if let Some((dir, bytes)) = &cli.kv_offload_disk {
+        if let Err(e) = disk_fingerprint(&cli, disk_model_digest)
+            .and_then(|fingerprint| engine.set_kv_offload_disk(dir, *bytes, fingerprint))
+        {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+        eprintln!(
+            "[init] KV SSD enabled: {} ({} GiB)",
+            dir.display(),
+            bytes >> 30
         );
     }
     eprintln!("[init] prefill batch size: {}", cli.prefill_batch_size);
@@ -633,6 +734,44 @@ mod tests {
             .unwrap()
             .kv_offload_ram_bytes
             .is_none());
+    }
+
+    #[test]
+    fn cli_disk_offload_accepts_drive_paths_and_rejects_bad_budgets() {
+        let cli = parse_cli(&args(&[
+            "--kv-cache-pages",
+            "16",
+            "--kv-evict-quantum",
+            "8",
+            "--kv-offload-disk",
+            r"D:\cache:2",
+        ]))
+        .unwrap();
+        assert_eq!(cli.kv_offload_disk, Some((r"D:\cache".into(), 2 << 30)));
+        assert!(parse_cli(&args(&[
+            "--kv-cache-pages",
+            "16",
+            "--kv-offload-disk",
+            "cache:2"
+        ]))
+        .is_err());
+        for invalid in [
+            "cache",
+            "cache:0",
+            ":2",
+            "cache:-1",
+            &format!("cache:{}", u64::MAX),
+        ] {
+            assert!(parse_cli(&args(&[
+                "--kv-cache-pages",
+                "16",
+                "--kv-evict-quantum",
+                "8",
+                "--kv-offload-disk",
+                invalid
+            ]))
+            .is_err());
+        }
     }
 
     #[test]

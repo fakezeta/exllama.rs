@@ -49,6 +49,13 @@ RAM. The script reports median copy-out, restore or replay times and retains
 responses for cross-arm parity. This tests one forced-eviction workload, not
 normal serving throughput.
 
+Use [`check_kv_ssd_server.py`](../tests/check_kv_ssd_server.py) with `--server`,
+`--model` and a fresh `--output` directory for SSD validation. It starts
+fresh CUDA server processes against the same directory, checks exact
+completion/logprobs versus a no-SSD request, requires a post-restart hit and
+actual parked SSD restores, then verifies misses after a KV-width change
+and checksum corruption. Add `--mtp` for a checkpoint with an MTP head.
+
 Tests requiring extra files or real checkpoints are ignored by default. Run
 only the relevant filter with `-- --ignored --nocapture`. Named fixtures
 include `/tmp/qwen35/tokenizer.json`, `/tmp/unstable_tok.json`, and

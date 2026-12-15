@@ -351,6 +351,7 @@ impl Qwen35 {
         #[cfg_attr(not(feature = "gpu"), allow(unused_variables))] gpu_weight_mode: GpuWeightMode,
         kv_cache_quant: crate::kv_cache_quant::Mode,
         kv_pages: Option<usize>,
+        ssd_config: Option<&[u8]>,
     ) -> Result<LoadedModel, String> {
         let tc = cfg.get("text_config").unwrap_or(cfg);
 
@@ -407,6 +408,22 @@ impl Qwen35 {
             return Err("--kv-cache-pages must cover at least one full context".into());
         }
         let checkpoint = Checkpoint::open(dir, draft_tokens.is_some())?;
+        #[cfg(feature = "gpu-cuda")]
+        let disk_model_digest = if let Some(config) = ssd_config {
+            eprintln!("[init] fingerprinting checkpoint shards for KV SSD offload");
+            let mut digest = crate::kv_fingerprint::Sha256::new();
+            digest.field(config);
+            digest.field(&checkpoint.disk_digest()?);
+            Some(digest.finish())
+        } else {
+            None
+        };
+        #[cfg(not(feature = "gpu-cuda"))]
+        let disk_model_digest = if ssd_config.is_some() {
+            return Err("KV SSD requires a CUDA decoder".into());
+        } else {
+            None
+        };
         // Use shard names, not the config wrapper or loaded weight map. Some
         // checkpoints put text blocks under language_model but the plain
         // embedding under model (beside the quantized lm_head).
@@ -564,6 +581,7 @@ impl Qwen35 {
             hidden_size: cfg.hidden_size,
             vocab_size: cfg.vocab_size,
             default_enable_thinking: cfg.default_enable_thinking(),
+            disk_model_digest,
             decoder: Box::new(instance),
         })
     }
@@ -2060,6 +2078,29 @@ impl Decoder for Qwen35 {
         gpu.restore_from_ram(image)?;
         self.position = gpu.position();
         self.set_visual_prompt(visual_prompt.clone());
+        Ok(())
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    fn export_disk_kv(&self, position: usize) -> Result<crate::kv_disk::State, String> {
+        self.gpu
+            .as_ref()
+            .ok_or("KV SSD requires CUDA")?
+            .export_disk_kv(position)
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    fn import_disk_kv(
+        &mut self,
+        position: usize,
+        state: &crate::kv_disk::State,
+    ) -> Result<(), String> {
+        self.gpu
+            .as_mut()
+            .ok_or("KV SSD requires CUDA")?
+            .import_disk_kv(position, state)?;
+        self.position = position;
+        self.visual_prompt = None;
         Ok(())
     }
 

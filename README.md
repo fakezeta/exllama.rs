@@ -217,6 +217,7 @@ Run `--help` for the binary's option list. `--tokenizer` defaults to
     --kv-cache-pages <N>  Shared CUDA KV pool of N 256-token pages (opt-in)
     --kv-evict-quantum <N>  Decode tokens per turn under contention (requires paging)
     --kv-offload-ram <MiB>  Pinned host RAM cap for paused requests (requires eviction)
+    --kv-offload-disk <dir>:<GiB>  Persistent text KV storage (requires eviction)
     --compute <BACKEND>   auto (best, default) | blas | gpu | scalar
     --instances <N>       Concurrent decoding instances sharing weights (default 1)
     --vision <cpu|gpu>    Enable the vision tower (off by default)
@@ -282,7 +283,17 @@ Add `--kv-offload-ram <MiB>` to keep paused requests in pinned RAM rather
 than replaying their tokens on resume. It requires both paging and replay
 eviction flags. The cap applies to pinned images of KV, recurrent state,
 and logits, not total process RAM. If an image cannot fit, that request
-replays as before. SSD persistence is not available yet.
+uses SSD if configured, otherwise it replays as before.
+
+Use `--kv-offload-disk /private/cache:8` (Windows: `D:\cache:8`) to cap
+persistent text KV at 8 GiB. It requires paging and eviction but not a RAM
+budget. The server stores exact text-prefill prefixes and can restore them
+for a matching new request after restart. Paused inline text requests can
+also spill to SSD when RAM is unavailable. An SSD miss falls back to
+prefill or replay; an interrupted HTTP stream is not resumed. The directory
+must be private: saved state contains token IDs and is not encrypted. Only
+one server can own the directory at a time. SSD startup reads the full model
+shards to fingerprint them; keep the checkpoint immutable while serving.
 
 ## Opt-in flags and overrides
 

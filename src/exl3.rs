@@ -1876,6 +1876,28 @@ impl Checkpoint {
         Ok(Self { shards })
     }
 
+    /// Hash the exact ordered shard files (including a selected MTP sidecar)
+    /// through the same file handles used by the loader. No model-sized buffer.
+    #[cfg(feature = "gpu-cuda")]
+    pub(crate) fn disk_digest(&self) -> Result<[u8; 32], String> {
+        let mut checkpoint = crate::kv_fingerprint::Sha256::new();
+        for shard in &self.shards.files {
+            let mut digest = crate::kv_fingerprint::Sha256::new();
+            match &shard.source {
+                TensorSource::File { path, file } => {
+                    let mut file = file.borrow_mut();
+                    let err = |e| format!("fingerprint {}: {e}", path.display());
+                    file.seek(SeekFrom::Start(0)).map_err(err)?;
+                    std::io::copy(&mut *file, &mut digest).map_err(err)?;
+                }
+                #[cfg(test)]
+                TensorSource::Memory(bytes) => digest.update(bytes),
+            }
+            checkpoint.field(&digest.finish());
+        }
+        Ok(checkpoint.finish())
+    }
+
     pub(crate) fn has_tensor(&self, name: &str) -> bool {
         self.shards.has(name)
     }

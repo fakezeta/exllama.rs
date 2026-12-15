@@ -4,6 +4,10 @@ This is the source of truth for open priorities and acceptance criteria.
 For implementation details, see the [architecture guide](docs/architecture.md);
 for the historical checklist, see the [archive](docs/archive/todo.md).
 
+> **Status (v0.18.0):** CUDA KV supports quantized 2–8-bit K/V widths
+> with MTP, opt-in shared paging and replay eviction, and RAM/SSD text
+> offload. Defaults remain FP16 KV and unchanged scheduling.
+>
 > **Status (v0.17.0):** Dense Qwen3.5 supports still-image chat through a
 > config-driven Qwen-vision-family tower with deepstack taps and the
 > image-prefill reset fix, plus GPU-first MTP with CPU fallback. Eligible
@@ -28,7 +32,7 @@ for the historical checklist, see the [archive](docs/archive/todo.md).
 
 ## Current state
 
-- Branch `main`, release version `0.17.0`.
+- Branch `main`, release version `0.18.0`.
 - v0.15.1 layout validation: default features **152 passed / 12 ignored**;
   `gpu` (Candle CPU device) **201 / 12**. The native Windows build on the
   RTX 5060 Ti passed layout dispatch and both targeted CUDA FLA tests across
@@ -64,8 +68,8 @@ for the historical checklist, see the [archive](docs/archive/todo.md).
 
 Priority 1 is complete within its decode-only scheduler scope. Priority 2 was
 resolved on 2026-12-12: the owner judged the documented manual GPU-host
-protocol adequate, so no CI GPU gate is added. G3a and G3b are complete;
-G3c offload is in progress. Priority 3 stays optional. Cross-request
+protocol adequate, so no CI GPU gate is added. G3 is complete within its
+single-resident, text SSD scope. Priority 3 stays optional. Cross-request
 prefill and continuous slot
 eviction remain outside the Priority 1 scheduler scope. See the
 [contributor guide](AGENTS.md) for project constraints. **Priority 4 —
@@ -942,7 +946,7 @@ logs: `C:\Users\fakez\exllama-ab\src-tree\g3b-replay-smoke`. This validates
 concurrent serving and reclamation, not a throughput gain or a multi-resident
 batch scheduler.
 
-- G3c: RAM/SSD KV offload tiers, dependent on G3b's paging. The RAM
+- G3c (complete 2026-12-15): RAM/SSD KV offload tiers, dependent on G3b's paging. The RAM
   implementation stores one lossless pinned image per parked request.
   It charges the shared cap before pinning and falls back to replay when
   the budget is exhausted. It copies raw FP16 or packed KV segments and
@@ -950,8 +954,15 @@ batch scheduler.
   directly, synchronizing once per push or restore. On the RTX 5060 Ti,
   native serial CUDA passed **35 tests / 5 ignored**: the synthetic eager
   MTP fixture preserved bit-exact selected and top logprobs over 40 pinned
-  restores and again over 40 forced replay fallbacks. SSD persistence is
-  still open. Reference: upstream's `CPUPageCache`/`DiskPageCache`:
+  restores and again over 40 forced replay fallbacks. The SSD foundation
+  (`src/kv_disk.rs`) uses versioned, checksummed whole-prefix records, exact
+  fingerprint and token matching, atomic publication, an OS single-writer
+  lock, and a byte-bounded FIFO index rebuilt on open. The server persists
+  exact text prefill and spills parked inline text state when RAM cannot
+  hold it. Fingerprints bind full model shard/config contents and runtime
+  identity; raw CUDA KV, recurrent state, cursors and logits round-trip
+  through pageable host buffers. Prefill keys are disjoint from parked
+  decode keys; vision remains RAM/replay only. Reference: upstream's `CPUPageCache`/`DiskPageCache`:
   `--kv-offload-ram <MiB>` keeps evicted pages in pinned host memory with
   stream-ordered push/restore on the server's explicit stream, so a restore
   replaces re-prefill with H2D copies of the saved segments; `--kv-offload-disk
@@ -975,17 +986,28 @@ Replay median rebuild **1,992.854 ms**; under `--kv-offload-ram 1024`, all
 this forced-eviction workload, one fresh process per arm in fixed order.
 This is not a general throughput or peak-memory benchmark. Raw logs are
 under `C:\Users\fakez\exllama-ab\src-tree\g3c-replay-control` and
-`g3c-pinned-ram`. SSD restart and fingerprint acceptance remain open.
+`g3c-pinned-ram`.
+
+**G3c SSD restart acceptance (2026-12-15):** Native RTX 5060 Ti serial
+CUDA **36 passed / 5 ignored**. The disk round-trip fixture reopened raw
+FP16 and `4:6` paged state in a new arena and matched MTP drafts, logits,
+and continuation. The real `qwen3.5_08` packed HTTP test (context 1024,
+`4:6`, no MTP, 1 GiB SSD) killed and restarted the process with a shared
+cache directory. It hit a saved 921-token prefill, matched the uncached
+16-token output and logprobs exactly, and restored all eight parked
+prefixes across four overlapping short requests. A changed KV width and
+an intentionally corrupt checksum each missed and re-prefilled. No
+interrupted HTTP session was resumed. Logs:
+`C:\Users\fakez\exllama-ab\src-tree\g3c-ssd-restart`.
 
 *Acceptance:* G3a met: `--kv-cache-quant` validates independent 2–8-bit K/V
 widths and the tables report measured VRAM savings, fixed-budget context
 extension and greedy drift. G3b met: paged parity and more than 16
-concurrent long-context requests with eviction are verified above. G3c restores an
-evicted page from RAM faster than re-prefilling it on a fixture prompt,
-survives a restart from the disk tier with fingerprint invalidation tested,
-round-trips a persisted recurrent state to an identical decode continuation,
-and changes nothing while both tiers are off; synthetic tests cover all
-three without models.
+concurrent long-context requests with eviction are verified above. G3c met:
+RAM restore beats replay on the matched fixture, SSD reload survives a process
+restart and invalidates incompatible or corrupt state, and persisted recurrent
+state resumes with identical continuation. Both tiers remain opt-in;
+model-free and synthetic CUDA tests cover the storage and continuation paths.
 
 #### G4 — Speculation breadth and generation guards (L)
 

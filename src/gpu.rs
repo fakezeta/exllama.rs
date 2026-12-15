@@ -32,6 +32,8 @@ mod kv_cache_quant;
 mod kv_pages;
 #[cfg(feature = "gpu-cuda")]
 mod kv_ram;
+#[cfg(feature = "gpu-cuda")]
+mod kv_ssd;
 mod topk;
 
 trait CandleExt<T> {
@@ -887,6 +889,24 @@ impl GpuState {
                     .filter(|t| t.elem_count() != 0)
                     .cloned(),
             );
+        }
+        Ok(views)
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    fn disk_views(&self, len: usize) -> Result<Vec<(crate::kv_disk::Role, Tensor)>, String> {
+        use crate::kv_disk::Role;
+        let paged = self.paged.as_ref().ok_or("KV SSD requires paging")?;
+        let mut views = paged
+            .ram_views(len)?
+            .into_iter()
+            .map(|t| (Role::Kv, t))
+            .collect::<Vec<_>>();
+        for (conv, _, recurrent) in &self.linear {
+            if conv.elem_count() != 0 {
+                views.push((Role::Conv, conv.clone()));
+            }
+            views.push((Role::Recurrent, recurrent.clone()));
         }
         Ok(views)
     }
@@ -2257,6 +2277,110 @@ impl GpuRunner {
         s.trim_kv();
         s.logits = logits;
         s.mtp_hidden = mtp_hidden;
+        self.verification = None;
+        Ok(())
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    pub(crate) fn export_disk_kv(&self, position: usize) -> Result<crate::kv_disk::State, String> {
+        use crate::kv_disk::{Role, State};
+        if self.position() != position
+            || self.verification.is_some()
+            || self.visual_prompt.is_some()
+        {
+            return Err("KV SSD only stores fully committed text prefixes".into());
+        }
+        let mut views = self.state.disk_views(position)?;
+        views.push((
+            Role::Logits,
+            self.state
+                .logits
+                .clone()
+                .ok_or("KV SSD prefix has no logits")?,
+        ));
+        if self.mtp_layers != 0 {
+            views.push((
+                Role::MtpHidden,
+                self.state
+                    .mtp_hidden
+                    .clone()
+                    .ok_or("KV SSD prefix has no MTP state")?,
+            ));
+        }
+        Ok(State {
+            conv_cursors: self
+                .state
+                .linear
+                .iter()
+                .map(|(_, pos, _)| *pos as u32)
+                .collect(),
+            tensors: views
+                .into_iter()
+                .map(kv_ssd::export)
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    pub(crate) fn import_disk_kv(
+        &mut self,
+        position: usize,
+        image: &crate::kv_disk::State,
+    ) -> Result<(), String> {
+        use crate::kv_disk::Role;
+        let state = &mut self.state;
+        let cfg = &self.weights.cfg;
+        if position == 0
+            || position > cfg.context_size
+            || image.conv_cursors.len() != state.linear.len()
+        {
+            return Err("incompatible KV SSD position or recurrent layout".into());
+        }
+        for ((conv, _, _), &cursor) in state.linear.iter().zip(&image.conv_cursors) {
+            if cursor as usize >= conv.dim(0).ce()?.max(1) {
+                return Err("invalid KV SSD convolution cursor".into());
+            }
+        }
+        state.reserve_kv(position)?;
+        let mut views = state.disk_views(position)?;
+        if image.tensors.len() != views.len() + 1 + usize::from(self.mtp_layers != 0) {
+            return Err("incompatible KV SSD tensor count".into());
+        }
+        let dev = &self.weights.device;
+        let logits = kv_ssd::activation(
+            &image.tensors[views.len()],
+            Role::Logits,
+            cfg.vocab_size,
+            dev,
+        )?;
+        views.push((Role::Logits, logits.clone()));
+        let mtp_hidden = if self.mtp_layers != 0 {
+            let hidden = kv_ssd::activation(
+                &image.tensors[views.len()],
+                Role::MtpHidden,
+                cfg.hidden_size,
+                dev,
+            )?;
+            views.push((Role::MtpHidden, hidden.clone()));
+            Some(hidden)
+        } else {
+            None
+        };
+        for (dst, src) in views.iter().zip(&image.tensors) {
+            kv_ssd::validate(dst, src)?;
+        }
+        for ((_, dst), src) in views.iter().zip(&image.tensors) {
+            kv_ssd::upload(dst, src)?;
+        }
+        dev.synchronize().ce()?;
+        for ((_, cursor, _), &saved) in state.linear.iter_mut().zip(&image.conv_cursors) {
+            *cursor = saved as usize;
+        }
+        state.position = position;
+        state.trim_kv();
+        state.logits = Some(logits);
+        state.mtp_hidden = mtp_hidden;
+        self.visual_prompt = None;
         self.verification = None;
         Ok(())
     }
@@ -6415,6 +6539,57 @@ mod tests {
             b.reset().unwrap();
             assert_eq!(a.forward(&[1]).unwrap(), expected.forward(&[1]).unwrap());
             assert_eq!(a.forward(&[0]).unwrap(), expected.forward(&[0]).unwrap());
+        }
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_paged_kv_ssd_reopen_restores_mtp_and_continuation() {
+        let dev = Device::new_cuda(0).unwrap();
+        let context = crate::kv_pages::PAGE_ROWS + 24;
+        let weights = with_tiny_mtp(tiny_packed_weights_with_head_dim(&dev, context, 32));
+        let root = crate::testutil::TempDir::new();
+        for (i, mode) in [KvCacheMode::Fp16, "4:6".parse().unwrap()]
+            .into_iter()
+            .enumerate()
+        {
+            let start = || {
+                let mut runner = GpuRunner::new_with_pages(weights.clone(), mode, 2, 1).unwrap();
+                runner.enable_mtp(1, 3).unwrap();
+                assert!(runner.enable_kv_replay());
+                runner
+            };
+            let mut runner = start();
+            let key = crate::kv_disk::Key {
+                fingerprint: vec![i as u8],
+                tokens: (0..context - 13).map(|p| (p % 4) as u32).collect(),
+            };
+            for chunk in key.tokens.chunks(32) {
+                runner.forward_chunk(chunk, true).unwrap();
+            }
+            let position = runner.position();
+            let saved = runner.export_disk_kv(position).unwrap();
+            let logits = runner.read_logits().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let draft = runner.draft_mtp(2, 3, deadline).unwrap();
+            let expected = runner.forward(&[2, 1, 0]).unwrap();
+            drop(runner);
+            assert!(crate::kv_disk::Store::open(&root.0, 8 << 20)
+                .unwrap()
+                .put(&key, &saved)
+                .unwrap());
+            // No old model arena or store handle survives this point.
+            let restored = crate::kv_disk::Store::open(&root.0, 8 << 20)
+                .unwrap()
+                .get(&key)
+                .unwrap()
+                .unwrap();
+            let mut runner = start();
+            runner.import_disk_kv(position, &restored).unwrap();
+            assert_eq!(runner.position(), position);
+            assert_eq!(runner.read_logits().unwrap(), logits);
+            assert_eq!(runner.draft_mtp(2, 3, deadline).unwrap(), draft);
+            assert_eq!(runner.forward(&[2, 1, 0]).unwrap(), expected);
         }
     }
 

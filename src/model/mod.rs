@@ -41,6 +41,18 @@ pub(crate) trait Decoder: Any + Send {
         Err("decoder does not support pinned KV restore".into())
     }
 
+    fn export_disk_kv(&self, _position: usize) -> Result<crate::kv_disk::State, String> {
+        Err("decoder does not support KV SSD offload".into())
+    }
+
+    fn import_disk_kv(
+        &mut self,
+        _position: usize,
+        _state: &crate::kv_disk::State,
+    ) -> Result<(), String> {
+        Err("decoder does not support KV SSD restore".into())
+    }
+
     /// Advance over a nonempty chunk. Return last-token host logits only when
     /// requested and sampling on the host. Otherwise return an empty vector.
     fn advance(&mut self, ids: &[u32], need_logits: bool) -> Result<Vec<f32>, String>;
@@ -192,6 +204,7 @@ pub(crate) struct LoadedModel {
     pub hidden_size: usize,
     pub vocab_size: usize,
     pub default_enable_thinking: bool,
+    pub disk_model_digest: Option<[u8; 32]>,
 }
 
 pub(crate) fn checkpoint_dir(path: &Path) -> &Path {
@@ -247,6 +260,7 @@ pub(crate) fn load(
         gpu_weight_mode,
         crate::kv_cache_quant::Mode::Fp16,
         None,
+        false,
         draft_tokens,
         vision,
     )
@@ -261,6 +275,7 @@ pub(crate) fn load_with_kv(
     gpu_weight_mode: GpuWeightMode,
     kv_cache_quant: crate::kv_cache_quant::Mode,
     kv_pages: Option<usize>,
+    fingerprint_for_ssd: bool,
     draft_tokens: Option<usize>,
     vision: crate::vision::Mode,
 ) -> Result<LoadedModel, String> {
@@ -298,6 +313,7 @@ pub(crate) fn load_with_kv(
             gpu_weight_mode,
             kv_cache_quant,
             kv_pages,
+            fingerprint_for_ssd.then_some(raw.as_bytes()),
         ),
         _ => Err(format!("unsupported model architecture `{arch}`")),
     }

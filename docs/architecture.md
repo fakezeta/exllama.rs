@@ -132,7 +132,10 @@ not aliases that run arbitrary models through the Qwen decoder.
   CPU forward. Stored matrices are `(out, in)`; linears compute `x @ Wᵀ`.
   The tied embedding is the last fallback for `lm_head`, not a replacement
   for an untied plain or quantized head. All plain embeddings and full-attention
-  KV caches are stored in FP16; only the used slice is widened on CPU.
+  Default CPU KV caches are FP16; only the used slice is widened on CPU.
+  CUDA supports packed or FP16 KV through `--kv-cache-quant`. G3b/G3c can
+  share paged arenas and offload text state to RAM or SSD, using the
+  single-resident replay scheduler; see the KV paging guide.
 - [`tensor.rs`](../src/tensor.rs) and [`compute.rs`](../src/compute.rs) implement
   CPU math and backend selection. Threaded GEMV often wins for decode;
   `matrixmultiply::sgemm` is useful for larger matrix-matrix operations. The

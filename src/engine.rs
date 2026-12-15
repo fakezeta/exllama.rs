@@ -594,6 +594,76 @@ struct KvReplay {
     residency: crate::kv_replay::Residency,
     quantum: std::num::NonZeroUsize,
     ram: Option<std::sync::Arc<crate::kv_ram::Budget>>,
+    disk: Option<KvDisk>,
+}
+
+struct KvDisk {
+    store: Mutex<crate::kv_disk::Store>,
+    fingerprint: Vec<u8>,
+}
+
+impl KvDisk {
+    fn key(&self, prompt: &[u32], committed: &[u32]) -> crate::kv_disk::Key {
+        let mut fingerprint = self.fingerprint.clone();
+        if committed.is_empty() {
+            fingerprint.push(0); // prompt chunks only
+        } else {
+            // Prompt chunks plus singleton forwards: don't restore this as
+            // if all tokens were originally computed in prompt chunks.
+            fingerprint.push(1);
+            fingerprint.extend_from_slice(&(prompt.len() as u64).to_le_bytes());
+        }
+        let tokens = prompt.iter().chain(committed).copied().collect();
+        crate::kv_disk::Key {
+            fingerprint,
+            tokens,
+        }
+    }
+
+    fn save(&self, model: &dyn Decoder, key: &crate::kv_disk::Key, debug: bool) -> bool {
+        let result = model.export_disk_kv(key.tokens.len()).and_then(|state| {
+            self.store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(key, &state)
+                .map_err(|e| e.to_string())
+        });
+        match result {
+            Ok(written) => written,
+            Err(e) => {
+                if debug {
+                    eprintln!("[kv-ssd] save skipped: {e}");
+                }
+                false
+            }
+        }
+    }
+
+    fn restore(&self, model: &mut dyn Decoder, key: &crate::kv_disk::Key, debug: bool) -> bool {
+        let result = self
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key);
+        match result {
+            Ok(Some(state)) => match model.import_disk_kv(key.tokens.len(), &state) {
+                Ok(()) => true,
+                Err(e) => {
+                    if debug {
+                        eprintln!("[kv-ssd] incompatible state, replaying: {e}");
+                    }
+                    false
+                }
+            },
+            Ok(None) => false,
+            Err(e) => {
+                if debug {
+                    eprintln!("[kv-ssd] read failed, replaying: {e}");
+                }
+                false
+            }
+        }
+    }
 }
 
 pub struct Engine {
@@ -724,6 +794,7 @@ impl Engine {
             residency: crate::kv_replay::Residency::default(),
             quantum,
             ram: None,
+            disk: None,
         });
         self.decode_batch = None;
         self.admission.limit = MAX_REPLAY_REQUESTS;
@@ -736,6 +807,25 @@ impl Engine {
             .as_mut()
             .expect("RAM offload requires replay eviction");
         replay.ram = Some(std::sync::Arc::new(crate::kv_ram::Budget::new(bytes)));
+    }
+
+    pub(crate) fn set_kv_offload_disk(
+        &mut self,
+        root: &std::path::Path,
+        budget: u64,
+        fingerprint: Vec<u8>,
+    ) -> Result<(), String> {
+        let replay = self
+            .kv_replay
+            .as_mut()
+            .ok_or("KV SSD requires replay eviction")?;
+        let store = crate::kv_disk::Store::open(root, budget)
+            .map_err(|e| format!("KV SSD {}: {e}", root.display()))?;
+        replay.disk = Some(KvDisk {
+            store: Mutex::new(store),
+            fingerprint,
+        });
+        Ok(())
     }
 
     pub(crate) fn enable_decode_batching(&mut self, max_batch_size: usize) -> bool {
@@ -831,6 +921,29 @@ impl Engine {
             return Err("empty prompt: no tokens to generate from".into());
         }
         model.reset();
+        if let Some(disk) = self.kv_replay.as_ref().and_then(|r| r.disk.as_ref()) {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err("deadline exceeded during prefill".into());
+            }
+            let debug = std::env::var_os("EXLLAMA_DEBUG").is_some();
+            let start = Instant::now();
+            let key = disk.key(prompt_ids, &[]);
+            if disk.restore(model, &key, debug) {
+                eprintln!(
+                    "[kv-ssd] restored text prefill ({} tokens)",
+                    prompt_ids.len()
+                );
+                // CUDA sampling reads the restored logits on device.
+                return Ok((Vec::new(), start.elapsed().as_secs_f64().max(1e-6)));
+            }
+            // An incompatible image may have reserved or written device rows.
+            model.reset();
+            let (logits, _) = self.prefill_chunks(model, prompt_ids, deadline, true)?;
+            if !deadline.is_some_and(|d| Instant::now() >= d) && disk.save(model, &key, debug) {
+                eprintln!("[kv-ssd] saved text prefill ({} tokens)", prompt_ids.len());
+            }
+            return Ok((logits, start.elapsed().as_secs_f64().max(1e-6)));
+        }
         self.prefill_chunks(model, prompt_ids, deadline, true)
     }
 
@@ -1094,7 +1207,7 @@ impl Engine {
                             Ok(image) => image,
                             Err(error) => {
                                 if debug {
-                                    eprintln!("[kv-ram] park failed; replaying on resume: {error}");
+                                    eprintln!("[kv-ram] park failed: {error}");
                                 }
                                 None
                             }
@@ -1102,6 +1215,17 @@ impl Engine {
                         offload_time = started.elapsed();
                         image
                     });
+                let disk = self.kv_replay.as_ref().and_then(|r| r.disk.as_ref());
+                // Prefill snapshots may include image embeddings that token
+                // IDs cannot identify. Disk parking is text-only for now.
+                let spilled = if parked.is_none() && prefill.is_none() {
+                    disk.and_then(|tier| {
+                        let key = tier.key(prompt_ids, &completion);
+                        tier.save(&**model, &key, debug).then_some((tier, key))
+                    })
+                } else {
+                    None
+                };
                 if !model.handoff(deadline) {
                     finish = "length".into();
                     break;
@@ -1116,6 +1240,15 @@ impl Engine {
                         eprintln!(
                             "[kv-ram] restored prefix: copy-out {:.3}ms, restore {:.3}ms",
                             offload_time.as_secs_f64() * 1000.0,
+                            started.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    Ok(Vec::new())
+                } else if spilled.is_some_and(|(tier, key)| tier.restore(&mut **model, &key, debug))
+                {
+                    if debug {
+                        eprintln!(
+                            "[kv-ssd] restored parked text prefix in {:.3}ms",
                             started.elapsed().as_secs_f64() * 1000.0
                         );
                     }

@@ -1,6 +1,39 @@
-# Release notes through v0.10.2
+# Release notes through v0.17.0
 
 Historical behavior and benchmark results. For current usage and limits, see the [README](../../README.md) and [improvement plan](../../IMPROVEMENT_PLAN.md).
+
+## v0.18.0 — KV cache economics (G3a–G3c)
+
+- **Quantized KV (`--kv-cache-quant fp16|K[:V]`):** independent 2–8-bit K/V
+  widths, upstream's H32 rotation and absmax FP16 scales, midpoint codes in
+  uint32 bit planes. FP16 remains the default; weights are not requantized.
+  CUDA eager and batched decode, prompt chunks, snapshots and MTP support
+  the new storage. The opt-in LM-head graph remains off by default.
+- **Shared paged KV (`--kv-cache-pages`, `--kv-evict-quantum`):** 256-token
+  pages and per-request block tables. Replay eviction admits up to 32
+  requests while making one resident at a time under contention. Paused
+  requests rebuild their state without resampling; the scheduler trades
+  throughput for memory rather than retaining multiple active residents.
+- **RAM/SSD offload (`--kv-offload-ram`, `--kv-offload-disk`):** bounded
+  pinned images avoid replay on resume; a private, checksummed, single-writer
+  SSD directory persists exact text prefixes across restarts. Incompatible
+  fingerprints and corrupt records miss safely. Vision remains RAM/replay;
+  interrupted HTTP streams are not resumed.
+
+**Measurements (RTX 5060 Ti):** the 9B/27B symmetric-width and `4:6` sweeps
+saved 224–288 MiB sampled peak at context 4096, with decode within 1% of
+FP16. All quantized modes fit the 8192-token probes within the stated board
+budgets. A 20-request forced-eviction run took 119.95 s with replay and
+40.50 s with 1 GiB pinned RAM; the 40 restores averaged 2.57 ms versus
+1,992.85 ms for token replay. The real-checkpoint SSD test hit a 921-token
+prefix after process restart, with identical outputs/logprobs, eight parked
+restores, and safe misses for changed KV width or corruption. Fixed-order,
+small workloads do not establish a general throughput or quality result.
+
+Validation: default 183 passed / 13 ignored; `gpu` 242 / 13; `grammar` 190 /
+13; native serial CUDA 36 / 5. Formatting, Clippy and `sm_80` PTX assembly
+passed. CUDA paging/replay/SSD fixtures use synthetic weights; HTTP restart
+checks use the real 0.8B checkpoint.
 
 ## v0.17.0 — grammar-constrained decoding (G2)
 
