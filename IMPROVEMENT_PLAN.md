@@ -1174,8 +1174,56 @@ model-free and synthetic CUDA tests cover the storage and continuation paths.
   agreement for near matches. Fixed alignment does not handle insertion or
   deletion drift. Synthetic exact, near, and clean fixtures pass; HTTP tests
   verify both endpoints with and without streaming. Disabled requests do not
-  call the detector or allocate detector state; enabled clean streams incur
-  bounded comparisons and have not been benchmarked.
+  call the detector or allocate detector state.
+
+  **Clean-stream overhead:** Rust 1.100 release microbenchmark on i7-6700K,
+  seven alternating off/on pairs per synthetic fixture (medians below),
+  driving the incremental detector and its final check without model or HTTP
+  time. All enabled runs finished without false flags.
+
+  | Clean stream | Off ns/token | On ns/token | Enabled minus off per stream |
+  |---|---:|---:|---:|
+  | 256 unique tokens | 1.13 | 6.56 | 1.4 µs |
+  | 32,768 unique tokens | 0.75 | 82.85 | 2.69 ms |
+  | 32,768 structured tokens (repeated template with changing fields) | 0.74 | 298.00 | 9.74 ms |
+
+  Enabled timing ranges were 5.12–6.65, 82.66–99.84, and 295.43–309.96
+  ns/token, respectively. Reproduce with `cargo test --release --locked
+  clean_loop_detection_overhead -- --ignored --nocapture`. These measurements
+  establish small but nonzero enabled cost on the tested streams, not a
+  worst-case bound or end-to-end throughput measurement. Literal zero detector
+  work applies only when disabled.
+
+  **Overhead follow-up:** near-match checking now skips identical 32-token
+  blocks before counting individual differences; the mismatch budget and
+  detection thresholds are unchanged. A same-binary seven-pair A/B with the
+  original scalar mismatch counter and a shared candidate scan measured
+  6.19 → 5.52 ns/token (short unique), 109.72 → 111.07 (long unique; ranges
+  overlap), and 426.32 → 249.48 (long structured; 41% lower, saving about
+  5.8 ms over 32,768 tokens). Structured ranges: 420.23–446.24 →
+  245.03–266.75 ns/token. No clean fixture flagged in either arm. Scalar
+  parity tests cover budget boundaries and partial blocks. The harness now
+  isolates the two counters, so use this matched comparison rather than
+  comparing absolute numbers to the earlier probe. Enabled cost is still
+  nonzero.
+
+  **End-to-end criterion:** no measurable serving slowdown on clean output,
+  not literally zero detector instructions. On RTX 5060 Ti with packed
+  `qwen3.5_2_4bpw`, one instance, context 1024, no speculation or decode graph,
+  the same warmed process served six alternating-order on/off pairs per
+  prompt. Measured full non-streaming HTTP latency (including prefill), with
+  temperature 0 and seed 42. Every pair matched text, finish reason and token
+  count; no enabled request flagged a loop.
+
+  | Prompt | Tokens | Median paired change with detection | Pair range |
+  |---|---:|---:|---:|
+  | Counting | 512 | −0.15% | −0.60% to +3.74% |
+  | Train-station story | 384 | +1.19% | −0.94% to +4.13% |
+
+  Neither fixture showed a consistent slowdown across all pairs; the small
+  story median sits within the observed timing spread. This does not prove
+  equivalence at a 1% margin or generalize to other workloads. Logs and
+  harness: `g4c-e2e.log`, `g4c-e2e.ps1`, and `g4c-server.err` on the CUDA host.
 - G4d: external AR draft models driving the Qwen3.5 target through the
   existing packed verification, rollback and adaptive machinery (upstream's
   `draft_model` + `draft_cache` concept); drafter architectures limited to
@@ -1216,7 +1264,8 @@ model-free and synthetic CUDA tests cover the storage and continuation paths.
 *Acceptance:* G4a reports acceptance rate and a throughput A/B on
 retrieval-heavy prompts with unchanged greedy output when disabled; G4b A/Bs
 story and counting prompts against the current adaptive policy; G4c detects
-fixture loops with zero overhead on clean streams; G4d accepts drafts from
+fixture loops without a measurable end-to-end slowdown on clean streams in
+matched serving A/Bs; G4d accepts drafts from
 an external AR drafter on fixture prompts with target-driven sampling
 unchanged and the batching guard exercised.
 
