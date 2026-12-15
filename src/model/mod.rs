@@ -97,13 +97,22 @@ pub(crate) trait Decoder: Any + Send {
         Err("image input requires a vision-capable decoder".into())
     }
 
+    fn configure_external_draft(&mut self, _limit: usize) {}
+
+    fn draft_argmax(&self, logits: &[f32]) -> Result<u32, String> {
+        if logits.is_empty() {
+            return Err("draft decoder did not return logits".into());
+        }
+        Ok(crate::engine::argmax(logits))
+    }
+
     /// Optionally advance the committed token and score its proposals in one
     /// target pass. A false return leaves the ordinary forward to the caller.
     fn begin_mtp_verification(
         &mut self,
         _token: u32,
         _proposals: &std::collections::VecDeque<u32>,
-        _prompt_lookup: bool,
+        _external_proposals: bool,
     ) -> Result<bool, String> {
         Ok(false)
     }

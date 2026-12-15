@@ -14,6 +14,7 @@ mod cuda_memory;
 mod draft_confidence;
 mod engine;
 mod exl3;
+mod external_draft;
 #[cfg(feature = "gpu")]
 mod fused;
 #[cfg(test)]
@@ -88,6 +89,7 @@ struct Cli {
     detect_loops: bool,
     /// Enable the Qwen3.5 MTP draft head on the selected decoder backend.
     mtp: bool,
+    draft_model: Option<String>,
     /// Maximum MTP draft tokens per round.
     draft_tokens: usize,
     /// Maximum prompt-lookup proposals per round (G4a); zero disables it.
@@ -125,7 +127,8 @@ fn print_usage() {
                --decode-batch-size <N>  Maximum requests per decode batch (1..=64, default 8)\n\
                --independent-concurrency  Run each instance independently instead of batching decode\n\
                -mtp, --mtp              Enable Qwen3.5 MTP drafting (GPU preferred)\n\
-               --draft-tokens <N>   Maximum MTP draft tokens per round (default 3)
+               --draft-model <PATH>  External Qwen3.5 text drafter (opt-in)\n\
+               --draft-tokens <N>   Maximum draft tokens per round (default 3)
                --prompt-lookup <N>  Maximum prompt-lookup proposals per round (default 0)
 \
                --detect-loops       Report sustained repetition for all requests\n\
@@ -162,6 +165,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         independent_concurrency: false,
         detect_loops: false,
         mtp: false,
+        draft_model: None,
         draft_tokens: 3,
         prompt_lookup_tokens: 0,
         vision: vision::Mode::Off,
@@ -283,6 +287,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                 };
             }
             "-mtp" | "--mtp" => cli.mtp = true,
+            "--draft-model" => cli.draft_model = Some(value()?),
             "--draft-tokens" => {
                 cli.draft_tokens = value()?.parse().map_err(|_| "invalid --draft-tokens")?;
                 if cli.draft_tokens == 0 {
@@ -314,6 +319,17 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     }
     if cli.instances == 0 || cli.instances > MAX_INSTANCES {
         return Err(format!("--instances must be in 1..={}", MAX_INSTANCES));
+    }
+    if cli.draft_model.is_some()
+        && (cli.mtp
+            || cli.prompt_lookup_tokens != 0
+            || cli.instances != 1
+            || cli.decode_batch_explicit && cli.decode_batch_size > 1
+            || cli.kv_cache_pages.is_some()
+            || cli.vision != vision::Mode::Off
+            || cli.draft_tokens > 3)
+    {
+        return Err("--draft-model requires one text-only instance, at most three draft tokens, and no MTP, prompt lookup, paged KV or cross-request batching".into());
     }
     if cli.prompt_lookup_tokens > 3 {
         return Err("--prompt-lookup must be in 0..=3".into());
@@ -395,6 +411,37 @@ fn disk_fingerprint(cli: &Cli, model_digest: Option<[u8; 32]>) -> Result<Vec<u8>
 #[cfg(not(feature = "gpu-cuda"))]
 fn disk_fingerprint(_: &Cli, _model_digest: Option<[u8; 32]>) -> Result<Vec<u8>, String> {
     Err("--kv-offload-disk requires the gpu-cuda feature".into())
+}
+
+fn load_external_draft(
+    cli: &Cli,
+    path: &str,
+    tokenizer: &str,
+    vocab: usize,
+) -> Result<model::Model, String> {
+    let draft_tokenizer = model::checkpoint_dir(std::path::Path::new(path)).join("tokenizer.json");
+    let target_bytes = std::fs::read(tokenizer).map_err(|e| format!("read {tokenizer}: {e}"))?;
+    let draft_bytes = std::fs::read(&draft_tokenizer)
+        .map_err(|e| format!("read {}: {e}", draft_tokenizer.display()))?;
+    if target_bytes != draft_bytes {
+        return Err("draft tokenizer.json must be byte-identical to the target tokenizer".into());
+    }
+    let draft = model::load_with_kv(
+        path,
+        cli.context_size,
+        cli.threads,
+        &cli.weight_mode,
+        cli.gpu_weight_mode,
+        kv_cache_quant::Mode::Fp16,
+        None,
+        false,
+        None,
+        vision::Mode::Off,
+    )?;
+    if draft.vocab_size != vocab {
+        return Err("draft and target checkpoint vocab sizes differ".into());
+    }
+    Ok(draft.decoder)
 }
 
 fn main() -> ExitCode {
@@ -481,6 +528,17 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let draft = if let Some(path) = &cli.draft_model {
+        match load_external_draft(&cli, path, &tok_path, model.vocab_size) {
+            Ok(draft) => Some(draft),
+            Err(e) => {
+                eprintln!("error: failed to load external draft model: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     let eos = model.decoder.eos_token_ids();
     if !eos.is_empty() {
         eprintln!("[init] eos_token_id from config: {eos:?}");
@@ -505,6 +563,13 @@ fn main() -> ExitCode {
         cli.instances,
     );
     engine.set_prefill_batch_size(cli.prefill_batch_size);
+    if let Some(draft) = draft {
+        if let Err(e) = engine.enable_external_draft(draft, cli.draft_tokens) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+        eprintln!("[init] external AR drafting enabled");
+    }
     if cli.detect_loops {
         engine.enable_loop_detection();
     }
@@ -913,6 +978,29 @@ mod tests {
         assert!(cli.mtp);
         assert_eq!(cli.draft_tokens, 5);
         assert!(parse_cli(&args(&["-mtp", "--draft-tokens", "0"])).is_err());
+    }
+
+    #[test]
+    fn cli_guards_external_draft_configuration() {
+        assert_eq!(
+            parse_cli(&args(&["--draft-model", "small"]))
+                .unwrap()
+                .draft_model
+                .as_deref(),
+            Some("small")
+        );
+        for extra in [
+            vec!["--mtp"],
+            vec!["--instances", "2"],
+            vec!["--decode-batch-size", "2"],
+            vec!["--vision", "cpu"],
+            vec!["--kv-cache-pages", "8"],
+            vec!["--draft-tokens", "4"],
+        ] {
+            let mut options = vec!["--draft-model", "small"];
+            options.extend(extra);
+            assert!(parse_cli(&args(&options)).is_err());
+        }
     }
 
     #[test]

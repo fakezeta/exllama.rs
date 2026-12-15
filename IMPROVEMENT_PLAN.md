@@ -1184,6 +1184,35 @@ model-free and synthetic CUDA tests cover the storage and continuation paths.
   many parallel jobs is likely not advantageous — guard the interaction
   with decode batching.
 
+  **Initial implementation, model-free fixtures:** `--draft-model PATH`
+  loads a separate dense Qwen3.5 text decoder with a byte-identical tokenizer
+  and matching vocabulary. A single target instance can verify up to three
+  external proposals through the guarded packed path without loading any MTP
+  weights; the verification path skips draft-KV writes for this target.
+  The external decoder retains a matching processed prefix and resets/replays
+  after rejection invalidates its recurrent state. Batching, paging, vision,
+  prompt lookup and MTP are excluded; constrained requests bypass drafting.
+  Fixtures check accepted rows, rejected target rollback and eager continuation,
+  external prefix replay, unchanged target samples and the batching guard.
+  **CUDA acceptance:** RTX 5060 Ti, packed `qwen3.5_9B_4.0bpw` target and
+  packed `qwen3.5_2_4bpw` drafter, context 1024, one instance, four threads,
+  target-layer graph off, greedy seed 42, thinking off, logprobs on, 96-token
+  cap. Same binary, off/on/on/off fresh processes, one counting warmup then
+  one timed request per prompt in each process. The real WDDM memory guard
+  admitted packed verification. Decode rates include draft prefill and replay.
+
+  | Prompt | Target only tok/s | External draft tok/s | Accepted per run | Target batches |
+  |---|---:|---:|---:|---:|
+  | Multiples of five | 21.95, 21.90 | 24.83, 25.39 | 72/72 | 24 |
+  | Lighthouse story | 21.82, 21.97 | 18.83, 18.72 | 5/13 | 4 |
+
+  Greedy text, finish reason and completion length matched on both fixtures;
+  token-ID/logit equality was not independently verified. Counting improved
+  about 15%; story slowed about 14%. Two repetitions on one checkpoint pair
+  do not justify a default change. G4d acceptance is met for the documented
+  single-instance scope; keep external drafting opt-in. Host artifacts:
+  `g4d.ps1`, `g4d-ab.log`, and `g4d-build.log`.
+
 *Acceptance:* G4a reports acceptance rate and a throughput A/B on
 retrieval-heavy prompts with unchanged greedy output when disabled; G4b A/Bs
 story and counting prompts against the current adaptive policy; G4c detects

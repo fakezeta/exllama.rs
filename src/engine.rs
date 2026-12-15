@@ -743,6 +743,7 @@ pub struct Engine {
     /// Independent instances sharing the loaded weights (Arc-shared core).
     models: Vec<Mutex<Model>>,
     decode_batch: Option<DecodeBatcher>,
+    external_draft: Option<(Mutex<Model>, usize)>,
     kv_replay: Option<KvReplay>,
     #[cfg(test)]
     kv_evictions: AtomicUsize,
@@ -824,6 +825,7 @@ impl Engine {
             prefill_batch_size: std::num::NonZeroUsize::new(DEFAULT_PREFILL_BATCH_SIZE).unwrap(),
             models,
             decode_batch: None,
+            external_draft: None,
             kv_replay: None,
             #[cfg(test)]
             kv_evictions: AtomicUsize::new(0),
@@ -868,6 +870,9 @@ impl Engine {
         &mut self,
         quantum: std::num::NonZeroUsize,
     ) -> Result<(), &'static str> {
+        if self.external_draft.is_some() {
+            return Err("KV replay is incompatible with external drafting");
+        }
         for model in &mut self.models {
             if !model
                 .get_mut()
@@ -915,8 +920,28 @@ impl Engine {
         Ok(())
     }
 
+    pub(crate) fn enable_external_draft(
+        &mut self,
+        draft: Model,
+        limit: usize,
+    ) -> Result<(), String> {
+        if self.models.len() != 1
+            || self.decode_batch.is_some()
+            || self.kv_replay.is_some()
+            || !(1..=3).contains(&limit)
+        {
+            return Err("external drafting requires one instance, no batching or replay, and 1..=3 proposals".into());
+        }
+        self.models[0]
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .configure_external_draft(limit);
+        self.external_draft = Some((Mutex::new(draft), limit));
+        Ok(())
+    }
+
     pub(crate) fn enable_decode_batching(&mut self, max_batch_size: usize) -> bool {
-        if self.kv_replay.is_some() {
+        if self.kv_replay.is_some() || self.external_draft.is_some() {
             return false;
         }
         let width = self.models.len().min(max_batch_size);
@@ -1243,6 +1268,19 @@ impl Engine {
         let mut proposed_count = 0usize;
         let mut accepted_count = 0usize;
         let mut verification_batches = 0usize;
+        let mut drafter_guard = self
+            .external_draft
+            .as_ref()
+            .filter(|_| !constrained)
+            .map(|(model, _)| model.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut drafter = drafter_guard
+            .as_mut()
+            .map(|model| crate::external_draft::Draft::new(&mut ***model));
+        let mut draft_prefix = if drafter.is_some() {
+            prompt_ids.to_vec()
+        } else {
+            Vec::new()
+        };
         let mut prompt_lookup = PromptLookupSpeculator::new(self.prompt_lookup_tokens);
         if self.prompt_lookup_tokens != 0 && !constrained {
             prompt_lookup.seed(prompt_ids);
@@ -1543,6 +1581,9 @@ impl Engine {
             if self.prompt_lookup_tokens != 0 && !constrained {
                 prompt_lookup.push(tok);
             }
+            if drafter.is_some() {
+                draft_prefix.push(tok);
+            }
 
             // Reasoning delimiters toggle the output stream but are never
             // emitted. They must still be fed through the model: skipping
@@ -1610,7 +1651,15 @@ impl Engine {
                     .as_mut()
                     .map_or(remaining, |policy| policy.budget(remaining));
                 if budget != 0 {
-                    draft = if self.prompt_lookup_tokens != 0 {
+                    draft = if let Some(drafter) = &mut drafter {
+                        let (_, limit) = self.external_draft.as_ref().unwrap();
+                        drafter.propose(
+                            &draft_prefix,
+                            budget.min(*limit),
+                            self.prefill_batch_size.get(),
+                            deadline,
+                        )?
+                    } else if self.prompt_lookup_tokens != 0 {
                         let mut proposals = prompt_lookup.propose();
                         proposals.truncate(budget);
                         proposals
@@ -1638,7 +1687,7 @@ impl Engine {
                         verified = model.begin_mtp_verification(
                             tok,
                             &draft,
-                            self.prompt_lookup_tokens != 0,
+                            self.prompt_lookup_tokens != 0 || drafter.is_some(),
                         )?;
                         verification_batches += usize::from(verified);
                         #[cfg(feature = "gpu")]
@@ -2361,6 +2410,53 @@ mod tests {
         end: TOK_THINK_END,
     };
     use super::*;
+
+    #[test]
+    fn external_draft_preserves_target_sampling_and_guards_batching() {
+        let prompt = vec![10u32, 20, 30, 10];
+        let params = Params {
+            max_tokens: 12,
+            temperature: 0.0,
+            logprobs: true,
+            ..Params::default()
+        };
+        let mut engine = tiny_engine();
+        let baseline = engine
+            .generate(prompt.clone(), &params, false, false, |_, _| true)
+            .unwrap();
+        engine
+            .enable_external_draft(crate::model::tiny(), 3)
+            .unwrap();
+        assert!(!engine.enable_decode_batching(2));
+        let result = engine
+            .generate(prompt, &params, false, false, |_, _| true)
+            .unwrap();
+        assert_eq!(baseline.text, result.text);
+        assert_eq!(baseline.finish_reason, result.finish_reason);
+        assert_eq!(
+            baseline
+                .logprobs
+                .iter()
+                .map(|p| p.token_id)
+                .collect::<Vec<_>>(),
+            result
+                .logprobs
+                .iter()
+                .map(|p| p.token_id)
+                .collect::<Vec<_>>()
+        );
+        let mut multi = Engine::new_with_instances(
+            crate::model::tiny(),
+            Tokenizer::tiny(),
+            "test".into(),
+            64,
+            false,
+            2,
+        );
+        assert!(multi
+            .enable_external_draft(crate::model::tiny(), 3)
+            .is_err());
+    }
 
     #[test]
     fn prompt_lookup_proposes_the_earlier_continuation() {

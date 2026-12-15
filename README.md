@@ -222,6 +222,7 @@ Run `--help` for the binary's option list. `--tokenizer` defaults to
     --instances <N>       Concurrent decoding instances sharing weights (default 1)
     --vision <cpu|gpu>    Enable the vision tower (off by default)
     -mtp, --mtp           Enable MTP on the selected decoder backend
+    --draft-model <PATH>  Use an external Qwen3.5 text drafter (opt-in)
     --draft-tokens <N>   Maximum draft proposals per round (default 3; positive)
     --prompt-lookup <N>  Maximum prompt-lookup proposals per round (default 0; requires --mtp)
     --decode-batch-size <N>  Maximum requests per decode batch (1..=64; default 8)
@@ -297,6 +298,18 @@ one server can own the directory at a time. SSD startup reads the full model
 shards to fingerprint them; keep the checkpoint immutable while serving.
 
 ## Opt-in flags and overrides
+
+**External drafting:** Pass `--draft-model /path/to/smaller-checkpoint`
+with the usual `--model` target. Both must be supported dense Qwen3.5
+checkpoints with the same vocabulary size and byte-identical tokenizer files.
+The drafter uses the selected compute backend and does not load an MTP head.
+The target still samples every output token; eligible packed CUDA targets
+can verify multiple proposals at once, with eager fallback. This initial
+path supports one text-only instance and one to three proposals per round.
+It cannot be combined with MTP, prompt lookup, vision, paged KV, or
+cross-request decode batching. It is bypassed for grammar-constrained
+requests. Rejection can require replaying the committed prefix on the
+external drafter, so this is not a guaranteed speedup.
 
 **MTP drafting:** Pass `--mtp` to enable it. With the default `--compute auto`,
 the target and draft head both run on CUDA or Metal when available, otherwise

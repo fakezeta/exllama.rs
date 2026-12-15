@@ -2165,16 +2165,34 @@ impl Decoder for Qwen35 {
     }
 
     #[cfg(feature = "gpu")]
+    fn configure_external_draft(&mut self, limit: usize) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.configure_external_draft(limit);
+        }
+    }
+
+    fn draft_argmax(&self, logits: &[f32]) -> Result<u32, String> {
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = &self.gpu {
+            return gpu.draft_argmax();
+        }
+        if logits.is_empty() {
+            return Err("draft decoder did not return logits".into());
+        }
+        Ok(crate::engine::argmax(logits))
+    }
+
+    #[cfg(feature = "gpu")]
     fn begin_mtp_verification(
         &mut self,
         token: u32,
         proposals: &std::collections::VecDeque<u32>,
-        prompt_lookup: bool,
+        external_proposals: bool,
     ) -> Result<bool, String> {
         let Some(gpu) = &mut self.gpu else {
             return Ok(false);
         };
-        let started = gpu.begin_speculative_verification(token, proposals, prompt_lookup)?;
+        let started = gpu.begin_speculative_verification(token, proposals, external_proposals)?;
         self.position = gpu.position();
         Ok(started)
     }

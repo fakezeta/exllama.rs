@@ -1335,6 +1335,7 @@ pub(crate) struct GpuRunner {
     mtp_layers: usize,
     draft_tokens: usize,
     batched_verify: bool,
+    external_draft_limit: usize,
     #[cfg(feature = "gpu-cuda")]
     packed_verify: bool,
     #[cfg(feature = "gpu-cuda")]
@@ -1537,6 +1538,7 @@ impl GpuRunner {
             mtp_layers: 0,
             draft_tokens: 0,
             batched_verify,
+            external_draft_limit: 0,
             #[cfg(feature = "gpu-cuda")]
             packed_verify,
             #[cfg(feature = "gpu-cuda")]
@@ -1948,16 +1950,37 @@ impl GpuRunner {
         result
     }
 
+    pub(crate) fn configure_external_draft(&mut self, limit: usize) {
+        self.external_draft_limit = limit;
+    }
+
+    pub(crate) fn draft_argmax(&self) -> Result<u32, String> {
+        self.state
+            .logits
+            .as_ref()
+            .ok_or("missing draft logits")?
+            .argmax(0)
+            .ce()?
+            .to_scalar::<u32>()
+            .ce()
+    }
+
     pub(crate) fn adaptive_mtp_limit(&self) -> Option<usize> {
         (self.batched_verification_enabled()
             && std::env::var("EXLLAMA_MTP_ADAPTIVE").as_deref() != Ok("0"))
-        .then_some(self.draft_tokens.min(self.verification_limit()))
+        .then_some(
+            self.draft_tokens
+                .max(self.external_draft_limit)
+                .min(self.verification_limit()),
+        )
     }
 
     fn packed_verification_enabled(&self) -> bool {
         #[cfg(feature = "gpu-cuda")]
         {
-            self.packed_verify && self.mtp_layers != 0 && self.visual_prompt.is_none()
+            self.packed_verify
+                && (self.mtp_layers != 0 || self.external_draft_limit != 0)
+                && self.visual_prompt.is_none()
         }
         #[cfg(not(feature = "gpu-cuda"))]
         false
@@ -1976,7 +1999,7 @@ impl GpuRunner {
     fn batched_verification_enabled(&self) -> bool {
         self.packed_verification_enabled()
             || (self.batched_verify
-                && self.mtp_layers != 0
+                && (self.mtp_layers != 0 || self.external_draft_limit != 0)
                 && self.visual_prompt.is_none()
                 && self.activation_dtype == DType::F32
                 && self.weights.all_dense())
@@ -2073,9 +2096,9 @@ impl GpuRunner {
         &mut self,
         token: u32,
         proposals: &std::collections::VecDeque<u32>,
-        prompt_lookup: bool,
+        external_proposals: bool,
     ) -> Result<bool, String> {
-        if prompt_lookup {
+        if external_proposals {
             self.discard_unverified_suffix()?;
         }
         if proposals.is_empty() || !self.batched_verification_enabled() {
@@ -2099,7 +2122,7 @@ impl GpuRunner {
         };
         #[cfg(not(feature = "gpu-cuda"))]
         let graph_admitted = false;
-        if prompt_lookup {
+        if external_proposals && self.mtp_layers != 0 {
             // Unlike MTP drafting, lookup has not written the seed's draft KV row.
             let pos = self.state.position;
             self.state.reserve_kv(pos + proposals.len() + 1)?;
@@ -2201,7 +2224,9 @@ impl GpuRunner {
         // previous committed target hidden. Only the remaining rows are tentative.
         self.state.position = pos + 1;
         self.state.logits = Some(logits.get(0).ce()?);
-        self.state.mtp_hidden = Some(hidden.get(0).ce()?);
+        if self.mtp_layers != 0 {
+            self.state.mtp_hidden = Some(hidden.get(0).ce()?);
+        }
         self.verification = Some(MtpVerification {
             ids,
             consumed: 1,
@@ -2254,14 +2279,16 @@ impl GpuRunner {
         }
         // Repair the draft KV row: tentative drafts used draft hidden states,
         // whereas committed tokens use the preceding target hidden state.
-        let time = self.mtp_profile_start()?;
-        let prev = self.state.mtp_hidden.clone();
-        let embedding = self.weights.embedding(token, self.activation_dtype)?;
-        self.commit_mtp_kv(prev.as_ref(), &embedding, (self.state.position, None))?;
-        self.mtp_profile_end(MtpPhase::CommitDraft, time)?;
+        if self.mtp_layers != 0 {
+            let time = self.mtp_profile_start()?;
+            let prev = self.state.mtp_hidden.clone();
+            let embedding = self.weights.embedding(token, self.activation_dtype)?;
+            self.commit_mtp_kv(prev.as_ref(), &embedding, (self.state.position, None))?;
+            self.mtp_profile_end(MtpPhase::CommitDraft, time)?;
+            self.state.mtp_hidden = Some(pending.hidden.get(row).ce()?);
+        }
         self.state.position += 1;
         self.state.logits = Some(pending.logits.get(row).ce()?);
-        self.state.mtp_hidden = Some(pending.hidden.get(row).ce()?);
         pending.consumed += 1;
         if pending.consumed < pending.ids.len() {
             self.verification = Some(pending);
@@ -6311,6 +6338,51 @@ mod tests {
             batch.forward_logits(&[0], true).unwrap();
             eager.forward_loop(&[0], true).unwrap();
             compare(&batch, &eager);
+        }
+    }
+
+    #[test]
+    fn device_external_proposals_verify_and_rollback_without_mtp() {
+        let weights = tiny_forward_weights(&Device::Cpu, 4, 4, 64);
+        let mut batch = GpuRunner::new(weights.clone()).unwrap();
+        let mut eager = GpuRunner::new(weights).unwrap();
+        batch.batched_verify = true;
+        batch.configure_external_draft(3);
+        let prompt = [0, 1, 2];
+        batch.forward_loop(&prompt, true).unwrap();
+        eager.forward_loop(&prompt, true).unwrap();
+        assert!(batch
+            .begin_speculative_verification(3, &[2, 1, 0].into(), true)
+            .unwrap());
+        // Accept row 2 then substitute 3 for proposed row 1.
+        for (i, token) in [3, 2, 3, 0].into_iter().enumerate() {
+            if i != 0 {
+                batch.forward_logits(&[token], true).unwrap();
+            }
+            eager.forward_loop(&[token], true).unwrap();
+            assert_eq!(batch.position(), eager.position());
+            for (a, b) in batch
+                .state
+                .logits
+                .as_ref()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .zip(
+                    eager
+                        .state
+                        .logits
+                        .as_ref()
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap(),
+                )
+            {
+                assert!((a - b).abs() < 0.006, "{a} != {b}");
+            }
+            assert_eq!(batch.verification.is_some(), i < 2);
+            assert!(batch.state.mtp_hidden.is_none());
         }
     }
 
