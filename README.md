@@ -350,7 +350,12 @@ stay low, it pauses drafting and later tries a one-token probe. Set
 verification enabled, `EXLLAMA_MTP_CONFIDENCE=1` experimentally reduces the
 next draft budget by one (minimum one) when the target's mean raw probability
 for a verified block's proposals is below 0.5. Confidence does not change
-sampling or the default adaptive policy. Low-acceptance workloads can still benefit
+sampling or the default adaptive policy. `EXLLAMA_MTP_CONFIDENCE=2` instead
+uses upstream-style sequential MTP truncation: it learns acceptance from
+winning draft logits and stops the current draft loop once cumulative
+estimated acceptance drops below 0.4. This experimental mode is
+request-local, retains the existing admission and adaptive limits, and
+has no effect on prompt lookup. Low-acceptance workloads can still benefit
 from eager verification; matching sampled completions does not guarantee
 bit-identical greedy output to eager kernels.
 

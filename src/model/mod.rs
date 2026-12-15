@@ -135,6 +135,7 @@ pub(crate) trait Decoder: Any + Send {
         _token: u32,
         _remaining: usize,
         _deadline: std::time::Instant,
+        _keep_drafting: Option<&mut dyn FnMut(f32) -> bool>,
     ) -> Result<std::collections::VecDeque<u32>, String> {
         Ok(std::collections::VecDeque::new())
     }

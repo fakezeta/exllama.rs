@@ -1055,7 +1055,111 @@ model-free and synthetic CUDA tests cover the storage and continuation paths.
   raw target probability from its preceding verification row, without consuming
   the pending block. Mean confidence below 0.5 caps the next non-skipped draft
   budget one token below the adaptive width (minimum one). The acceptance-driven
-  width and default policy are unchanged. Story/counting CUDA A/B pending.
+  width and default policy are unchanged.
+
+  **CUDA A/B (2026-12-15):** RTX 5060 Ti, packed `qwen3.5_9B_mtp_bench`,
+  context 512, one instance, four threads, target graph off, greedy seed 42,
+  thinking off, logprobs on, 160-token cap. Same binary, fresh processes in
+  off/on/on/off order; each warmed up on counting, then timed counting and
+  story. Throughput is decode-only:
+
+  | Prompt | Gate off tok/s | Gate on tok/s | Accepted per run, off → on | Greedy text parity |
+  |---|---:|---:|---:|---|
+  | Counting | 55.01, 53.86 | 49.33, 57.66 | 119/121 → 119/121 | Matched |
+  | Story | 38.28, 40.54 | 45.74, 44.85 | 32/64 → 20/38 | Diverged between arms |
+
+  Story output repeated within each arm, but its text hash changed between
+  arms; the story throughput comparison therefore does not establish an
+  equal-output speedup. Counting shows no consistent gain. Keep the gate
+  opt-in. Logs and script: `g4b-ab.log`, `g4b-*.err`, `g4b.ps1` in the CUDA
+  host scratch checkout.
+
+  **Divergence trace:** reran the story with top-5 logprobs in adaptive,
+  confidence-gated, and eager MTP modes. The first difference was completion
+  token 75, after `her hands stained`: adaptive favored ` black` over ` with`
+  by 0.00946 nats; gated and eager reported equal logprobs for those tokens
+  and both chose ` with`. Gated and eager matched all 160 returned token
+  strings. This supports a near-tie numerical explanation on this fixture;
+  it is not a forced-width rollback test. Trace responses and logs are
+  `g4b-trace-*.json` and `g4b-trace.log` on the CUDA host.
+
+  **Default-promotion follow-up:** the forced-prefix fixture now changes packed
+  target widths (4, 2, 3, 4), reads confidence without consuming pending rows,
+  compares it against softmax, and checks exact committed KV/DeltaNet state for
+  every prefix against the same-forward oracle. The targeted test passed on
+  both Candle CPU and RTX 5060 Ti. The exact oracle intentionally separates
+  rollback errors from eager-vs-packed rounding; the real story trace above
+  provides the eager comparison.
+
+  Confidence now normalizes only the selected probabilities, not the whole
+  vocabulary tensor, and copies just those scalars back. A separate synchronized
+  profile measured 0.25–0.30 ms per verification block (3.1–10.3 ms per warmed
+  request); this is not a matched measurement against the old softmax path.
+  The unprofiled same-binary A/B used the same setup as above, off/on/on/off,
+  with two counting and two fiction prompts. Decode tok/s, two warmed runs
+  per arm:
+
+  | Prompt | Gate off | Gate on | Greedy output |
+  |---|---:|---:|---|
+  | Comma-separated counting | 56.21, 52.92 | 51.53, 55.71 | Matched |
+  | Clockmaker story | 39.23, 40.37 | 45.32, 42.84 | Diverged |
+  | Numbered item list | 58.38, 55.08 | 55.01, 56.45 | Matched |
+  | Greenhouse mystery | 43.71, 42.69 | 42.91, 41.98 | Matched |
+
+  **Decision: close G4b as validated, opt-in.** Promotion requires a repeatable
+  equal-output gain on low-acceptance prompts, no meaningful regression on
+  high-acceptance prompts, and no unexplained drift. The matching-output
+  low-acceptance mystery did not improve (20/45 → 22/53 accepted); the faster
+  clockmaker arm changed output. No credible default gain was established.
+  Full serial CUDA suite: 36 passed / 5 ignored. Candle CPU device suite:
+  248 passed / 13 ignored. Host artifacts: `g4b-promote.ps1`,
+  `g4b-promote.log`, `g4b-promote-test.log`, and `g4b-serial.log`.
+
+  **Selective-gate follow-up:** a scratch variant only measured confidence
+  when the acceptance-driven width was below its maximum. The held-out suite
+  used the same packed 9B checkpoint and off/on/on/off protocol, with two new
+  structured and two new fiction prompts. Same-binary decode tok/s (two
+  warmed runs per arm):
+
+  | Prompt | Gate off | Selective gate | Accepted in both arms |
+  |---|---:|---:|---:|
+  | Multiples of five | 54.22, 55.06 | 55.67, 57.25 | 119/120 |
+  | Lighthouse story | 47.79, 47.82 | 45.13, 45.50 | 10/21 |
+  | ISO dates | 57.82, 57.03 | 57.42, 58.86 | 120/120 |
+  | Overnight train | 48.34, 46.76 | 46.88, 47.02 | 7/18 |
+
+  Greedy text, finish reasons and target batch counts matched on all four.
+  The separate profile measured 0–1 confidence reads on the high-acceptance
+  prompts and 4–5 on fiction (at most 1.18 ms per warmed request). Neither
+  low-acceptance prompt cleared the +5% equal-output promotion bar; the
+  lighthouse ran about 5% slower. No gate variant was promoted, and the
+  selective mode was not retained. Host logs: `g4b-selective.log`.
+
+  **Upstream-style alternative:** `EXLLAMA_MTP_CONFIDENCE=2` ports the
+  sequential algorithm from ExLlamaV3 `813d9d3`. It learns from winning
+  draft logits and target acceptance through the first mismatch, keeps the
+  current candidate, and skips later draft forwards when cumulative reach
+  falls below 0.4. Unlike upstream's generator-wide statistics, calibration
+  is per completion; the server's existing adaptive and VRAM limits still
+  apply. The mode is experimental and does not apply to prompt lookup.
+  **CUDA A/B:** same packed 9B checkpoint, context 1024, 384-token cap,
+  off/2/2/off order, fresh processes, one warmup then four timed prompts.
+  Greedy text, finish reasons, proposal counts, accepted counts and target
+  batch counts matched in both arms. Decode tok/s, two warmed runs per arm:
+
+  | Prompt | Gate off | Sequential truncation | Accepted in both arms |
+  |---|---:|---:|---:|
+  | Multiples of five | 53.77, 57.34 | 52.58, 55.75 | 287/288 |
+  | Lighthouse story | 47.24, 46.40 | 46.38, 47.41 | 21/45 |
+  | ISO dates | 57.17, 56.85 | 56.03, 58.10 | 288/288 |
+  | Overnight train | 45.61, 45.76 | 45.58, 45.55 | 37/73 |
+
+  No draft work was saved in this comparison. The lighthouse never offered
+  enough drafts to reach the 64-label burn-in; the train spent 304 steps in
+  the existing adaptive cooldown and produced only 73 proposals. This tests
+  request-local calibration layered on our adaptive policy, not upstream's
+  generator-wide calibration. No promotion. Host artifacts: `g4b-seq.ps1`,
+  `g4b-seq.log`, and `g4b-seq-build.log`.
 - G4c: streaming loop detection (upstream's `loop_detect.py` concept: exact
   or near span repetition), host-side std-only; policy is a metadata flag or
   an optional stop.

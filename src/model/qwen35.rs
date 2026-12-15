@@ -1639,10 +1639,11 @@ impl Qwen35 {
         mut token: u32,
         remaining: usize,
         deadline: std::time::Instant,
+        mut keep_drafting: Option<&mut dyn FnMut(f32) -> bool>,
     ) -> Result<std::collections::VecDeque<u32>, String> {
         #[cfg(feature = "gpu")]
         if let Some(gpu) = &mut self.gpu {
-            return gpu.draft_mtp(token, remaining, deadline);
+            return gpu.draft_mtp_with_confidence(token, remaining, deadline, keep_drafting);
         }
         let mut draft = std::collections::VecDeque::new();
         let count = self
@@ -1663,6 +1664,11 @@ impl Qwen35 {
             let logits = self.linear(&previous, "lm_head.weight")?;
             token = crate::engine::argmax(&logits);
             draft.push_back(token);
+            if let Some(keep) = &mut keep_drafting {
+                if !keep(logits[token as usize]) {
+                    break;
+                }
+            }
         }
         // Target forwards overwrite these tentative KV rows as they commit
         // tokens. Later draft rounds read only rows below the target position.
@@ -2195,7 +2201,7 @@ impl Decoder for Qwen35 {
     #[cfg(feature = "gpu")]
     fn proposal_confidence(&mut self) -> Result<Vec<f32>, String> {
         self.gpu
-            .as_ref()
+            .as_mut()
             .map_or(Ok(Vec::new()), |gpu| gpu.proposal_confidence())
     }
 
@@ -2213,8 +2219,9 @@ impl Decoder for Qwen35 {
         token: u32,
         remaining: usize,
         deadline: std::time::Instant,
+        keep_drafting: Option<&mut dyn FnMut(f32) -> bool>,
     ) -> Result<std::collections::VecDeque<u32>, String> {
-        Qwen35::draft_mtp(self, token, remaining, deadline)
+        Qwen35::draft_mtp(self, token, remaining, deadline, keep_drafting)
     }
 }
 
@@ -3030,15 +3037,31 @@ mod tests {
         model.advance(&[3], true).unwrap();
         let snapshot = model.snapshot();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let draft = model.draft_mtp(4, 8, deadline).unwrap();
+        let draft = model.draft_mtp(4, 8, deadline, None).unwrap();
+        let mut scores = Vec::new();
+        let short = model
+            .draft_mtp(
+                4,
+                8,
+                deadline,
+                Some(&mut |score| {
+                    scores.push(score);
+                    false
+                }),
+            )
+            .unwrap();
+        assert_eq!(short.len(), 1);
+        assert_eq!(short.front(), draft.front());
+        assert_eq!(scores.len(), 1);
+        assert!(scores[0].is_finite());
         assert_eq!(draft.len(), 3);
         assert_eq!(model.position, 3);
         let logits = model.advance(&[4, 5], true).unwrap();
 
         let mut choice = model.spawn();
         choice.restore(&snapshot);
-        assert_eq!(choice.draft_mtp(4, 8, deadline).unwrap(), draft);
-        assert_eq!(choice.draft_mtp(4, 1, deadline).unwrap().len(), 1);
+        assert_eq!(choice.draft_mtp(4, 8, deadline, None).unwrap(), draft);
+        assert_eq!(choice.draft_mtp(4, 1, deadline, None).unwrap().len(), 1);
         assert_eq!(choice.advance(&[4, 5], true).unwrap(), logits);
         assert_eq!(choice.snapshot().full, model.snapshot().full);
     }

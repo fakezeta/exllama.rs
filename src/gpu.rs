@@ -1300,6 +1300,7 @@ enum MtpPhase {
     DraftPick,
     VerifyLayers,
     VerifyLmHead,
+    Confidence,
     CommitDraft,
     Rollback,
     EagerLayers,
@@ -1307,12 +1308,13 @@ enum MtpPhase {
 }
 
 impl MtpPhase {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::DraftLayers,
         Self::DraftLmHead,
         Self::DraftPick,
         Self::VerifyLayers,
         Self::VerifyLmHead,
+        Self::Confidence,
         Self::CommitDraft,
         Self::Rollback,
         Self::EagerLayers,
@@ -1840,11 +1842,22 @@ impl GpuRunner {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn draft_mtp(
+        &mut self,
+        token: u32,
+        remaining: usize,
+        deadline: Instant,
+    ) -> Result<std::collections::VecDeque<u32>, String> {
+        self.draft_mtp_with_confidence(token, remaining, deadline, None)
+    }
+
+    pub(crate) fn draft_mtp_with_confidence(
         &mut self,
         mut token: u32,
         remaining: usize,
         deadline: std::time::Instant,
+        mut keep_drafting: Option<&mut dyn FnMut(f32) -> bool>,
     ) -> Result<std::collections::VecDeque<u32>, String> {
         self.discard_unverified_suffix()?;
         let start = self.state.position;
@@ -1907,6 +1920,20 @@ impl GpuRunner {
                 self.mtp_profile_end(MtpPhase::DraftPick, time)?;
                 previous = Some(hidden);
                 proposals.push_back(token);
+                if let Some(keep) = &mut keep_drafting {
+                    let score = logits
+                        .narrow(0, token as usize, 1)
+                        .ce()?
+                        .to_dtype(DType::F32)
+                        .ce()?
+                        .squeeze(0)
+                        .ce()?
+                        .to_scalar::<f32>()
+                        .ce()?;
+                    if !keep(score) {
+                        break;
+                    }
+                }
             }
             Ok(proposals)
         })();
@@ -2185,7 +2212,8 @@ impl GpuRunner {
         Ok(())
     }
 
-    pub(crate) fn proposal_confidence(&self) -> Result<Vec<f32>, String> {
+    pub(crate) fn proposal_confidence(&mut self) -> Result<Vec<f32>, String> {
+        let time = self.mtp_profile_start()?;
         let Some(pending) = &self.verification else {
             return Ok(Vec::new());
         };
@@ -2199,13 +2227,19 @@ impl GpuRunner {
             .ce()?;
         let indices =
             Tensor::from_slice(proposals, (proposals.len(), 1), &self.weights.device).ce()?;
-        softmax_last_dim(&rows, 1)?
+        let shifted = rows.broadcast_sub(&rows.max_keepdim(1).ce()?).ce()?;
+        let weights = shifted.exp().ce()?;
+        let probability = weights
             .gather(&indices, 1)
+            .ce()?
+            .div(&weights.sum_keepdim(1).ce()?)
             .ce()?
             .flatten_all()
             .ce()?
             .to_vec1::<f32>()
-            .ce()
+            .ce()?;
+        self.mtp_profile_end(MtpPhase::Confidence, time)?;
+        Ok(probability)
     }
 
     fn consume_verified_row(&mut self, token: u32) -> Result<bool, String> {
@@ -6688,7 +6722,7 @@ mod tests {
         }
     }
 
-    /// Force the same four inputs regardless of either sampler's choices.
+    /// Force the same inputs regardless of either sampler's choices.
     /// A direct state retained at the chosen prefix inside that *same* packed
     /// forward is the oracle; a separate eager pass would mix rounding
     /// differences into the rollback check.
@@ -6698,10 +6732,16 @@ mod tests {
         ids: [u32; 4],
         replacement: u32,
     ) {
+        for width in [4, 2, 3, 4] {
+            check_forced_mtp_width(r, prompt, &ids[..width], replacement);
+        }
+    }
+
+    fn check_forced_mtp_width(r: &mut GpuRunner, prompt: &[u32], ids: &[u32], replacement: u32) {
         assert!(!r.weights.all_dense());
         assert!(r.weights.supports_packed_prefill());
         assert!(r.mtp_layers > 0);
-        for accepted in 0..=3 {
+        for accepted in 0..ids.len() {
             let keep = accepted + 1; // includes the already committed first token
             r.reset().unwrap();
             // Deliberately keep the existing eager prompt path.
@@ -6722,6 +6762,17 @@ mod tests {
             r.score_mtp_block(ids.to_vec(), GpuRunner::verification_tile(), true)
                 .unwrap();
             r.verification_oracle_prefix = None;
+            let confidence = r.proposal_confidence().unwrap();
+            let scored = r.verification.as_ref().unwrap();
+            assert_eq!(confidence.len(), ids.len() - 1);
+            for (row, (&token, &actual)) in ids[1..].iter().zip(&confidence).enumerate() {
+                let logits = scored.logits.get(row).unwrap();
+                let expected = softmax_last_dim(&logits, 0)
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap()[token as usize];
+                assert!((actual - expected).abs() < 1e-6);
+            }
 
             let keep_kv = |runner: &mut GpuRunner| -> Vec<_> {
                 (0..runner.state.full_layer_count() - runner.mtp_layers)

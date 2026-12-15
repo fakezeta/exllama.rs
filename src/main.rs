@@ -11,6 +11,7 @@ mod compute;
 mod constrained;
 #[cfg(feature = "gpu-cuda")]
 mod cuda_memory;
+mod draft_confidence;
 mod engine;
 mod exl3;
 #[cfg(feature = "gpu")]

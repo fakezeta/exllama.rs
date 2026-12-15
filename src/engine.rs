@@ -1261,8 +1261,14 @@ impl Engine {
                 0
             },
         };
+        let confidence_mode = std::env::var("EXLLAMA_MTP_CONFIDENCE");
         #[cfg(feature = "gpu")]
-        let confidence_gate = std::env::var("EXLLAMA_MTP_CONFIDENCE").as_deref() == Ok("1");
+        let confidence_gate = confidence_mode.as_deref() == Ok("1");
+        let mut calibrator = (confidence_mode.as_deref() == Ok("2")
+            && self.prompt_lookup_tokens == 0
+            && !constrained)
+            .then(crate::draft_confidence::Calibrator::default);
+        let mut draft_scores = std::collections::VecDeque::new();
         let debug = std::env::var("EXLLAMA_DEBUG").is_ok();
         const DECODE_BATCH: usize = 16;
         model.begin_mtp_profile();
@@ -1509,6 +1515,12 @@ impl Engine {
             let proposal = draft.pop_front();
             let matched_draft = proposal == Some(tok);
             if proposal.is_some() {
+                if let (Some(cal), Some(score)) = (&mut calibrator, draft_scores.pop_front()) {
+                    cal.label(score, matched_draft);
+                }
+                if !matched_draft {
+                    draft_scores.clear();
+                }
                 if let Some(policy) = &mut adaptive_mtp {
                     policy.observe(matched_draft);
                 }
@@ -1590,7 +1602,18 @@ impl Engine {
                         proposals.truncate(budget);
                         proposals
                     } else {
-                        model.draft_mtp(tok, budget, deadline)?
+                        if let Some(cal) = &mut calibrator {
+                            cal.decay();
+                            let mut reach = 1.0;
+                            let mut keep = |score| {
+                                draft_scores.push_back(score);
+                                reach *= cal.estimate(score);
+                                reach >= crate::draft_confidence::Calibrator::REACH_TARGET
+                            };
+                            model.draft_mtp(tok, budget, deadline, Some(&mut keep))?
+                        } else {
+                            model.draft_mtp(tok, budget, deadline, None)?
+                        }
                     };
                     proposed_count += draft.len();
                     if let Some(policy) = &mut adaptive_mtp {
