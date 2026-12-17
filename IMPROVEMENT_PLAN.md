@@ -1402,6 +1402,10 @@ Qwen3.5 residuals that no other phase covers, verified against upstream
   0.02): an in-place state/ring accumulation difference in the opt-in CUDA
   graph path, not a staging or kernel-math bug; tracked as a known opt-in
   divergence.
+  Future step: align the graphed recurrent path with upstream by making the
+  captured scan apply the same single FP32->FP16 rounding boundary as the
+  eager scan (or fall the compact graphed path back to the eager scan), then
+  re-run this fixture to confirm parity.
 
 *Acceptance:* G6a matches upstream Qwen3.5 rope and attention scaling on fixtures and records a long-context A/B; G6b keeps FP32 as the
 default, reports FP16 drift and VRAM savings on 9B/27B, and synthetic tests
