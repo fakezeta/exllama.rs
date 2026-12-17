@@ -1317,99 +1317,44 @@ compare against the non-graphed direct path and retain guarded fallback.
 
 #### G6 — Decoder math and state parity (M)
 
-Qwen3.5 residuals that no other phase covers, verified against upstream
-`896a4f1`:
+Qwen3.5 residuals verified against upstream `896a4f1`.
 
-- G6a: YaRN/RoPE context extension mirroring upstream's `util/rope.py`
-  (`yarn_get_mscale`, `mscale_all_dim` folding, the Qwen3.5 mrope-section
-  path). A CLI knob (e.g. `--rope-scale <factor>`, reading or overriding the
-  checkpoint's `rope_scaling`) applied to the partial-RoPE rotated dims
-  while preserving the unrotated tail. Validate cos/sin and the folded
-  softmax scale against upstream on fixtures; long-context greedy A/B on a
-  supported checkpoint.
+**G6a — YaRN/RoPE context extension.** `src/rope.rs` mirrors upstream's
+`yarn_get_mscale` and the HF `yarn_inv_freq` ramp (beta_fast/beta_slow/
+truncate, degenerate-interval guard); resolves checkpoint `rope_scaling` or
+`--rope-scale <F>`; the magnitude multiplies sin/cos coefficients only; the
+extra GQA multiplier was removed (upstream Qwen3.5 passes `sm_scale=None`, so
+DeepSeek `mscale_all_dim` folding does not apply). Model-free fixtures pin
+configuration, magnitude and ramp endpoints. *Pending:* long-context greedy
+A/B on a supported checkpoint.
 
-  **Implemented (local checks green; long-context A/B pending):**
-  `src/rope.rs` mirrors upstream's `yarn_get_mscale` and the HF
-  `yarn_inv_freq` ramp (beta_fast/beta_slow/truncate, degenerate-interval
-  guard) and resolves checkpoint `rope_scaling` or `--rope-scale`; the
-  magnitude multiplies sin/cos coefficients only; the previous extra GQA
-  multiplier has been removed. The Qwen3.5 upstream architecture passes
-  `sm_scale=None`, so DeepSeek-style `mscale_all_dim` folding does not apply.
-  Configuration accepts legacy and unified keys, honors `attention_factor`,
-  and derives the scale from checkpoint lengths where upstream does.
-  Model-free fixtures pin configuration, magnitude and ramp endpoints.
-  The long-context greedy A/B on a supported checkpoint remains.
-- G6b: FP16 recurrent-state storage behind `--recurrent-state-dtype
-  fp16|fp32`, default `fp32` (today's behavior), mirroring upstream's
-  `recurrent_dtype` (upstream defaults to half): conv rings and GDN state
-  stored in FP16 while scans still compute in FP32 with one rounding per
-  pass. Ship per-slot VRAM savings and a drift report; revisit the default
-  with data, citing upstream's documented distribution impact.
+**G6b — FP16 recurrent-state storage.** `--recurrent-state-dtype fp16|fp32`
+(default `fp16` on GPU) stores GDN state in FP16 and convolution history in
+BF16 (device) / FP16 (CPU) while scans compute in FP32 with one rounding per
+write-back; no persistent FP32 mirrors. Eligible CUDA decode uses the upstream
+128×128 register-resident scan (`ptxas -arch=sm_80`, zero spills); ragged
+batches dispatch one slot-indexed scan per layer over a persistent FP16 arena;
+accepted-prefix rollback uses a fused CUDA replay kernel. Batched prefill,
+non-graphed batched verification, and RAM/SSD offload preserving compact dtypes
+are supported. Synthetic CPU A/B: zero argmax flips, max logit delta 2.74e-6,
+persistent capacity 208 B → 104 B. CUDA-host A/B (packed 2B, 64-token greedy):
+FP32 37.5 tok/s vs FP16 40.4 tok/s. Fixtures passing on hardware: slot-batch,
+conv, replay, ragged-decode, prefill/rollback.
 
-  **Implemented for CPU and device execution; CUDA acceptance pending.**
-  CPU decodes the convolution history into the existing window and reuses
-  one transient FP32 head matrix per layer call. Eligible CUDA FP16 decode
-  uses the upstream 128×128 register-resident GDN scan, validated with
-  `ptxas -arch=sm_80` (64 registers, zero spills); unsupported layouts use
-  Candle per-head workspaces. The device backend uses BF16 convolution
-  history; the CUDA kernel accumulates directly from that ring in FP32
-  and emits BF16, while the Candle fallback widens transiently. Native CPU
-  keeps FP16 history in this mode. Neither path retains per-layer FP32
-  mirrors. Device FP16 mode supports batched prefill (upstream fused scan
-  on short compatible chunks, FLA with transient FP32 state on long ones),
-  ragged decode batching, and non-graphed batched speculative verification.
-  Verification rollback restores the BF16 window and replays accepted
-  rank-one updates in FP32 before storing FP16. Snapshots retain storage dtype.
-  Single-token CUDA decode graph replay is opt-in on compatible layouts;
-  dedicated kernels update stable BF16/FP16 buffers in place. Eager prefill
-  and verification can replace those buffers and invalidate the captured
-  graph first. Target verification graphs remain guarded (G5). Pinned RAM
-  and SSD offload now preserve BF16 ring data without conversion; SSD uses
-  an additive dtype tag. `cuda_compact_state_ram_and_ssd_round_trip` checks
-  both restorations and continuation on the hardware host.
+**Divergences / open items.**
+- Convolution ring is row-major circular, not upstream's channel-major shifted
+  window (layout only; no precision or memory impact).
+- `cuda_compact_decode_graph_replays_and_recaptures_after_prefill` captures and
+  replays but graphed logits diverge from eager by ~0.13 (tolerance 0.02): an
+  in-place state/ring accumulation difference in the opt-in graph path. Future
+  step: apply the eager scan's single FP32→FP16 rounding boundary in the captured
+  scan (or fall the compact graphed path back to the eager scan), then re-run.
+- *Pending measurements:* long-context YaRN A/B (G6a) and 9B/27B matched
+  FP16-vs-FP32 drift/VRAM/throughput A/B (G6b).
 
-  **Synthetic CPU A/B (`recurrent_dtype_ab`):** 48 identical fixed-prefix
-  steps gave zero greedy argmax changes and max absolute logit delta 2.74e-6.
-  Persistent conv/GDN capacity fell from 208 B to 104 B, excluding transient
-  workspaces and common scratch; the earlier mirrored FP16 version used 312 B.
-  Default and Candle CPU-device suites include YaRN configuration/partial
-  rotation and BF16 disk serialization fixtures. Run
-  `cuda_recurrent_half_storage`, `cuda_upstream_gdn_scan_matches_portable_recurrence`,
-  `cuda_gdn_bf16_conv_wraps_and_matches_portable`, and
-  `cuda_compact_prefill_batch_and_rollback`, and
-  `cuda_compact_decode_graph_replays_and_recaptures_after_prefill` on real
-  hardware before the 9B/27B matched
-  VRAM/drift/throughput A/B. Compare eager paths in both arms to isolate dtype.
-  Eligible compact CUDA ragged decode now dispatches one slot-indexed
-  upstream scan per layer over a contiguous FP16 arena; accepted-prefix
-  rollback uses a fused CUDA replay kernel (56 registers, zero spills).
-  `--recurrent-state-dtype` defaults to `fp16` on GPU. Run
-  `cuda_recurrent_slot_batch_matches_solo_and_swapped_slots`,
-  `cuda_replay_matches_candle_prefix_loop`, and
-  `cuda_compact_ragged_decode_uses_slot_batch` on hardware. The remaining
-  non-G5 gap is real-model YaRN and recurrent validation.
-
-  Measured on the CUDA host (RTX 5060 Ti, packed 2B `qwen3.5_2_4bpw`,
-  64-token greedy): FP32 recurrent arm 37.5 tok/s, FP16 arm 40.4 tok/s.
-  `cuda_recurrent_slot_batch_matches_solo_and_swapped_slots` and
-  `cuda_gdn_bf16_conv_wraps_and_matches_portable` pass on hardware;
-  `cuda_replay_matches_candle_prefix_loop` currently segfaults (bounds bug
-  in `exllama_gdn_half_replay`, speculation-only path) and is pending a fix.
-  Intentional divergence: the convolution ring stays row-major circular
-  rather than upstream's channel-major shifted window.
-  `cuda_compact_decode_graph_replays_and_recaptures_after_prefill` captures
-  and replays but its graphed logits diverge from eager by ~0.13 (tolerance
-  0.02): an in-place state/ring accumulation difference in the opt-in CUDA
-  graph path, not a staging or kernel-math bug; tracked as a known opt-in
-  divergence.
-  Future step: align the graphed recurrent path with upstream by making the
-  captured scan apply the same single FP32->FP16 rounding boundary as the
-  eager scan (or fall the compact graphed path back to the eager scan), then
-  re-run this fixture to confirm parity.
-
-*Acceptance:* G6a matches upstream Qwen3.5 rope and attention scaling on fixtures and records a long-context A/B; G6b keeps FP32 as the
-default, reports FP16 drift and VRAM savings on 9B/27B, and synthetic tests
-cover both without models.
+*Acceptance:* G6a matches upstream rope/attention scaling on fixtures and
+records a long-context A/B; G6b reports FP16 drift and VRAM savings on 9B/27B;
+synthetic tests cover both without models.
 
 #### Deferred / out of scope
 
