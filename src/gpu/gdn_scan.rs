@@ -221,7 +221,7 @@ pub(super) fn scan_batch(
         storage(&g, dev, rows * nvh, "g").map_err(|e| candle_core::Error::Msg(format!("batch g: {e}")))?,
         storage(&beta, dev, rows * nvh, "beta").map_err(|e| candle_core::Error::Msg(format!("batch beta: {e}")))?,
     );
-    let pool = storage(pool, dev, rows * count, "pool").map_err(|e| candle_core::Error::Msg(format!("batch pool: {e}")))?;
+    let pool = storage(pool, dev, pool.elem_count(), "pool").map_err(|e| candle_core::Error::Msg(format!("batch pool: {e}")))?;
     let mut out = unsafe { dev.alloc::<bf16>(rows * nvh * 128)? };
     let stream = dev.cuda_stream();
     let f = dev.get_or_load_custom_func(BATCH, NAME, PTX)?;
@@ -279,12 +279,13 @@ pub(super) fn replay(
     state.inplace_op1(&GraphWrite(
         |dst: &mut CudaStorage, _: &candle_core::Layout| {
             let state = dst.as_cuda_slice_mut::<f16>()?;
-            let (nvh_arg, steps_arg) = (nvh as i32, steps as i32);
+            let (nkh_arg, nvh_arg, steps_arg) = (1i32, nvh as i32, steps as i32);
             let mut args = f.builder();
             args.arg(slice::<f32>(&*decays)?)
                 .arg(slice::<f32>(&*keys)?)
                 .arg(slice::<f32>(&*deltas)?)
                 .arg(state)
+                .arg(&nkh_arg)
                 .arg(&nvh_arg)
                 .arg(&steps_arg);
             // SAFETY: each thread owns its state slice across all updates and
