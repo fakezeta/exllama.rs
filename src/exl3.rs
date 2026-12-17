@@ -2094,6 +2094,53 @@ impl Checkpoint {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn qwen4_ngram_row_matches_pinned_upstream() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/golden/qwen4_ngram_codec.json")).unwrap();
+        let words: Vec<u16> = fixture["words"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap() as u16)
+            .collect();
+        let bias: Vec<f32> = fixture["bias"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_f64().unwrap() as f32)
+            .collect();
+        let expected: Vec<f32> = fixture["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_f64().unwrap() as f32)
+            .collect();
+        let bits = fixture["bits"].as_u64().unwrap() as usize;
+        let stream = &words[1..];
+        let dim = stream.len() * 16 / bits;
+        assert_eq!(dim, expected.len());
+        let symbols: Vec<u32> = (0..dim)
+            .map(|i| {
+                let bit = i * bits;
+                let window = u32::from(stream[bit / 16])
+                    | (u32::from(stream[(bit / 16 + 1) % stream.len()]) << 16);
+                (window >> (bit % 16)) & ((1 << bits) - 1)
+            })
+            .collect();
+        let scale = super::half_to_f32(words[0]);
+        let mut max_delta = 0.0f32;
+        for i in 0..dim {
+            let mut state = 0u32;
+            for j in 0..16_usize.div_ceil(bits) {
+                state |= symbols[(i + dim - j % dim) % dim] << (j * bits);
+            }
+            let value = super::half_to_f32(super::decode_mul1(state as u16)) * scale + bias[i];
+            max_delta = max_delta.max((value - expected[i]).abs());
+        }
+        assert!(max_delta < 1e-6, "ngram row max delta {max_delta}");
+    }
+
+    #[test]
     #[ignore = "requires EXLLAMA_QWEN4_MODEL and EXLLAMA_QWEN4_EXPERT_ORACLE"]
     fn qwen4_real_expert_matches_upstream() {
         let root = std::path::PathBuf::from(
