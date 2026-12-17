@@ -1389,6 +1389,15 @@ Qwen3.5 residuals that no other phase covers, verified against upstream
   `cuda_compact_ragged_decode_uses_slot_batch` on hardware. The remaining
   non-G5 gap is real-model YaRN and recurrent validation.
 
+  Measured on the CUDA host (RTX 5060 Ti, packed 2B `qwen3.5_2_4bpw`,
+  64-token greedy): FP32 recurrent arm 37.5 tok/s, FP16 arm 40.4 tok/s.
+  `cuda_recurrent_slot_batch_matches_solo_and_swapped_slots` and
+  `cuda_gdn_bf16_conv_wraps_and_matches_portable` pass on hardware;
+  `cuda_replay_matches_candle_prefix_loop` currently segfaults (bounds bug
+  in `exllama_gdn_half_replay`, speculation-only path) and is pending a fix.
+  Intentional divergence: the convolution ring stays row-major circular
+  rather than upstream's channel-major shifted window.
+
 *Acceptance:* G6a matches upstream Qwen3.5 rope and attention scaling on fixtures and records a long-context A/B; G6b keeps FP32 as the
 default, reports FP16 drift and VRAM savings on 9B/27B, and synthetic tests
 cover both without models.

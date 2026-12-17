@@ -227,7 +227,7 @@ Run `--help` for the binary's option list. `--tokenizer` defaults to
     --instances <N>       Concurrent decoding instances sharing weights (default 1)
     --vision <cpu|gpu>    Enable the vision tower (off by default)
     --rope-scale <F>      YaRN extension factor (default: checkpoint rope_scaling)
-    --recurrent-state-dtype <M>  fp32 (default) | fp16 conv/GDN recurrent state
+    --recurrent-state-dtype <M>  fp32 | fp16 conv/GDN recurrent state (fp16 default on GPU)
     -mtp, --mtp           Enable MTP on the selected decoder backend
     --draft-model <PATH>  Use an external Qwen3.5 text drafter (opt-in)
     --draft-tokens <N>   Maximum draft proposals per round (default 3; positive)
