@@ -16,18 +16,20 @@ const NAME: &str = "exllama_gdn_half_128";
 const BATCH: &str = "exllama_gdn_half_batch";
 const PTX: &str = include_str!("../gdn_half.ptx");
 
-fn storage<'a>(
-    t: &'a Tensor,
-    dev: &CudaDevice,
-    len: usize,
-    what: &str,
-) -> Result<StorageRef<'a>> {
+fn storage<'a>(t: &'a Tensor, dev: &CudaDevice, len: usize, what: &str) -> Result<StorageRef<'a>> {
     let (storage, layout) = t.storage_and_layout();
     if t.elem_count() != len
         || !layout.is_contiguous()
         || !matches!(&*storage, Storage::Cuda(s) if s.device.id() == dev.id())
     {
-        eprintln!("gdn storage fail [{what}]: dtype={:?} count={} want={} contig={} off={}", t.dtype(), t.elem_count(), len, layout.is_contiguous(), layout.start_offset());
+        eprintln!(
+            "gdn storage fail [{what}]: dtype={:?} count={} want={} contig={} off={}",
+            t.dtype(),
+            t.elem_count(),
+            len,
+            layout.is_contiguous(),
+            layout.start_offset()
+        );
         candle_core::bail!("invalid CUDA GDN tensor layout, shape or device");
     }
     Ok(storage)
@@ -43,8 +45,8 @@ fn slice<T: CudaDType>(
 }
 
 /// Single-token BF16 convolution over the server's row-major ring.
-pub(super) fn conv_step(  // fp16/bf16 conv window
-
+pub(super) fn conv_step(
+    // fp16/bf16 conv window
     ring: &Tensor,
     x: &Tensor,
     weight: &Tensor,
@@ -73,9 +75,11 @@ pub(super) fn conv_step(  // fp16/bf16 conv window
     let x = x.to_dtype(DType::BF16)?;
     let weight = weight.to_dtype(DType::BF16)?;
     let ring = ring.contiguous()?;
-    let ring = storage(&ring, dev, hist * dim, "ring").map_err(|e| candle_core::Error::Msg(format!("conv ring: {e}")))?;
+    let ring = storage(&ring, dev, hist * dim, "ring")
+        .map_err(|e| candle_core::Error::Msg(format!("conv ring: {e}")))?;
     let x = x.contiguous()?;
-    let x = storage(&x, dev, dim, "x").map_err(|e| candle_core::Error::Msg(format!("conv x: {e}")))?;
+    let x =
+        storage(&x, dev, dim, "x").map_err(|e| candle_core::Error::Msg(format!("conv x: {e}")))?;
     let weight = storage(&weight, dev, weight.elem_count(), "weight")?;
     // SAFETY: each channel thread initializes its entire history and output.
     let mut next = unsafe { dev.alloc::<bf16>(hist * dim)? };
@@ -217,11 +221,15 @@ pub(super) fn scan_batch(
     let g = g.to_dtype(DType::F32)?;
     let beta = beta.to_dtype(DType::BF16)?;
     let (qkv, g, beta) = (
-        storage(&qkv, dev, rows * width, "qkv").map_err(|e| candle_core::Error::Msg(format!("batch qkv: {e}")))?,
-        storage(&g, dev, rows * nvh, "g").map_err(|e| candle_core::Error::Msg(format!("batch g: {e}")))?,
-        storage(&beta, dev, rows * nvh, "beta").map_err(|e| candle_core::Error::Msg(format!("batch beta: {e}")))?,
+        storage(&qkv, dev, rows * width, "qkv")
+            .map_err(|e| candle_core::Error::Msg(format!("batch qkv: {e}")))?,
+        storage(&g, dev, rows * nvh, "g")
+            .map_err(|e| candle_core::Error::Msg(format!("batch g: {e}")))?,
+        storage(&beta, dev, rows * nvh, "beta")
+            .map_err(|e| candle_core::Error::Msg(format!("batch beta: {e}")))?,
     );
-    let pool = storage(pool, dev, pool.elem_count(), "pool").map_err(|e| candle_core::Error::Msg(format!("batch pool: {e}")))?;
+    let pool = storage(pool, dev, pool.elem_count(), "pool")
+        .map_err(|e| candle_core::Error::Msg(format!("batch pool: {e}")))?;
     let mut out = unsafe { dev.alloc::<bf16>(rows * nvh * 128)? };
     let stream = dev.cuda_stream();
     let f = dev.get_or_load_custom_func(BATCH, NAME, PTX)?;
@@ -519,7 +527,8 @@ pub(super) fn scan(
     let qkv = storage(&qkv, dev, rows * width, "qkv")?;
     let g = storage(&g, dev, rows * nvh, "g")?;
     let beta = storage(&beta, dev, rows * nvh, "beta")?;
-    let read = storage(state, dev, count, "state").map_err(|e| candle_core::Error::Msg(format!("scan state: {e}")))?;
+    let read = storage(state, dev, count, "state")
+        .map_err(|e| candle_core::Error::Msg(format!("scan state: {e}")))?;
     // SAFETY: the upstream grid writes all 128 columns for each value head,
     // both in the output and in each row of the next-state buffer.
     let mut next = unsafe { dev.alloc::<f16>(count)? };
