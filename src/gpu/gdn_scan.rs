@@ -382,7 +382,7 @@ pub(super) fn graph_conv(
     }
     let (x, weight, pos) = (
         storage(x, dev, dim, "x")?,
-        storage(weight, dev, (hist + 1) * dim, "weight")?,
+        storage(weight, dev, weight.elem_count(), "weight")?,
         storage(pos, dev, 1, "pos")?,
     );
     let f = dev.get_or_load_custom_func("exllama_gdn_bf16_conv_graph", NAME, PTX)?;

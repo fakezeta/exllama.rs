@@ -2360,33 +2360,39 @@ impl GpuRunner {
                 layer.initial_state
             } else if compact {
                 let mut replay = layer.initial_state.clone();
+                let decays = Tensor::stack(
+                    &layer.updates[..consumed]
+                        .iter()
+                        .map(|u| u.decay.flatten_all().unwrap())
+                        .collect::<Vec<_>>(),
+                    0,
+                )
+                .ce()?;
+                let keys = Tensor::stack(
+                    &layer.updates[..consumed]
+                        .iter()
+                        .map(|u| u.key_column.squeeze(2).unwrap())
+                        .collect::<Vec<_>>(),
+                    0,
+                )
+                .ce()?;
+                let deltas = Tensor::stack(
+                    &layer.updates[..consumed]
+                        .iter()
+                        .map(|u| u.delta_row.flatten_all().unwrap())
+                        .collect::<Vec<_>>(),
+                    0,
+                )
+                .ce()?;
                 #[cfg(feature = "gpu-cuda")]
-                {
-                    let decays = Tensor::stack(
-                        &layer.updates[..consumed]
-                            .iter()
-                            .map(|u| u.decay.flatten_all().unwrap())
-                            .collect::<Vec<_>>(),
-                        0,
-                    )
-                    .ce()?;
-                    let keys = Tensor::stack(
-                        &layer.updates[..consumed]
-                            .iter()
-                            .map(|u| u.key_column.squeeze(2).unwrap())
-                            .collect::<Vec<_>>(),
-                        0,
-                    )
-                    .ce()?;
-                    let deltas = Tensor::stack(
-                        &layer.updates[..consumed]
-                            .iter()
-                            .map(|u| u.delta_row.flatten_all().unwrap())
-                            .collect::<Vec<_>>(),
-                        0,
-                    )
-                    .ce()?;
+                if keys.dims().last() == Some(&128) {
                     gdn_scan::replay(&replay, &decays, &keys, &deltas, consumed).ce()?;
+                } else {
+                    let mut committed = replay.to_dtype(DType::F32).unwrap();
+                    for update in &layer.updates[..consumed] {
+                        committed = update.apply(&committed).unwrap();
+                    }
+                    replay = committed.to_dtype(DType::F16).unwrap();
                 }
                 #[cfg(not(feature = "gpu-cuda"))]
                 {
