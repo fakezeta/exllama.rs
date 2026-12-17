@@ -240,8 +240,15 @@ See [AGENTS.md](AGENTS.md) and the [porting guide](docs/architecture.md#porting-
      headers with the production safetensors parser, checks tensor counts and
      indexes the checkpoint; it parses and loads one selected expert's packed
      2.5-bpw components through `PackedUpload`. The host fixture passes. This
-     is not full-checkpoint, ngram-format, or numerical dequantization parity.
-     Next validate those formats against upstream and implement eager decode
+     is not full-checkpoint or ngram-format validation. A fixed-input real
+     checkpoint expert (`layers.0.mlp.experts.0.down_proj`, 512→2048,
+     2.5 bpw/mul1) was compared with pinned upstream CUDA `exl3_gemm`: Rust
+     host F32 dequantize/matmul vs upstream FP16 output max absolute delta
+     0.00467 (threshold 0.02). The opt-in fixture is
+     `qwen4_real_expert_matches_upstream`; the development-only oracle driver
+     is `tests/qwen4_upstream_expert.py`. This covers one tensor and input,
+     not all quantization variants or GPU decoder parity. Next validate those
+     formats against upstream and implement eager decode
      with per-operation parity before adding serving features.
      Upstream license file SHA-256 at the source revision:
      `27a32b6263fcd96c79d3beeecf221c4366780bdf15ad51986f48650bd7369bff`.

@@ -2094,6 +2094,45 @@ impl Checkpoint {
 #[cfg(test)]
 mod tests {
     #[test]
+    #[ignore = "requires EXLLAMA_QWEN4_MODEL and EXLLAMA_QWEN4_EXPERT_ORACLE"]
+    fn qwen4_real_expert_matches_upstream() {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("EXLLAMA_QWEN4_MODEL").expect("EXLLAMA_QWEN4_MODEL"),
+        );
+        let oracle =
+            std::env::var_os("EXLLAMA_QWEN4_EXPERT_ORACLE").expect("EXLLAMA_QWEN4_EXPERT_ORACLE");
+        let fixture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(oracle).unwrap()).unwrap();
+        let vector = |key: &str| -> Vec<f32> {
+            fixture[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap() as f32)
+                .collect()
+        };
+        let input = vector("input");
+        let expected = vector("output");
+        let prefix = fixture["prefix"].as_str().unwrap();
+        let shards = super::index_shards(&root).unwrap();
+        let (w, bias) = super::dequant_linear(&shards, prefix).unwrap();
+        assert!(bias.is_none());
+        assert_eq!((w.rows, w.cols), (expected.len(), input.len()));
+        let actual: Vec<f32> = w
+            .data
+            .chunks_exact(w.cols)
+            .map(|row| crate::tensor::dot(row, &input))
+            .collect();
+        let max_delta = actual
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("Qwen4 upstream FP16 vs host F32 expert max delta={max_delta}");
+        assert!(max_delta < 0.02, "expert max delta {max_delta}");
+    }
+
+    #[test]
     #[ignore = "requires EXLLAMA_QWEN4_MODEL checkpoint; reads shard headers only"]
     fn qwen4_real_shard_header_fixture() {
         let root = std::path::PathBuf::from(
