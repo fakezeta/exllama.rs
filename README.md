@@ -58,7 +58,10 @@ reverse proxy in front if you expose it to other users.
 
 The default build uses the handwritten Qwen-style byte-level BPE tokenizer.
 Build with `cargo build --locked --release --features hf-tokenizer` to use
-Hugging Face's Rust `tokenizers` crate instead. This feature can be combined
+Hugging Face's Rust `tokenizers` crate instead (pinned to 0.23.2; the 1.0.0
+major rewrite uses a slim reader that requires a top-level `version` field and
+restructures the encode/decode/stream API, so legacy checkpoints would need
+conversion or an on-the-fly version injection). This feature can be combined
 with a GPU feature and reads local tokenizer files; it does not fetch models.
 
 The HF backend runs the configured normalization, pre-tokenization, model,
