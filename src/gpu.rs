@@ -27,6 +27,8 @@ mod fla;
 #[cfg(all(test, feature = "gpu-cuda"))]
 mod fla_aot_probe;
 #[cfg(feature = "gpu-cuda")]
+mod gdn_scan;
+#[cfg(feature = "gpu-cuda")]
 mod kv_cache_quant;
 #[cfg(feature = "gpu-cuda")]
 mod kv_pages;
@@ -74,6 +76,7 @@ struct GpuCfg {
     rms_norm_eps: f32,
     context_size: usize,
     rope_half: usize,
+    recurrent_fp16: bool,
 }
 
 /// One EXL3 linear on device. `Dense` is the original folded-f16 matrix;
@@ -254,6 +257,7 @@ impl GpuWeights {
         rope_half: usize,
         device: &Device,
         packed: bool,
+        recurrent_fp16: bool,
     ) -> Result<Arc<Self>, String> {
         if packed && !matches!(device, Device::Cuda(_)) {
             return Err("--gpu-weight-mode packed requires a CUDA device".into());
@@ -392,6 +396,7 @@ impl GpuWeights {
                 rms_norm_eps: config.rms_norm_eps,
                 context_size,
                 rope_half,
+                recurrent_fp16,
             },
             mats,
             qhat,
@@ -846,7 +851,7 @@ pub(crate) struct GpuState {
     kv_staging: kv_cache_quant::Staging,
     #[cfg(feature = "gpu-cuda")]
     paged: Option<kv_pages::PagedKv>,
-    /// conv (hist, conv_dim) and recurrent state (nvh, kd, vd), fp32.
+    /// Conv (hist, conv_dim) and recurrent state (nvh, kd, vd), FP32 or FP16.
     linear: Vec<(Tensor, usize, Tensor)>,
     /// Logits from the most recent forward, kept on device for sampling.
     logits: Option<Tensor>,
@@ -964,8 +969,22 @@ impl GpuState {
                 let val_dim = cfg.linear_value_head_dim * cfg.linear_num_value_heads;
                 let conv_dim = key_dim * 2 + val_dim;
                 let hist = cfg.linear_conv_kernel_dim - 1;
+                let dtype = if cfg.recurrent_fp16 {
+                    DType::F16
+                } else {
+                    DType::F32
+                };
                 linear.push((
-                    Tensor::zeros((hist, conv_dim), DType::F32, &w.device).ce()?,
+                    Tensor::zeros(
+                        (hist, conv_dim),
+                        if cfg.recurrent_fp16 {
+                            DType::BF16
+                        } else {
+                            DType::F32
+                        },
+                        &w.device,
+                    )
+                    .ce()?,
                     0,
                     Tensor::zeros(
                         (
@@ -973,7 +992,7 @@ impl GpuState {
                             cfg.linear_key_head_dim,
                             cfg.linear_value_head_dim,
                         ),
-                        DType::F32,
+                        dtype,
                         &w.device,
                     )
                     .ce()?,
@@ -1117,12 +1136,12 @@ impl GpuState {
             *v = zeros_v.slice_scatter(sv, 0, 0).ce()?;
         }
         for ((c, p, s), (sc, sp, ss)) in self.linear.iter_mut().zip(&snap.linear) {
-            *c = Tensor::zeros(c.shape(), DType::F32, &w.device)
+            *c = Tensor::zeros(c.shape(), c.dtype(), &w.device)
                 .ce()?
                 .slice_scatter(sc, 0, 0)
                 .ce()?;
             *p = *sp;
-            *s = Tensor::zeros(s.shape(), DType::F32, &w.device)
+            *s = Tensor::zeros(s.shape(), s.dtype(), &w.device)
                 .ce()?
                 .slice_scatter(ss, 0, 0)
                 .ce()?;
@@ -1361,6 +1380,9 @@ pub(crate) struct GpuRunner {
     graphs: Option<DecodeGraph>,
     #[cfg(feature = "gpu-cuda")]
     graph_capture_failed: bool,
+    /// Stable recurrent slot in the shared FP16 arena, once claimed.
+    #[cfg(feature = "gpu-cuda")]
+    arena_slot: Option<usize>,
     #[cfg(feature = "gpu-cuda")]
     verify_tail_graph: Option<VerifyTailGraph>,
     #[cfg(feature = "gpu-cuda")]
@@ -1522,10 +1544,20 @@ impl GpuRunner {
             ),
         );
         #[cfg(feature = "gpu-cuda")]
-        let _graph_eligible = !quantized && !state.is_paged();
+        let _graph_eligible = !quantized
+            && !state.is_paged()
+            && (!weights.cfg.recurrent_fp16
+                || (_graph_decode
+                    && gdn_scan::graph_supported(
+                        &weights.device,
+                        weights.cfg.linear_num_key_heads,
+                        weights.cfg.linear_num_value_heads,
+                        weights.cfg.linear_key_head_dim,
+                        weights.cfg.linear_value_head_dim,
+                    )));
         #[cfg(feature = "gpu-cuda")]
         if _graph_decode && !_graph_eligible {
-            eprintln!("[gpu] quantized or paged KV uses eager decode; CUDA graph replay disabled");
+            eprintln!("[gpu] CUDA graph replay unavailable for this KV or recurrent layout; using eager decode");
         }
         let runner = Self {
             weights,
@@ -1558,6 +1590,8 @@ impl GpuRunner {
             graphs: None,
             #[cfg(feature = "gpu-cuda")]
             graph_capture_failed: false,
+            #[cfg(feature = "gpu-cuda")]
+            arena_slot: None,
             #[cfg(feature = "gpu-cuda")]
             verify_tail_graph: None,
             #[cfg(feature = "gpu-cuda")]
@@ -1642,6 +1676,8 @@ impl GpuRunner {
         self.verification = None;
         #[cfg(feature = "gpu-cuda")]
         {
+            // Drop captured addresses before replacing or zeroing state.
+            self.graphs = None;
             self.packed_gate = crate::cuda_memory::PackedMtpGate::default();
             self.verify_target_graph = None;
             self.verify_target_warmed = false;
@@ -1672,11 +1708,6 @@ impl GpuRunner {
         )?;
         self.allocate_mtp_cache(self.mtp_layers)?;
         self.visual_prompt = None;
-        // State tensors are freshly allocated; captured graphs hold stale pointers.
-        #[cfg(feature = "gpu-cuda")]
-        {
-            self.graphs = None;
-        }
         Ok(())
     }
 
@@ -2172,6 +2203,7 @@ impl GpuRunner {
         _graph_admitted: bool,
     ) -> Result<(), String> {
         debug_assert!(self.verification.is_none() && ids.len() >= 2);
+        self.invalidate_compact_decode_graph();
         let pos = self.state.position;
         if ids.len() > self.weights.cfg.context_size.saturating_sub(pos) {
             return Err("MTP verification block exceeds remaining context".into());
@@ -2310,18 +2342,68 @@ impl GpuRunner {
             let hist = conv.dim(0).ce()?;
             let consumed = pending.consumed;
             let next_pos = (layer.conv_start + consumed) % hist;
-            for i in 0..hist {
-                let row = layer.conv_sequence.narrow(0, consumed + i, 1).ce()?;
-                crate::fused::write_conv_row(conv, &row, (next_pos + i) % hist)?;
+            let compact = state.dtype() == DType::F16;
+            if compact {
+                let window = layer.conv_sequence.narrow(0, consumed, hist).ce()?;
+                *conv = rotate_conv_window(&window, next_pos)?;
+            } else {
+                for i in 0..hist {
+                    let row = layer.conv_sequence.narrow(0, consumed + i, 1).ce()?;
+                    crate::fused::write_conv_row(conv, &row, (next_pos + i) % hist)?;
+                }
             }
             *pos = next_pos;
-            // Replay only the rank-one writes of committed rows, not their
-            // projections, attention readouts or rejected suffix.
-            let mut committed = layer.initial_state;
-            for update in &layer.updates[..consumed] {
-                committed = update.apply(&committed)?;
-            }
-            *state = committed;
+            // Replay only the rank-one writes of committed rows. In compact
+            // mode, round once at the end of the accepted block, just as in
+            // the original verification pass. A zero prefix needs no math.
+            *state = if consumed == 0 {
+                layer.initial_state
+            } else if compact {
+                let mut replay = layer.initial_state.clone();
+                #[cfg(feature = "gpu-cuda")]
+                {
+                    let decays = Tensor::stack(
+                        &layer.updates[..consumed]
+                            .iter()
+                            .map(|u| u.decay.flatten_all().unwrap())
+                            .collect::<Vec<_>>(),
+                        0,
+                    )
+                    .ce()?;
+                    let keys = Tensor::stack(
+                        &layer.updates[..consumed]
+                            .iter()
+                            .map(|u| u.key_column.squeeze(2).unwrap())
+                            .collect::<Vec<_>>(),
+                        0,
+                    )
+                    .ce()?;
+                    let deltas = Tensor::stack(
+                        &layer.updates[..consumed]
+                            .iter()
+                            .map(|u| u.delta_row.flatten_all().unwrap())
+                            .collect::<Vec<_>>(),
+                        0,
+                    )
+                    .ce()?;
+                    gdn_scan::replay(&replay, &decays, &keys, &deltas, consumed).ce()?;
+                }
+                #[cfg(not(feature = "gpu-cuda"))]
+                {
+                    let mut committed = replay.to_dtype(DType::F32).unwrap();
+                    for update in &layer.updates[..consumed] {
+                        committed = update.apply(&committed).unwrap();
+                    }
+                    replay = committed.to_dtype(DType::F16).unwrap();
+                }
+                replay
+            } else {
+                let mut committed = layer.initial_state.to_dtype(DType::F32).ce()?;
+                for update in &layer.updates[..consumed] {
+                    committed = update.apply(&committed)?;
+                }
+                committed.to_dtype(state.dtype()).ce()?
+            };
         }
         self.state.trim_kv();
         self.mtp_profile_end(MtpPhase::Rollback, time)
@@ -2503,14 +2585,10 @@ impl GpuRunner {
             self.packed_gate = crate::cuda_memory::PackedMtpGate::default();
             self.verify_target_graph = None;
             self.verify_target_warmed = false;
-        }
-        self.state.restore(&self.weights, snap)?;
-        // Snapshot restore allocates fresh state tensors; drop stale graphs.
-        #[cfg(feature = "gpu-cuda")]
-        {
+            // Restore can replace state allocations even if it later fails.
             self.graphs = None;
         }
-        Ok(())
+        self.state.restore(&self.weights, snap)
     }
 
     pub(crate) fn position(&self) -> usize {
@@ -2582,6 +2660,16 @@ impl GpuRunner {
         }
         let mut x = table.index_select(&ids, 0).ce()?.to_dtype(dtype).ce()?;
         let project = |name: &str, x: &Tensor| w.linear_batch(name, x)?.to_dtype(x.dtype()).ce();
+        #[cfg(feature = "gpu-cuda")]
+        let fused_recurrence = w.cfg.recurrent_fp16
+            && lanes.len() <= 64
+            && gdn_scan::batch_supported(
+                &w.device,
+                w.cfg.linear_num_key_heads,
+                w.cfg.linear_num_value_heads,
+                w.cfg.linear_key_head_dim,
+                w.cfg.linear_value_head_dim,
+            );
         let mut full_idx = 0;
         for layer in 0..w.cfg.num_layers {
             let xn = w.rms_norm_with(
@@ -2611,16 +2699,69 @@ impl GpuRunner {
                 let z = project(&format!("{base}.in_proj_z"), &xn)?;
                 let b = project(&format!("{base}.in_proj_b"), &xn)?;
                 let a = project(&format!("{base}.in_proj_a"), &xn)?;
-                for (i, lane) in lanes.iter_mut().enumerate() {
-                    rows.push(lane.linear_attention_row(
-                        layer,
-                        [
+                #[cfg(feature = "gpu-cuda")]
+                if fused_recurrence {
+                    let idx = layer_idx(&w, layer, false);
+                    let arena = gdn_scan::arena(&w.device, w.cfg.linear_num_value_heads);
+                    let mut inputs = Vec::with_capacity(lanes.len());
+                    let mut decay = Vec::with_capacity(lanes.len());
+                    let mut beta = Vec::with_capacity(lanes.len());
+                    let mut slots = Vec::with_capacity(lanes.len());
+                    for (i, lane) in lanes.iter_mut().enumerate() {
+                        let (x, g, b) = lane.prepare_linear_scan(
+                            layer,
                             &qkv.get(i).ce()?,
-                            &z.get(i).ce()?,
                             &b.get(i).ce()?,
                             &a.get(i).ce()?,
-                        ],
-                    )?);
+                        )?;
+                        inputs.push(x);
+                        decay.push(g);
+                        beta.push(b);
+                        if lane.arena_slot.is_none() {
+                            lane.arena_slot = arena.take_slot();
+                            if let Some(slot) = lane.arena_slot {
+                                let view = arena.slot(slot);
+                                view.inplace_op2(
+                                    &lane.state.linear[idx].2,
+                                    &crate::gpu::kv_cache_quant::CopyWords,
+                                )
+                                .ce()?;
+                                lane.state.linear[idx].2 = view;
+                            }
+                        }
+                        slots.push(lane.arena_slot.unwrap_or(0) as i32);
+                    }
+                    let output = gdn_scan::scan_batch(
+                        arena.pool(),
+                        &slots,
+                        &Tensor::stack(&inputs, 0).ce()?,
+                        &Tensor::stack(&decay, 0).ce()?,
+                        &Tensor::stack(&beta, 0).ce()?,
+                        w.cfg.linear_num_key_heads,
+                        w.cfg.linear_num_value_heads,
+                    )
+                    .ce()?;
+                    for i in 0..lanes.len() {
+                        rows.push(Self::linear_scan_output(
+                            &w,
+                            layer,
+                            &output.get(i).ce()?,
+                            &z.get(i).ce()?,
+                        )?);
+                    }
+                }
+                if rows.is_empty() {
+                    for (i, lane) in lanes.iter_mut().enumerate() {
+                        rows.push(lane.linear_attention_row(
+                            layer,
+                            [
+                                &qkv.get(i).ce()?,
+                                &z.get(i).ce()?,
+                                &b.get(i).ce()?,
+                                &a.get(i).ce()?,
+                            ],
+                        )?);
+                    }
                 }
                 format!("{base}.out_proj")
             };
@@ -2735,6 +2876,7 @@ impl GpuRunner {
     /// (`EXLLAMA_BATCHED_PREFILL=0`) and as the reference
     /// implementation the batched path is tested against.
     fn forward_loop(&mut self, ids: &[u32], need_logits: bool) -> Result<(), String> {
+        self.invalidate_compact_decode_graph();
         self.state.reserve_kv(self.state.position + ids.len())?;
         let mut logits = None;
         for (i, &t) in ids.iter().enumerate() {
@@ -2754,6 +2896,7 @@ impl GpuRunner {
     /// or, on eligible CUDA prefill, a chunked FLA scan. Only the last row
     /// needs logits; MTP also needs normalized rows to seed its draft cache.
     fn forward_chunk(&mut self, ids: &[u32], need_logits: bool) -> Result<(), String> {
+        self.invalidate_compact_decode_graph();
         let start = self.state.position;
         let x = self.forward_chunk_hidden(ids, None, None)?;
         if self.mtp_layers != 0 {
@@ -3126,20 +3269,18 @@ impl GpuRunner {
         Ok(y)
     }
 
-    fn linear_attention_row(
+    fn prepare_linear_scan(
         &mut self,
         layer: usize,
-        [qkv, z, b, a]: [&Tensor; 4],
-    ) -> Result<Tensor, String> {
+        qkv: &Tensor,
+        b: &Tensor,
+        a: &Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor), String> {
         let w = &self.weights;
         let cfg = &w.cfg;
-        let eps = cfg.rms_norm_eps;
-        let kd = cfg.linear_key_head_dim;
-        let vd = cfg.linear_value_head_dim;
-        let nkh = cfg.linear_num_key_heads;
         let nvh = cfg.linear_num_value_heads;
-        let key_dim = kd * nkh;
-        let val_dim = vd * nvh;
+        let key_dim = cfg.linear_key_head_dim * cfg.linear_num_key_heads;
+        let val_dim = cfg.linear_value_head_dim * nvh;
         let conv_dim = key_dim * 2 + val_dim;
         let kernel = cfg.linear_conv_kernel_dim;
         let cw = w.vec(&format!("layers.{}.linear_attn.conv1d.weight", layer))?;
@@ -3155,7 +3296,7 @@ impl GpuRunner {
         }
         let cw = cw.reshape((conv_dim, kernel)).ce()?;
 
-        let (conv, conv_pos, sstate) = &mut self.state.linear[layer_idx(w, layer, false)];
+        let (conv, conv_pos, _) = &mut self.state.linear[layer_idx(w, layer, false)];
         let hist = kernel - 1;
         let cur = qkv
             .narrow(0, 0, conv_dim)
@@ -3166,14 +3307,24 @@ impl GpuRunner {
             .ce()?;
         // Circular gather + depthwise conv + SiLU in one kernel, then write
         // the new row into the conv state in place.
-        let cur = cur.to_dtype(DType::F32).ce()?;
-        let conv_out = crate::fused::conv_step(conv, &cur, &cw, *conv_pos, kernel)?;
-        crate::fused::write_conv_row(conv, &cur, *conv_pos)?;
+        let conv_out = if conv.dtype() == DType::BF16 {
+            #[cfg(feature = "gpu-cuda")]
+            let fused = gdn_scan::conv_step(conv, &cur, &cw, *conv_pos).ce()?;
+            #[cfg(not(feature = "gpu-cuda"))]
+            let fused = None;
+            let (next, out) = match fused {
+                Some(result) => result,
+                None => conv_step_bf16_portable(conv, &cur, &cw, *conv_pos, kernel)?,
+            };
+            *conv = next;
+            out
+        } else {
+            let cur = cur.to_dtype(DType::F32).ce()?;
+            let out = crate::fused::conv_step(conv, &cur, &cw, *conv_pos, kernel)?;
+            crate::fused::write_conv_row(conv, &cur, *conv_pos)?;
+            out
+        };
         *conv_pos = (*conv_pos + 1) % hist;
-
-        let q = conv_out.narrow(0, 0, key_dim).ce()?;
-        let k = conv_out.narrow(0, key_dim, key_dim).ce()?;
-        let v = conv_out.narrow(0, 2 * key_dim, val_dim).ce()?;
 
         let alog = w.vec(&format!("layers.{}.linear_attn.A_log", layer))?;
         let dtbias = w.vec(&format!("layers.{}.linear_attn.dt_bias", layer))?;
@@ -3201,15 +3352,67 @@ impl GpuRunner {
         let g = gates.narrow(0, 0, 1).ce()?.reshape((nvh,)).ce()?;
         let beta = gates.narrow(0, 1, 1).ce()?.reshape((nvh,)).ce()?;
 
+        Ok((conv_out, g, beta))
+    }
+
+    fn linear_attention_row(
+        &mut self,
+        layer: usize,
+        [qkv, z, b, a]: [&Tensor; 4],
+    ) -> Result<Tensor, String> {
+        let (conv_out, g, beta) = self.prepare_linear_scan(layer, qkv, b, a)?;
+        let w = &self.weights;
+        let cfg = &w.cfg;
+        let kd = cfg.linear_key_head_dim;
+        let vd = cfg.linear_value_head_dim;
+        let nkh = cfg.linear_num_key_heads;
+        let nvh = cfg.linear_num_value_heads;
+        let key_dim = kd * nkh;
+        let val_dim = vd * nvh;
+        let (_, _, sstate) = &mut self.state.linear[layer_idx(w, layer, false)];
         // Recurrent update for *all* value heads in one batched device op.
         // The old loop pulled `g[vh]`/`beta[vh]` to the host with `to_vec0()`
         // for every head — nvh (32) * layers (18) full device synchronizations
         // per token — and launched ~15 kernels per head. Keeping the decay and
         // gating factors on device removes both the syncs and most launches.
-        let (new_state, o_all) =
-            deltanet_step_all(sstate, &q, &k, &v, &g, &beta, nkh, nvh, kd, vd)?;
+        #[cfg(feature = "gpu-cuda")]
+        let fused = if sstate.dtype() == DType::F16 {
+            gdn_scan::scan(sstate, &conv_out, &g, &beta, nkh, nvh).ce()?
+        } else {
+            None
+        };
+        #[cfg(not(feature = "gpu-cuda"))]
+        let fused = None;
+        let (new_state, o_all) = if let Some(result) = fused {
+            result
+        } else {
+            let conv_out = conv_out.to_dtype(DType::F32).ce()?;
+            let q = conv_out.narrow(0, 0, key_dim).ce()?;
+            let k = conv_out.narrow(0, key_dim, key_dim).ce()?;
+            let v = conv_out.narrow(0, 2 * key_dim, val_dim).ce()?;
+            if sstate.dtype() == DType::F16 {
+                deltanet_step_half(sstate, &q, &k, &v, &g, &beta, nkh, nvh, kd, vd)?
+            } else {
+                deltanet_step_all(sstate, &q, &k, &v, &g, &beta, nkh, nvh, kd, vd)?
+            }
+        };
         *sstate = new_state;
 
+        Self::linear_scan_output(w, layer, &o_all, z)
+    }
+
+    fn linear_scan_output(
+        w: &GpuWeights,
+        layer: usize,
+        o_all: &Tensor,
+        z: &Tensor,
+    ) -> Result<Tensor, String> {
+        let cfg = &w.cfg;
+        let (nvh, vd, eps) = (
+            cfg.linear_num_value_heads,
+            cfg.linear_value_head_dim,
+            cfg.rms_norm_eps,
+        );
         // Unlike the input/post/q/k norms, Qwen3's gated norm multiplies by
         // the raw weight (`norm(o) * w * silu(z)`, w init ones) — not `(1 + w)`.
         let norm_w2 = w.vec(&format!("layers.{}.linear_attn.norm.weight", layer))?;
@@ -3480,6 +3683,15 @@ impl GpuRunner {
 
         let (conv, conv_pos, sstate) = &mut self.state.linear[state_idx];
         let pos_snapshot = *conv_pos;
+        let compact = sstate.dtype() == DType::F16;
+        if compact && indexed.is_some() {
+            return Err("compact recurrent state does not support indexed target graphs".into());
+        }
+        let qkv = if compact {
+            qkv.to_dtype(DType::BF16).ce()?
+        } else {
+            qkv
+        };
         let ring = indexed.and_then(|data| data.rings.get(&pos_snapshot));
         // Build the sequence [hist rows (oldest -> newest) | qkv rows].
         let seq = if let Some(ring) = ring {
@@ -3488,18 +3700,25 @@ impl GpuRunner {
         } else {
             let mut parts: Vec<Tensor> = Vec::with_capacity(hist + 1);
             for j in 0..hist {
-                let row = conv
-                    .narrow(0, (pos_snapshot + j) % hist, 1)
-                    .ce()?
-                    .contiguous()
-                    .ce()?;
+                let row = conv.narrow(0, (pos_snapshot + j) % hist, 1).ce()?;
                 parts.push(row);
             }
             parts.push(qkv);
             Tensor::cat(&parts, 0).ce()?
         };
-        // Window for chunk position t: seq[t .. t + kernel].
-        let mut conv_out = seq
+        // Window for chunk position t: seq[t .. t + kernel]. Compact
+        // convolution consumes BF16 operands but accumulates in FP32.
+        let work_seq = if compact {
+            seq.to_dtype(DType::F32).ce()?
+        } else {
+            seq.clone()
+        };
+        let cw = if compact {
+            cw.to_dtype(DType::BF16).ce()?.to_dtype(DType::F32).ce()?
+        } else {
+            cw
+        };
+        let mut conv_out = work_seq
             .narrow(0, 0, k)
             .ce()?
             .broadcast_mul(&cw.narrow(1, 0, 1).ce()?.reshape((1, conv_dim)).ce()?)
@@ -3507,7 +3726,8 @@ impl GpuRunner {
         for j in 1..kernel {
             conv_out = conv_out
                 .add(
-                    &seq.narrow(0, j, k)
+                    &work_seq
+                        .narrow(0, j, k)
                         .ce()?
                         .broadcast_mul(&cw.narrow(1, j, 1).ce()?.reshape((1, conv_dim)).ce()?)
                         .ce()?,
@@ -3515,6 +3735,15 @@ impl GpuRunner {
                 .ce()?;
         }
         let conv_out = conv_out.silu().ce()?;
+        let conv_out = if compact {
+            conv_out
+                .to_dtype(DType::BF16)
+                .ce()?
+                .to_dtype(DType::F32)
+                .ce()?
+        } else {
+            conv_out
+        };
 
         // Gates for the whole chunk, kept as (k, nvh) rows.
         let ab = a.broadcast_add(dtbias).ce()?;
@@ -3557,14 +3786,18 @@ impl GpuRunner {
             .contiguous()
             .ce()?;
 
+        // As upstream does for chunked prefill, widen this layer's state
+        // once and keep it FP32 until the entire pass has finished.
+        let mut work_state = sstate.clone();
         // The FLA scan takes and returns independent states. Pick and launch
         // it before committing the convolution history for this layer.
         #[cfg(feature = "gpu-cuda")]
         let scanned = if let Some(bundle) = self.fla_prefill.filter(|_| {
             k >= fla::MIN_ROWS && checkpoints.is_none() && indexed.is_none() && tile.is_none()
         }) {
+            let work = work_state.to_dtype(DType::F32).ce()?;
             let result =
-                fla::prefill(bundle, &q_all, &k_all, &v_all, &g_all, &beta_all, sstate).ce()?;
+                fla::prefill(bundle, &q_all, &k_all, &v_all, &g_all, &beta_all, &work).ce()?;
             static FIRST_FLA: std::sync::Once = std::sync::Once::new();
             FIRST_FLA.call_once(|| {
                 eprintln!(
@@ -3572,6 +3805,12 @@ impl GpuRunner {
                 );
             });
             Some(result)
+        } else if compact && checkpoints.is_none() {
+            // Short prefill chunks use upstream's recurrent scan: keep the
+            // state in FP32 registers across rows and round only on commit.
+            gdn_scan::scan(sstate, &conv_out, &g_all, &beta_all, nkh, nvh)
+                .ce()?
+                .map(|(state, output)| (output, state))
         } else {
             None
         };
@@ -3581,7 +3820,10 @@ impl GpuRunner {
         // The conv state: the trailing `hist` rows of seq are the new window.
         let new_pos = (pos_snapshot + k) % hist;
         let window = seq.narrow(0, k, hist).ce()?.contiguous().ce()?;
-        if let Some(ring) = ring {
+        if compact {
+            // Rotate the logical window back to physical ring order.
+            *conv = rotate_conv_window(&window, new_pos)?;
+        } else if let Some(ring) = ring {
             conv.scatter_set(&ring.write, &window, 0).ce()?;
         } else {
             for j in 0..hist {
@@ -3593,9 +3835,10 @@ impl GpuRunner {
         *conv_pos = new_pos;
 
         let o_all = if let Some((output, final_state)) = scanned {
-            *sstate = final_state;
+            work_state = final_state;
             output
         } else {
+            work_state = work_state.to_dtype(DType::F32).ce()?;
             // Per-position recurrence also retains exact per-token rollback updates.
             let mut o_parts: Vec<Tensor> = Vec::with_capacity(k);
             let initial_state = checkpoints.is_some().then(|| sstate.clone());
@@ -3639,7 +3882,16 @@ impl GpuRunner {
                     .contiguous()
                     .ce()?;
                 let (new_state, o_i, update) = deltanet_step_with_update(
-                    sstate, &q_i, &k_i, &v_i, &g_i, &beta_i, nkh, nvh, kd, vd,
+                    &work_state,
+                    &q_i,
+                    &k_i,
+                    &v_i,
+                    &g_i,
+                    &beta_i,
+                    nkh,
+                    nvh,
+                    kd,
+                    vd,
                 )?;
                 if initial_state.is_some() {
                     updates.push(update);
@@ -3648,7 +3900,7 @@ impl GpuRunner {
                         oracle_state = Some(new_state.clone());
                     }
                 }
-                *sstate = new_state;
+                work_state = new_state;
                 o_parts.push(o_i);
             }
             if let (Some(checkpoints), Some(initial_state)) = (checkpoints, initial_state) {
@@ -3662,6 +3914,12 @@ impl GpuRunner {
                 });
             }
             Tensor::cat(&o_parts, 0).ce()?.reshape((k, nvh, vd)).ce()?
+        };
+
+        *sstate = if compact {
+            work_state.to_dtype(DType::F16).ce()?
+        } else {
+            work_state
         };
 
         // Gated norm + output projection (per position).
@@ -4200,6 +4458,82 @@ pub(crate) fn deltanet_step_all(
     Ok((state, out))
 }
 
+/// Store a chronological history window in physical circular-buffer order.
+fn rotate_conv_window(window: &Tensor, pos: usize) -> Result<Tensor, String> {
+    if pos == 0 {
+        return window.copy().ce();
+    }
+    let split = window.dim(0).ce()? - pos;
+    Tensor::cat(
+        &[
+            window.narrow(0, split, pos).ce()?,
+            window.narrow(0, 0, split).ce()?,
+        ],
+        0,
+    )
+    .ce()
+}
+
+fn conv_step_bf16_portable(
+    ring: &Tensor,
+    x: &Tensor,
+    weight: &Tensor,
+    pos: usize,
+    kernel: usize,
+) -> Result<(Tensor, Tensor), String> {
+    let x = x.to_dtype(DType::BF16).ce()?;
+    let out = crate::fused::conv_step(
+        &ring.to_dtype(DType::F32).ce()?,
+        &x.to_dtype(DType::F32).ce()?,
+        &weight
+            .to_dtype(DType::BF16)
+            .ce()?
+            .to_dtype(DType::F32)
+            .ce()?,
+        pos,
+        kernel,
+    )?;
+    let next = ring.slice_scatter0(&x.unsqueeze(0).ce()?, pos).ce()?;
+    Ok((next, out.to_dtype(DType::BF16).ce()?))
+}
+
+/// Keep only one head's FP32 matrix intermediates live. Outputs use the
+/// unrounded updated state; only the persisted head is cast back to half.
+#[allow(clippy::too_many_arguments)]
+fn deltanet_step_half(
+    state: &Tensor,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    nkh: usize,
+    nvh: usize,
+    kd: usize,
+    vd: usize,
+) -> Result<(Tensor, Tensor), String> {
+    let mut heads = Vec::with_capacity(nvh);
+    let mut outputs = Vec::with_capacity(nvh);
+    for h in 0..nvh {
+        let key = h / (nvh / nkh) * kd;
+        let (next, out) = deltanet_step_all(
+            &state.narrow(0, h, 1).ce()?.to_dtype(DType::F32).ce()?,
+            &q.narrow(0, key, kd).ce()?,
+            &k.narrow(0, key, kd).ce()?,
+            &v.narrow(0, h * vd, vd).ce()?,
+            &g.narrow(0, h, 1).ce()?,
+            &beta.narrow(0, h, 1).ce()?,
+            1,
+            1,
+            kd,
+            vd,
+        )?;
+        heads.push(next.to_dtype(DType::F16).ce()?);
+        outputs.push(out);
+    }
+    Ok((Tensor::cat(&heads, 0).ce()?, Tensor::cat(&outputs, 0).ce()?))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn deltanet_step_with_update(
     state: &Tensor,
@@ -4348,7 +4682,8 @@ impl GpuRunner {
     fn verify_target_extent(&self, rows: usize, tile: Option<usize>) -> Option<usize> {
         let cfg = &self.weights.cfg;
         let extent = cfg.context_size.min(256);
-        if self.state.is_paged()
+        if cfg.recurrent_fp16
+            || self.state.is_paged()
             || self.kv_cache_mode != KvCacheMode::Fp16
             || crate::fused::mtp_target_graph_mode() == 0
             || self.verify_target_failed
@@ -4763,9 +5098,15 @@ impl GraphCtx {
         let dev = &w.device;
         let token = Tensor::zeros((1,), DType::U32, dev).ce()?;
         let pos = Tensor::zeros((1,), DType::U32, dev).ce()?;
-        let max_state =
-            w.cfg.linear_num_value_heads * w.cfg.linear_key_head_dim * w.cfg.linear_value_head_dim;
-        let gdn_ids = Tensor::arange(0u32, max_state as u32, dev).ce()?;
+        let gdn_ids = if w.cfg.recurrent_fp16 {
+            // Compact kernels never read this index tensor.
+            token.clone()
+        } else {
+            let max_state = w.cfg.linear_num_value_heads
+                * w.cfg.linear_key_head_dim
+                * w.cfg.linear_value_head_dim;
+            Tensor::arange(0u32, max_state as u32, dev).ce()?
+        };
         let t_range = Tensor::arange(0u32, w.cfg.context_size as u32, dev).ce()?;
         Ok(Self {
             token,
@@ -5072,71 +5413,77 @@ impl GpuRunner {
         }
 
         let (conv, _conv_pos, sstate) = &mut self.state.linear[layer_idx(w, layer, false)];
+        let compact = sstate.dtype() == DType::F16;
+        let conv_out = if compact {
+            let cur = rf(&mut ctx.keep, qkv.to_dtype(DType::BF16).ce()?);
+            let cw = rf(&mut ctx.keep, cw.to_dtype(DType::BF16).ce()?);
+            rf(
+                &mut ctx.keep,
+                gdn_scan::graph_conv(conv, &cur, &cw, &ctx.pos).ce()?,
+            )
+        } else {
+            // Persistent position as f32, plus the window index vectors.
+            let pos_f = rf(&mut ctx.keep, ctx.pos.to_dtype(DType::F32).ce()?);
+            let hist_f0 = Tensor::zeros((1,), DType::F32, dev).ce()?;
+            hist_f0.const_set(Scalar::F32(hist as f32)).ce()?;
+            let hist_f = rf(&mut ctx.keep, hist_f0);
+            // Circular slot: slot = pos mod hist. Compute q = floor(pos / hist)
+            // via round(r - 0.5) (exact for r >= 0 and hist >= 1), then subtract
+            // q * hist.
+            let q = rf(&mut ctx.keep, pos_f.div(&hist_f).ce()?.floor().ce()?);
+            let hist_scaled = rf(&mut ctx.keep, q.mul(&hist_f).ce()?);
+            let slot = rf(&mut ctx.keep, pos_f.sub(&hist_scaled).ce()?);
+            // Window rows: row j = (slot - j) mod hist for j in 0..kernel.
+            let mut idx_rows = Vec::with_capacity(kernel);
+            for j in 0..kernel {
+                let jt = rf(&mut ctx.keep, Tensor::full(j as f32, (1,), dev).ce()?);
+                let need = rf(&mut ctx.keep, slot.ge(&jt).ce()?);
+                let direct = rf(&mut ctx.keep, slot.sub(&jt).ce()?);
+                let wrapped = rf(&mut ctx.keep, slot.add(&hist_f.sub(&jt).ce()?).ce()?);
+                idx_rows.push(rf(&mut ctx.keep, need.where_cond(&direct, &wrapped).ce()?));
+            }
+            let idx = rf(
+                &mut ctx.keep,
+                Tensor::cat(&idx_rows, 0).ce()?.to_dtype(DType::U32).ce()?,
+            );
 
-        // Persistent position as f32, plus the window index vectors.
-        let pos_f = rf(&mut ctx.keep, ctx.pos.to_dtype(DType::F32).ce()?);
-        let hist_f0 = Tensor::zeros((1,), DType::F32, dev).ce()?;
-        hist_f0.const_set(Scalar::F32(hist as f32)).ce()?;
-        let hist_f = rf(&mut ctx.keep, hist_f0);
-        // Circular slot: slot = pos mod hist. Compute q = floor(pos / hist)
-        // via round(r - 0.5) (exact for r >= 0 and hist >= 1), then subtract
-        // q * hist.
-        let q = rf(&mut ctx.keep, pos_f.div(&hist_f).ce()?.floor().ce()?);
-        let hist_scaled = rf(&mut ctx.keep, q.mul(&hist_f).ce()?);
-        let slot = rf(&mut ctx.keep, pos_f.sub(&hist_scaled).ce()?);
-        // Window rows: row j = (slot - j) mod hist for j in 0..kernel.
-        let mut idx_rows = Vec::with_capacity(kernel);
-        for j in 0..kernel {
-            let jt = rf(&mut ctx.keep, Tensor::full(j as f32, (1,), dev).ce()?);
-            let need = rf(&mut ctx.keep, slot.ge(&jt).ce()?);
-            let direct = rf(&mut ctx.keep, slot.sub(&jt).ce()?);
-            let wrapped = rf(&mut ctx.keep, slot.add(&hist_f.sub(&jt).ce()?).ce()?);
-            idx_rows.push(rf(&mut ctx.keep, need.where_cond(&direct, &wrapped).ce()?));
-        }
-        let idx = rf(
-            &mut ctx.keep,
-            Tensor::cat(&idx_rows, 0).ce()?.to_dtype(DType::U32).ce()?,
-        );
+            let hist_rows = rf(&mut ctx.keep, conv.index_select(&idx, 0).ce()?);
+            let cur = rf(
+                &mut ctx.keep,
+                qkv.narrow(0, 0, conv_dim)
+                    .ce()?
+                    .contiguous()
+                    .ce()?
+                    .reshape((conv_dim,))
+                    .ce()?,
+            );
+            let seq = rf(
+                &mut ctx.keep,
+                Tensor::cat(&[hist_rows, cur.reshape((1, conv_dim)).ce()?], 0).ce()?,
+            );
+            let conv_out = conv_silu_seq(&seq, &cw, kernel, &mut ctx.keep)?;
+            let conv_out = rf(&mut ctx.keep, conv_out);
 
-        let hist_rows = rf(&mut ctx.keep, conv.index_select(&idx, 0).ce()?);
-        let cur = rf(
-            &mut ctx.keep,
-            qkv.narrow(0, 0, conv_dim)
-                .ce()?
-                .contiguous()
-                .ce()?
-                .reshape((conv_dim,))
-                .ce()?,
-        );
-        let seq = rf(
-            &mut ctx.keep,
-            Tensor::cat(&[hist_rows, cur.reshape((1, conv_dim)).ce()?], 0).ce()?,
-        );
-        let conv_out = conv_silu_seq(&seq, &cw, kernel, &mut ctx.keep)?;
-        let conv_out = rf(&mut ctx.keep, conv_out);
-
-        // Advance the circular buffer: new slot = (slot + 1) mod hist.
-        let one = rf(&mut ctx.keep, Tensor::full(1.0f32, (1,), dev).ce()?);
-        let next = rf(&mut ctx.keep, slot.add(&one).ce()?);
-        let need = rf(&mut ctx.keep, next.ge(&hist_f).ce()?);
-        let zero_slot = rf(&mut ctx.keep, Tensor::zeros_like(&slot).ce()?);
-        let new_slot = rf(&mut ctx.keep, need.where_cond(&zero_slot, &next).ce()?);
-        let row_idx = rf(
-            &mut ctx.keep,
-            new_slot
-                .to_dtype(DType::U32)
-                .ce()?
-                .reshape((1, 1))
-                .ce()?
-                .repeat((1, conv_dim))
-                .ce()?,
-        );
-        conv.scatter_set(&row_idx, &cur.reshape((1, conv_dim)).ce()?, 0)
-            .ce()?;
-
-        let q = conv_out.narrow(0, 0, key_dim).ce()?;
-        let k = conv_out.narrow(0, key_dim, key_dim).ce()?;
-        let v = conv_out.narrow(0, 2 * key_dim, val_dim).ce()?;
+            // Advance the circular buffer: new slot = (slot + 1) mod hist.
+            let one = rf(&mut ctx.keep, Tensor::full(1.0f32, (1,), dev).ce()?);
+            let next = rf(&mut ctx.keep, slot.add(&one).ce()?);
+            let need = rf(&mut ctx.keep, next.ge(&hist_f).ce()?);
+            let zero_slot = rf(&mut ctx.keep, Tensor::zeros_like(&slot).ce()?);
+            let new_slot = rf(&mut ctx.keep, need.where_cond(&zero_slot, &next).ce()?);
+            let row_idx = rf(
+                &mut ctx.keep,
+                new_slot
+                    .to_dtype(DType::U32)
+                    .ce()?
+                    .reshape((1, 1))
+                    .ce()?
+                    .repeat((1, conv_dim))
+                    .ce()?,
+            );
+            conv.scatter_set(&row_idx, &cur.reshape((1, conv_dim)).ce()?, 0)
+                .ce()?;
+            conv_out
+        };
 
         let alog = w.vec(&format!("layers.{}.linear_attn.A_log", layer))?;
         let dtbias = w.vec(&format!("layers.{}.linear_attn.dt_bias", layer))?;
@@ -5155,30 +5502,43 @@ impl GpuRunner {
         let g = gates.narrow(0, 0, 1).ce()?.reshape((nvh,)).ce()?;
         let beta = gates.narrow(0, 1, 1).ce()?.reshape((nvh,)).ce()?;
 
-        let (new_state, o_all) = deltanet_step_graphed(
-            sstate,
-            &q,
-            &k,
-            &v,
-            &g,
-            &beta,
-            nkh,
-            nvh,
-            kd,
-            vd,
-            &mut ctx.keep,
-        )?;
-        // In-place GDN state write-back via a persistent identity index buffer.
-        let flat_new = rf(&mut ctx.keep, new_state.flatten_all().ce()?);
-        let n_state = flat_new.elem_count();
-        if n_state > ctx.gdn_ids.elem_count() {
-            return Err("GDN state exceeds identity index buffer".to_string());
-        }
-        sstate
-            .flatten_all()
-            .ce()?
-            .scatter_set(&ctx.gdn_ids.narrow(0, 0, n_state).ce()?, &flat_new, 0)
-            .ce()?;
+        let o_all = if compact {
+            let beta = rf(&mut ctx.keep, beta.to_dtype(DType::BF16).ce()?);
+            let out = rf(
+                &mut ctx.keep,
+                gdn_scan::graph_scan(sstate, &conv_out, &g, &beta, nkh, nvh).ce()?,
+            );
+            rf(&mut ctx.keep, out.to_dtype(DType::F32).ce()?)
+        } else {
+            let q = conv_out.narrow(0, 0, key_dim).ce()?;
+            let k = conv_out.narrow(0, key_dim, key_dim).ce()?;
+            let v = conv_out.narrow(0, 2 * key_dim, val_dim).ce()?;
+            let (new_state, o_all) = deltanet_step_graphed(
+                sstate,
+                &q,
+                &k,
+                &v,
+                &g,
+                &beta,
+                nkh,
+                nvh,
+                kd,
+                vd,
+                &mut ctx.keep,
+            )?;
+            // In-place GDN state write-back via a persistent identity index buffer.
+            let flat_new = rf(&mut ctx.keep, new_state.flatten_all().ce()?);
+            let n_state = flat_new.elem_count();
+            if n_state > ctx.gdn_ids.elem_count() {
+                return Err("GDN state exceeds identity index buffer".to_string());
+            }
+            sstate
+                .flatten_all()
+                .ce()?
+                .scatter_set(&ctx.gdn_ids.narrow(0, 0, n_state).ce()?, &flat_new, 0)
+                .ce()?;
+            o_all
+        };
 
         let norm_w2 = w.vec(&format!("layers.{}.linear_attn.norm.weight", layer))?;
         if norm_w2.elem_count() != vd || z.elem_count() != nvh * vd {
@@ -5203,6 +5563,15 @@ impl GpuRunner {
         Ok(y)
     }
 
+    /// Non-graphed compact updates replace the backing tensors; never replay
+    /// a graph holding addresses from before one of those updates.
+    fn invalidate_compact_decode_graph(&mut self) {
+        #[cfg(feature = "gpu-cuda")]
+        if self.weights.cfg.recurrent_fp16 {
+            self.graphs = None;
+        }
+    }
+
     /// Full single-token forward via graph replay (or capture + replay on the
     /// first call). Returns `Ok(None)` when graph capture is unavailable or
     /// fails, so the caller can fall back to the ungraphed path.
@@ -5210,6 +5579,16 @@ impl GpuRunner {
     pub(crate) fn forward_token_graphed(&mut self, token: u32) -> Result<Option<Tensor>, String> {
         let pos = self.state.position;
         let hist = self.weights.cfg.linear_conv_kernel_dim - 1;
+        if self.weights.cfg.recurrent_fp16
+            && self
+                .state
+                .linear
+                .iter()
+                .any(|(_, cursor, _)| *cursor != pos % hist)
+        {
+            self.invalidate_compact_decode_graph();
+            return Ok(None);
+        }
 
         if self.graphs.is_some() {
             // Replay: patch the persistent token/position, launch, advance state.
@@ -5318,6 +5697,7 @@ fn rope_graphed(
 /// Batched GQA reading the *full* KV cache and masking with the persistent
 /// position — the graphed-path analogue of `gqa_attention`.
 #[cfg(feature = "gpu-cuda")]
+#[allow(clippy::too_many_arguments)]
 fn graphed_gqa_attention(
     kc: &Tensor,
     vc: &Tensor,
@@ -5692,6 +6072,7 @@ mod tests {
             rms_norm_eps: 1e-6,
             context_size: 1,
             rope_half: 0,
+            recurrent_fp16: false,
         };
         let gw = GpuWeights {
             device: dev.clone(),
@@ -5741,6 +6122,7 @@ mod tests {
             rms_norm_eps: 1e-6,
             context_size: 1,
             rope_half: 0,
+            recurrent_fp16: false,
         };
         let gw = GpuWeights {
             device: dev.clone(),
@@ -5793,6 +6175,7 @@ mod tests {
             rms_norm_eps: 1e-6,
             context_size: 2,
             rope_half: half,
+            recurrent_fp16: false,
         };
         let gw = GpuWeights {
             device: dev.clone(),
@@ -6421,6 +6804,7 @@ mod tests {
             // Partial rotary (rotary=2 < head_dim=4) — the real-model case.
             // A full-rotation fixture would not exercise the unrotated tail.
             rope_half: 1,
+            recurrent_fp16: false,
         };
         let mut mats = HashMap::new();
         let mut vecs = HashMap::new();
@@ -6690,6 +7074,44 @@ mod tests {
             assert_eq!(a.forward(&[1]).unwrap(), expected.forward(&[1]).unwrap());
             assert_eq!(a.forward(&[0]).unwrap(), expected.forward(&[0]).unwrap());
         }
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_compact_state_ram_and_ssd_round_trip() {
+        let dev = Device::new_cuda(0).expect("CUDA device required");
+        let mut weights = tiny_forward_weights(&dev, 16, 16, 32);
+        Arc::get_mut(&mut weights).unwrap().cfg.recurrent_fp16 = true;
+        let start = || GpuRunner::new_with_pages(weights.clone(), KvCacheMode::Fp16, 1, 0).unwrap();
+        let mut source = start();
+        let tokens = vec![1, 2, 0, 3, 0];
+        source.forward(&tokens).unwrap();
+        let pos = source.position();
+        let budget = Arc::new(crate::kv_ram::Budget::new(1 << 20));
+        let ram = source.offload_to_ram(&budget).unwrap().unwrap();
+        let disk = source.export_disk_kv(pos).unwrap();
+        assert!(disk.tensors.iter().any(
+            |t| t.role == crate::kv_disk::Role::Conv && t.dtype == crate::kv_disk::DType::Bf16
+        ));
+        let root = crate::testutil::TempDir::new();
+        let key = crate::kv_disk::Key {
+            fingerprint: vec![1],
+            tokens,
+        };
+        let mut store = crate::kv_disk::Store::open(&root.0, 1 << 20).unwrap();
+        assert!(store.put(&key, &disk).unwrap());
+        let expected = source.forward(&[2, 1]).unwrap();
+        drop(source);
+        let mut resumed = start();
+        resumed.restore_from_ram(&ram).unwrap();
+        assert_eq!(resumed.export_disk_kv(pos).unwrap(), disk);
+        assert_eq!(resumed.forward(&[2, 1]).unwrap(), expected);
+        let mut reopened = start();
+        reopened
+            .import_disk_kv(pos, &store.get(&key).unwrap().unwrap())
+            .unwrap();
+        assert_eq!(reopened.export_disk_kv(pos).unwrap(), disk);
+        assert_eq!(reopened.forward(&[2, 1]).unwrap(), expected);
     }
 
     #[cfg(feature = "gpu-cuda")]
@@ -7575,6 +7997,176 @@ mod tests {
         }
     }
 
+    fn check_recurrent_half(dev: &Device) {
+        let mut weights = tiny_forward_weights(dev, 4, 8, 8);
+        let mut reference = GpuRunner::new(weights.clone()).unwrap();
+        // Use a separate weight object so only the test arm changes storage.
+        weights = tiny_forward_weights(dev, 4, 8, 8);
+        Arc::get_mut(&mut weights).unwrap().cfg.recurrent_fp16 = true;
+        let mut half = GpuRunner::new(weights).unwrap();
+        assert!(half.supports_decode_batch());
+        let got = half.forward(&[0, 1, 2]).unwrap();
+        let want = reference.forward(&[0, 1, 2]).unwrap();
+        for (a, b) in got.iter().zip(want) {
+            assert!((a - b).abs() < 0.02, "FP16 prefill {a}, FP32 {b}");
+        }
+        half.reset().unwrap();
+        reference.reset().unwrap();
+        for id in [0, 1, 2, 3, 0, 2] {
+            let want = reference.forward(&[id]).unwrap();
+            let got = half.forward(&[id]).unwrap();
+            for (a, b) in got.iter().zip(want) {
+                assert!((a - b).abs() < 0.02, "FP16 {a}, FP32 {b}");
+            }
+        }
+        for (conv, _, state) in &half.state.linear {
+            assert_eq!(conv.dtype(), DType::BF16);
+            assert_eq!(state.dtype(), DType::F16);
+        }
+        let snap = half.snapshot().unwrap();
+        let expected = half.forward(&[3]).unwrap();
+        half.reset().unwrap();
+        half.restore(&snap).unwrap();
+        assert_eq!(half.forward(&[3]).unwrap(), expected);
+    }
+
+    fn check_compact_rollback(dev: &Device) {
+        let mut weights = tiny_forward_weights(dev, 4, 8, 24);
+        Arc::get_mut(&mut weights).unwrap().cfg.recurrent_fp16 = true;
+        let candidate = [3, 0, 2, 1];
+        for consumed in 1..=4 {
+            let mut runner = GpuRunner::new(weights.clone()).unwrap();
+            runner.forward_chunk(&[0, 2, 1, 0], true).unwrap();
+            let mut reference = runner.spawn().unwrap();
+            reference.restore(&runner.snapshot().unwrap()).unwrap();
+            reference
+                .forward_chunk(&candidate[..consumed], true)
+                .unwrap();
+            runner
+                .score_mtp_block(candidate.to_vec(), None, false)
+                .unwrap();
+            for &id in &candidate[1..consumed] {
+                assert!(runner.consume_verified_row(id).unwrap());
+            }
+            runner.discard_unverified_suffix().unwrap();
+            assert_eq!(runner.position(), reference.position());
+            for ((conv, pos, state), (expected_conv, expected_pos, expected_state)) in
+                runner.state.linear.iter().zip(&reference.state.linear)
+            {
+                assert_eq!(pos, expected_pos);
+                let read = |t: &Tensor| {
+                    t.to_dtype(DType::F32)
+                        .unwrap()
+                        .flatten_all()
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap()
+                };
+                assert_eq!(read(conv), read(expected_conv));
+                for (a, b) in read(state).into_iter().zip(read(expected_state)) {
+                    assert!((a - b).abs() <= 2e-5, "prefix={consumed}: {a} != {b}");
+                }
+            }
+            for (a, b) in runner
+                .forward(&[2])
+                .unwrap()
+                .into_iter()
+                .zip(reference.forward(&[2]).unwrap())
+            {
+                assert!((a - b).abs() <= 0.02, "prefix={consumed}: {a} != {b}");
+            }
+        }
+        check_ragged_decode_batch(weights, 0.02);
+    }
+
+    #[test]
+    fn device_recurrent_half_storage() {
+        check_recurrent_half(&Device::Cpu);
+    }
+
+    #[test]
+    fn device_compact_prefill_batch_and_rollback() {
+        check_compact_rollback(&Device::Cpu);
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    fn compact_cuda_weights(dev: &Device) -> Arc<GpuWeights> {
+        let mut weights = tiny_forward_weights(dev, 16, 16, 32);
+        let w = Arc::get_mut(&mut weights).unwrap();
+        w.cfg.recurrent_fp16 = true;
+        w.cfg.linear_key_head_dim = 128;
+        w.cfg.linear_value_head_dim = 128;
+        let val_dim = 4 * 128;
+        let conv_dim = 2 * 2 * 128 + val_dim;
+        for (name, rows, cols) in [
+            ("in_proj_qkv", conv_dim, 16),
+            ("in_proj_z", val_dim, 16),
+            ("out_proj", 16, val_dim),
+        ] {
+            w.mats.insert(
+                format!("layers.0.linear_attn.{name}"),
+                tiny_mat(dev, rows, cols),
+            );
+        }
+        w.vecs.insert(
+            "layers.0.linear_attn.conv1d.weight".into(),
+            tiny_vec(dev, conv_dim * 4),
+        );
+        w.vecs.insert(
+            "layers.0.linear_attn.norm.weight".into(),
+            tiny_vec(dev, 128),
+        );
+        weights
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_compact_ragged_decode_uses_slot_batch() {
+        let dev = Device::new_cuda(0).expect("CUDA device required");
+        assert!(gdn_scan::batch_supported(&dev, 2, 4, 128, 128));
+        check_ragged_decode_batch(compact_cuda_weights(&dev), 0.02);
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_compact_decode_graph_replays_and_recaptures_after_prefill() {
+        let dev = Device::new_cuda(0).expect("CUDA device required");
+        let weights = compact_cuda_weights(&dev);
+        assert!(gdn_scan::graph_supported(&dev, 2, 4, 128, 128));
+        let mut eager = GpuRunner::new(weights.clone()).unwrap();
+        let mut graphed = GpuRunner::new(weights).unwrap();
+        graphed.graph_decode = true;
+        eager.graph_decode = false;
+        for prompt in [[0, 1], [1, 0]] {
+            eager.forward_chunk(&prompt, true).unwrap();
+            graphed.forward_chunk(&prompt, true).unwrap();
+            assert!(graphed.graphs.is_none());
+            for id in [2, 1, 3, 0, 1] {
+                let expected = eager.forward(&[id]).unwrap();
+                let actual = graphed.forward(&[id]).unwrap();
+                assert!(
+                    graphed.graphs.is_some(),
+                    "must actually capture and replay CUDA"
+                );
+                for (a, b) in actual.into_iter().zip(expected) {
+                    assert!((a - b).abs() <= 0.02, "graph={a}, eager={b}");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_compact_prefill_batch_and_rollback() {
+        check_compact_rollback(&Device::new_cuda(0).expect("CUDA device required"));
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_recurrent_half_storage() {
+        check_recurrent_half(&Device::new_cuda(0).expect("CUDA device required"));
+    }
+
     /// Runs the whole device forward on candle's CPU device with a tiny model.
     /// This catches shape/broadcast bugs in every branch without needing a GPU.
     #[test]
@@ -7751,6 +8343,7 @@ mod tests {
             rms_norm_eps: cfg.rms_norm_eps,
             rope_theta: 1e4,
             partial_rotary_factor: factor,
+            rope_scaling: (1.0, 1.0),
             eos_token_ids: Vec::new(),
             enable_thinking: None,
         };
@@ -7817,6 +8410,7 @@ mod tests {
             rms_norm_eps: 1e-6,
             context_size: 1,
             rope_half: 0,
+            recurrent_fp16: false,
         };
         let gw = GpuWeights {
             device: dev.clone(),
@@ -7890,6 +8484,7 @@ mod tests {
             rms_norm_eps: 1e-6,
             context_size: 1,
             rope_half: 0,
+            recurrent_fp16: false,
         };
         let gw = GpuWeights {
             device: dev.clone(),
@@ -8023,6 +8618,7 @@ mod tests {
             rms_norm_eps: 1e-6,
             context_size: 1,
             rope_half: 0,
+            recurrent_fp16: false,
         };
         let scale = 1.0 / 128.0f32.sqrt();
         let mut h = vec![0.0f32; 128 * 128];
@@ -8128,6 +8724,7 @@ mod tests {
             rms_norm_eps: 1e-6,
             context_size: 1,
             rope_half: 0,
+            recurrent_fp16: false,
         };
         let gw = Arc::new(GpuWeights {
             device: dev.clone(),
@@ -8479,6 +9076,7 @@ mod tests {
             rms_norm_eps: 1e-6,
             context_size: 8,
             rope_half: 0,
+            recurrent_fp16: false,
         };
         let mut mats = HashMap::new();
         for (name, r, c) in [

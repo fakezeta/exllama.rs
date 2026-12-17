@@ -37,6 +37,7 @@ mod params;
 #[cfg(any(not(feature = "hf-tokenizer"), test))]
 mod regex;
 mod rng;
+mod rope;
 mod sse;
 mod tensor;
 #[cfg(test)]
@@ -96,6 +97,10 @@ struct Cli {
     prompt_lookup_tokens: usize,
     /// Vision tower placement for multimodal checkpoints.
     vision: vision::Mode,
+    /// Explicit YaRN extension factor; overrides checkpoint rope_scaling.
+    rope_scale: Option<f32>,
+    /// Store conv rings and GDN recurrent state in FP16 (scan stays FP32).
+    recurrent_fp16: bool,
 }
 
 fn print_usage() {
@@ -133,6 +138,8 @@ fn print_usage() {
 \
                --detect-loops       Report sustained repetition for all requests\n\
                --vision <MODE>     Enable the vision tower on cpu or gpu\n\
+               --rope-scale <F>    YaRN extension factor (default: checkpoint)\n\
+               --recurrent-state-dtype <M>  fp16 (default) | fp32 recurrent state\n\
            -h, --help                Show this help"
     );
 }
@@ -169,6 +176,8 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         draft_tokens: 3,
         prompt_lookup_tokens: 0,
         vision: vision::Mode::Off,
+        rope_scale: None,
+        recurrent_fp16: true,
     };
     // A single iterator owns argument advancement. The old code incremented
     // `i` both inside a value closure and after each match arm — easy to
@@ -286,6 +295,16 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                     _ => return Err("--vision must be cpu or gpu".into()),
                 };
             }
+            "--rope-scale" => {
+                cli.rope_scale = Some(value()?.parse().map_err(|_| "invalid --rope-scale")?)
+            }
+            "--recurrent-state-dtype" => {
+                cli.recurrent_fp16 = match value()?.as_str() {
+                    "fp32" => false,
+                    "fp16" => true,
+                    _ => return Err("--recurrent-state-dtype must be fp32 or fp16".into()),
+                }
+            }
             "-mtp" | "--mtp" => cli.mtp = true,
             "--draft-model" => cli.draft_model = Some(value()?),
             "--draft-tokens" => {
@@ -330,6 +349,9 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             || cli.draft_tokens > 3)
     {
         return Err("--draft-model requires one text-only instance, at most three draft tokens, and no MTP, prompt lookup, paged KV or cross-request batching".into());
+    }
+    if cli.rope_scale.is_some_and(|f| !f.is_finite() || f <= 0.0) {
+        return Err("--rope-scale must be finite and > 0".into());
     }
     if cli.prompt_lookup_tokens > 3 {
         return Err("--prompt-lookup must be in 0..=3".into());
@@ -393,6 +415,8 @@ fn disk_fingerprint(cli: &Cli, model_digest: Option<[u8; 32]>) -> Result<Vec<u8>
         )
         .as_bytes(),
     );
+    hash.field(&[u8::from(cli.recurrent_fp16)]);
+    hash.field(&cli.rope_scale.map_or(0, f32::to_bits).to_le_bytes());
     let mut variables: Vec<_> = env::vars_os()
         .filter(|(k, _)| {
             ["EXLLAMA_", "EXL3_", "CUBLAS_", "CUDA_"]
@@ -437,6 +461,8 @@ fn load_external_draft(
         false,
         None,
         vision::Mode::Off,
+        cli.rope_scale,
+        false,
     )?;
     if draft.vocab_size != vocab {
         return Err("draft and target checkpoint vocab sizes differ".into());
@@ -501,6 +527,8 @@ fn main() -> ExitCode {
         cli.kv_offload_disk.is_some(),
         cli.mtp.then_some(cli.draft_tokens),
         cli.vision,
+        cli.rope_scale,
+        cli.recurrent_fp16,
     ) {
         Ok(m) => m,
         Err(e) => {
@@ -868,6 +896,14 @@ mod tests {
             ]))
             .is_err());
         }
+    }
+
+    #[test]
+    fn cli_parses_rope_scale_and_rejects_non_positive() {
+        let cli = parse_cli(&args(&["--model", "m", "--rope-scale", "2"])).unwrap();
+        assert_eq!(cli.rope_scale, Some(2.0));
+        assert!(parse_cli(&args(&["--model", "m", "--rope-scale", "0"])).is_err());
+        assert!(parse_cli(&args(&["--model", "m", "--rope-scale", "x"])).is_err());
     }
 
     #[test]

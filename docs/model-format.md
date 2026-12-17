@@ -74,7 +74,8 @@ Final: `x = RMSNorm(x)`; `logits = lm_head(x)`.
 - `k_proj: 4096→1024`, `v_proj: 4096→1024`, `o_proj: 4096→4096`.
 - q_norm/k_norm applied to each 256-dim head **before RoPE**.
 - Partial RoPE: rotary dim = `int(256*0.25) = 64`; rotate-half layout on first 64 dims; theta=1e7. For text-only positions, all mRoPE axes use the same position ID; ordinary partial RoPE still applies.
-- Scale = `1/sqrt(256)`. GQA grouping: `nh/nkv = 4` q-heads per kv-head.
+- Scale = `1/sqrt(256)`, including when YaRN is active. GQA grouping: `nh/nkv = 4` q-heads per kv-head.
+- **YaRN context extension (G6a):** supports legacy `rope_scaling` and unified `rope_parameters`. Upstream derives the factor from checkpoint `max_position_embeddings / original_max_position_embeddings` when an original length is given; otherwise it reads `factor`. `--rope-scale <F>` overrides the factor (`1` disables YaRN). `--context-size` separately sets capacity. The correction ramp defaults to `beta_fast=32`, `beta_slow=1`, `truncate=true`. The sin/cos coefficients use checkpoint `attention_factor`, or `1 + 0.1*ln(F)` for `F > 1`; the unrotated tail and GQA score scale are unchanged. Qwen3.5 does not use DeepSeek's `mscale_all_dim` fold.
 - `attn_output *= sigmoid(gate)` after attention, before o_proj.
 
 ### Linear attention (Gated DeltaNet)
@@ -83,6 +84,7 @@ Final: `x = RMSNorm(x)`; `logits = lm_head(x)`.
 - Per head (fp32): `q̂ = l2norm(q)`, `k̂ = l2norm(k)` (with `+1e-6`), `q̂ /= sqrt(128)`. Repeat q/k heads 2× (16→32) to match value heads.
 - `g = -exp(A_log) * softplus(a + dt_bias)`; `beta = sigmoid(b)`.
 - State `S` shape `(value_heads, key_dim, value_dim)` = `(32, 128, 128)` in this example, zero-init. Per token: `S *= exp(g)`; `mem = Sᵀ @ k̂`; `S += k̂ ⊗ ((v - mem)*beta)`; `o = Sᵀ @ q̂` (uses UPDATED state).
+- **FP16 recurrent state (G6b):** `--recurrent-state-dtype` defaults to `fp16` on GPU, storing GDN state in FP16 on CPU and GPU. Convolution history uses FP16 on native CPU and BF16 on the device backend. CUDA updates the BF16 ring directly with FP32 accumulation; unsupported devices use the Candle fallback. RAM and SSD KV offload preserve BF16 history bits without converting the dtype. The update computes in FP32 and rounds once on write-back, with no persistent FP32 mirror. On eligible CUDA 128×128 GDN layers, the upstream fused scan holds the state slice in FP32 registers; other layouts use transient FP32 workspace. Device FP16 mode supports batched prefill, ragged decode batching, and non-graphed batched speculative verification. Eligible CUDA ragged batches run one recurrent scan per layer over a contiguous slot-indexed FP16 arena; unsupported layouts still scan per request. Eligible CUDA short prefill chunks use the fused recurrent scan; long chunks use Flash Linear Attention with temporary FP32 state. Verification rounds once at the committed block boundary; accepted-prefix rollback uses a fused CUDA replay kernel (FP32 registers, one rounding) on CUDA and a Candle loop elsewhere. Set `EXLLAMA_CUDA_GRAPH=1` to opt into single-token CUDA replay on supported 128×128 GDN layouts with contiguous FP16 KV. The BF16 convolution ring and FP16 recurrent state are updated in place without retained FP32 mirrors. Target-layer verification graphs remain disabled in this mode. Default `fp32` is unchanged.
 - Output: `RMSNormGated(o, z, norm.weight)` = `norm(o) * w * silu(z)` (weight init ones), then `out_proj: 4096→4096`.
 
 ## Vision tower

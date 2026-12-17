@@ -280,6 +280,8 @@ pub(crate) fn load(
         false,
         draft_tokens,
         vision,
+        None,
+        false,
     )
 }
 
@@ -295,6 +297,8 @@ pub(crate) fn load_with_kv(
     fingerprint_for_ssd: bool,
     draft_tokens: Option<usize>,
     vision: crate::vision::Mode,
+    rope_scale: Option<f32>,
+    recurrent_fp16: bool,
 ) -> Result<LoadedModel, String> {
     if context_size == 0 {
         return Err("context_size must be > 0".into());
@@ -331,6 +335,8 @@ pub(crate) fn load_with_kv(
             kv_cache_quant,
             kv_pages,
             fingerprint_for_ssd.then_some(raw.as_bytes()),
+            rope_scale,
+            recurrent_fp16,
         ),
         _ => Err(format!("unsupported model architecture `{arch}`")),
     }

@@ -12,7 +12,7 @@ use candle_core::cuda_backend::CudaDType;
 use candle_core::{
     CpuStorage, CudaStorage, DType, Device, InplaceOp1, Layout, Result, Shape, Storage, Tensor,
 };
-use half::f16;
+use half::{bf16, f16};
 
 use crate::kv_ram::{Budget, Reservation};
 
@@ -68,7 +68,7 @@ impl Image {
                 candle_core::bail!("invalid device tensor for pinned KV offload");
             }
             let dtype = t.dtype();
-            if !matches!(dtype, DType::F16 | DType::F32 | DType::U32) {
+            if !matches!(dtype, DType::F16 | DType::BF16 | DType::F32 | DType::U32) {
                 candle_core::bail!("unsupported pinned KV dtype {dtype:?}");
             }
             let bytes = t
@@ -110,6 +110,7 @@ impl Image {
             let dst = ptr.wrapping_add(seg.offset);
             match seg.dtype {
                 DType::F16 => download::<f16>(storage, layout, dst, seg.bytes, &stream)?,
+                DType::BF16 => download::<bf16>(storage, layout, dst, seg.bytes, &stream)?,
                 DType::F32 => download::<f32>(storage, layout, dst, seg.bytes, &stream)?,
                 DType::U32 => download::<u32>(storage, layout, dst, seg.bytes, &stream)?,
                 _ => unreachable!("validated dtype"),
@@ -226,6 +227,7 @@ impl InplaceOp1 for Upload<'_> {
     fn cuda_fwd(&self, dst: &mut CudaStorage, layout: &Layout) -> Result<()> {
         match self.dtype {
             DType::F16 => self.copy::<f16>(dst, layout),
+            DType::BF16 => self.copy::<bf16>(dst, layout),
             DType::F32 => self.copy::<f32>(dst, layout),
             DType::U32 => self.copy::<u32>(dst, layout),
             _ => candle_core::bail!("unsupported pinned KV dtype"),

@@ -196,6 +196,11 @@ Non-CUDA builds use eager decode. Earlier folded-FP16 2B runs measured
 request failed during replay (`CUDA_ERROR_INVALID_VALUE`). Eager decode
 remains the default for folded-FP16 models too.
 
+The same opt-in works with `--recurrent-state-dtype fp16` on supported
+128×128 Gated DeltaNet layouts using contiguous FP16 KV. The graph updates
+BF16 convolution history and FP16 recurrent state in place. This enables
+single-token decode replay, not speculative target-layer replay in this mode.
+
 ## CLI options and memory
 
 Run `--help` for the binary's option list. `--tokenizer` defaults to
@@ -221,6 +226,8 @@ Run `--help` for the binary's option list. `--tokenizer` defaults to
     --compute <BACKEND>   auto (best, default) | blas | gpu | scalar
     --instances <N>       Concurrent decoding instances sharing weights (default 1)
     --vision <cpu|gpu>    Enable the vision tower (off by default)
+    --rope-scale <F>      YaRN extension factor (default: checkpoint rope_scaling)
+    --recurrent-state-dtype <M>  fp32 (default) | fp16 conv/GDN recurrent state
     -mtp, --mtp           Enable MTP on the selected decoder backend
     --draft-model <PATH>  Use an external Qwen3.5 text drafter (opt-in)
     --draft-tokens <N>   Maximum draft proposals per round (default 3; positive)

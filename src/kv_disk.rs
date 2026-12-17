@@ -36,6 +36,7 @@ pub(crate) enum DType {
     F16 = 1,
     F32 = 2,
     U32 = 3,
+    Bf16 = 4,
 }
 
 impl DType {
@@ -44,13 +45,14 @@ impl DType {
             1 => Ok(Self::F16),
             2 => Ok(Self::F32),
             3 => Ok(Self::U32),
+            4 => Ok(Self::Bf16),
             _ => Err(invalid("unknown KV disk dtype")),
         }
     }
 
     fn width(self) -> usize {
         match self {
-            Self::F16 => 2,
+            Self::F16 | Self::Bf16 => 2,
             Self::F32 | Self::U32 => 4,
         }
     }
@@ -555,11 +557,11 @@ mod tests {
                 ),
                 t(
                     Role::Conv,
-                    DType::F32,
+                    DType::Bf16,
                     vec![1, 2],
-                    [-0.0_f32, 0.125]
+                    [0x8000_u16, 0x3e00]
                         .into_iter()
-                        .flat_map(f32::to_le_bytes)
+                        .flat_map(u16::to_le_bytes)
                         .collect(),
                 ),
                 t(

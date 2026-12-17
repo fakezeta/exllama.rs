@@ -34,6 +34,8 @@ pub struct Qwen35Config {
     pub rms_norm_eps: f32,
     pub rope_theta: f32,
     pub partial_rotary_factor: f32,
+    /// YaRN frequency-extension factor and attention magnitude.
+    pub rope_scaling: (f32, f32),
     /// From config.json / text_config (`eos_token_id`), when present.
     pub eos_token_ids: Vec<u32>,
     /// Explicit `enable_thinking` from config, when present.
@@ -122,16 +124,32 @@ struct FullAttnState {
     v: Vec<u16>,
 }
 
+impl LinearAttnState {
+    /// True when the persistent conv/state buffers are half-precision.
+    fn fp16(&self) -> bool {
+        self.conv.is_empty()
+    }
+}
+
 /// State for one linear-attention layer: convolution buffer + recurrent state.
+/// In FP16 mode the persistent buffers are half-precision; the scan still
+/// runs in FP32 one head at a time and rounds once on write-back.
 #[derive(Clone)]
 struct LinearAttnState {
     /// Circular buffer of the last `kernel` qkv vectors (oldest at index 0).
     conv: Vec<f32>, // (kernel, conv_dim)
+    conv16: Vec<u16>,
     conv_pos: usize,
     /// Recurrent state S, one (value_dim x key_dim) matrix per value head.
     state: Vec<f32>, // (num_value_heads, value_dim, key_dim)
+    state16: Vec<u16>,
     /// Per-token scratch for the head recurrence; allocated once per instance.
     scratch: DeltaNetScratch,
+}
+
+enum LinearSnapshot {
+    F32(Vec<f32>, Vec<f32>),
+    F16(Vec<u16>, Vec<u16>),
 }
 
 /// Snapshot of the per-sequence state after prefill. Only the *used* prefix
@@ -140,7 +158,7 @@ struct LinearAttnState {
 struct ModelState {
     position: usize,
     full: Vec<(Vec<u16>, Vec<u16>)>,
-    linear: Vec<(Vec<f32>, usize, Vec<f32>)>,
+    linear: Vec<(usize, LinearSnapshot)>,
     /// Post-final-norm hidden state of the last token, for the MTP draft head.
     mtp_hidden: Vec<f32>,
     /// Image prompt rows (multimodal requests), if any.
@@ -209,8 +227,10 @@ struct ModelCore {
 /// `Qwen35::load` and the test-only constructor used for CPU↔GPU parity checks.
 fn build_tables_and_states(
     config: &Qwen35Config,
+    inv_freq: &[f32],
     context_size: usize,
     host_state: bool,
+    recurrent_fp16: bool,
 ) -> (
     Vec<f32>,
     Vec<f32>,
@@ -222,16 +242,8 @@ fn build_tables_and_states(
     // them once instead of doing powf/sin_cos per head per token.
     let rotary = (config.head_dim as f32 * config.partial_rotary_factor) as usize;
     let rope_half = rotary / 2;
-    let mut rope_cos = vec![0.0f32; context_size * rope_half];
-    let mut rope_sin = vec![0.0f32; context_size * rope_half];
-    for pos in 0..context_size {
-        for d in 0..rope_half {
-            let freq = 1.0 / config.rope_theta.powf(2.0 * d as f32 / rotary as f32);
-            let (s, c) = (pos as f32 * freq).sin_cos();
-            rope_cos[pos * rope_half + d] = c;
-            rope_sin[pos * rope_half + d] = s;
-        }
-    }
+    let (rope_cos, rope_sin) =
+        crate::rope::tables(context_size, rope_half, inv_freq, config.rope_scaling.1);
 
     let mut full_states = Vec::new();
     let mut linear_states = Vec::new();
@@ -252,9 +264,27 @@ fn build_tables_and_states(
             linear_states.push(LinearAttnState {
                 // The conv state stores the last (kernel - 1) qkv vectors;
                 // the current token supplies the kernel-th value at runtime.
-                conv: vec![0.0; (config.linear_conv_kernel_dim - 1) * conv_dim],
+                conv: if recurrent_fp16 {
+                    Vec::new()
+                } else {
+                    vec![0.0; (config.linear_conv_kernel_dim - 1) * conv_dim]
+                },
+                conv16: if recurrent_fp16 {
+                    vec![0u16; (config.linear_conv_kernel_dim - 1) * conv_dim]
+                } else {
+                    Vec::new()
+                },
                 conv_pos: 0,
-                state: vec![0.0; config.linear_num_value_heads * vd * kd],
+                state: if recurrent_fp16 {
+                    Vec::new()
+                } else {
+                    vec![0.0; config.linear_num_value_heads * vd * kd]
+                },
+                state16: if recurrent_fp16 {
+                    vec![0u16; config.linear_num_value_heads * vd * kd]
+                } else {
+                    Vec::new()
+                },
                 scratch: DeltaNetScratch {
                     kd,
                     vd,
@@ -352,6 +382,8 @@ impl Qwen35 {
         kv_cache_quant: crate::kv_cache_quant::Mode,
         kv_pages: Option<usize>,
         ssd_config: Option<&[u8]>,
+        rope_scale: Option<f32>,
+        recurrent_fp16: bool,
     ) -> Result<LoadedModel, String> {
         let tc = cfg.get("text_config").unwrap_or(cfg);
 
@@ -385,6 +417,7 @@ impl Qwen35 {
             rms_norm_eps: cfg_f32(tc, "rms_norm_eps", 1e-6),
             rope_theta: cfg_f32(rope, "rope_theta", 1e7),
             partial_rotary_factor: cfg_f32(rope, "partial_rotary_factor", 0.25),
+            rope_scaling: (1.0, 1.0),
             eos_token_ids: tc
                 .get("eos_token_id")
                 .or_else(|| cfg.get("eos_token_id"))
@@ -396,6 +429,31 @@ impl Qwen35 {
                 .and_then(|v| v.as_bool()),
         };
         validate_model_config(&config)?;
+        let yarn = crate::rope::resolve_yarn(tc, rope_scale)?;
+        let rotary = (config.head_dim as f32 * config.partial_rotary_factor) as usize;
+        let inv_freq = if let Some(yarn) = yarn.as_ref().filter(|y| y.factor != 1.0 && rotary >= 2)
+        {
+            if config.rope_theta <= 1.0 {
+                return Err("YaRN requires rope_theta > 1".into());
+            }
+            crate::rope::inverse_frequencies(
+                rotary / 2,
+                config.rope_theta,
+                yarn.factor,
+                yarn.beta_fast,
+                yarn.beta_slow,
+                yarn.truncate,
+                yarn.original_context,
+            )
+        } else {
+            (0..rotary / 2)
+                .map(|d| 1.0 / config.rope_theta.powf(2.0 * d as f32 / rotary as f32))
+                .collect()
+        };
+        let config = Qwen35Config {
+            rope_scaling: yarn.map_or((1.0, 1.0), |y| (y.factor, y.magnitude)),
+            ..config
+        };
 
         let mtp_layers = cfg_num(tc, "mtp_num_hidden_layers", 0)?;
         let mtp_dedicated_embeddings = tc
@@ -447,12 +505,18 @@ impl Qwen35 {
         };
         let (rope_cos, rope_sin, rope_half, full_states, linear_states) = build_tables_and_states(
             &config,
+            &inv_freq,
             context_size,
             kv_cache_quant == crate::kv_cache_quant::Mode::Fp16 && kv_pages.is_none(),
+            recurrent_fp16,
         );
 
         let mut mrope_section = [11, 11, 10];
-        if let Some(sections) = rope.get("mrope_section").and_then(|v| v.as_array()) {
+        if let Some(sections) = rope
+            .get("mrope_section")
+            .or_else(|| tc.get("rope_scaling").and_then(|v| v.get("mrope_section")))
+            .and_then(Json::as_array)
+        {
             for (dst, src) in mrope_section.iter_mut().zip(sections) {
                 *dst = crate::json::as_usize(src).unwrap_or(*dst).min(rope_half);
             }
@@ -494,6 +558,7 @@ impl Qwen35 {
                 rope_half,
                 &device,
                 packed,
+                recurrent_fp16,
             )?;
             eprintln!(
                 "[gpu] device-resident forward active (--weight-mode {} ignored; GPU weights: {})",
@@ -635,8 +700,10 @@ impl Qwen35 {
         }
         for s in &mut self.linear_states {
             s.conv.fill(0.0);
+            s.conv16.fill(0);
             s.conv_pos = 0;
             s.state.fill(0.0);
+            s.state16.fill(0);
         }
     }
 
@@ -655,7 +722,14 @@ impl Qwen35 {
             linear: self
                 .linear_states
                 .iter()
-                .map(|s| (s.conv.clone(), s.conv_pos, s.state.clone()))
+                .map(|s| {
+                    let buffers = if s.fp16() {
+                        LinearSnapshot::F16(s.conv16.clone(), s.state16.clone())
+                    } else {
+                        LinearSnapshot::F32(s.conv.clone(), s.state.clone())
+                    };
+                    (s.conv_pos, buffers)
+                })
                 .collect(),
             mtp_hidden: self.mtp_hidden.clone(),
             visual_prompt: self.visual_prompt.clone(),
@@ -683,10 +757,18 @@ impl Qwen35 {
             dst.k[..used].copy_from_slice(k);
             dst.v[..used].copy_from_slice(v);
         }
-        for (dst, (conv, conv_pos, recurrent)) in self.linear_states.iter_mut().zip(&state.linear) {
-            dst.conv.copy_from_slice(conv);
-            dst.conv_pos = *conv_pos;
-            dst.state.copy_from_slice(recurrent);
+        for (dst, (pos, buffers)) in self.linear_states.iter_mut().zip(&state.linear) {
+            dst.conv_pos = *pos;
+            match buffers {
+                LinearSnapshot::F16(conv, state) => {
+                    dst.conv16.copy_from_slice(conv);
+                    dst.state16.copy_from_slice(state);
+                }
+                LinearSnapshot::F32(conv, state) => {
+                    dst.conv.copy_from_slice(conv);
+                    dst.state.copy_from_slice(state);
+                }
+            }
         }
         self.mtp_hidden.clone_from(&state.mtp_hidden);
         self.set_visual_prompt(state.visual_prompt.clone());
@@ -1146,20 +1228,40 @@ impl Qwen35 {
         }
         let cw = cw.to_vec(); // release the immutable borrow of `self`
         let hist = kernel - 1; // number of stored previous qkv vectors
-        let st = &mut self.linear_states[state_idx];
+        let fp16 = self.linear_states[state_idx].fp16();
+        let conv_pos = self.linear_states[state_idx].conv_pos;
         // Build the window [oldest ... newest] from the circular buffer of
         // the last `hist` vectors, with the current qkv as the newest entry.
         let mut window = vec![0.0f32; kernel * conv_dim];
-        for j in 0..hist {
-            let idx = (st.conv_pos + j) % hist;
-            window[j * conv_dim..(j + 1) * conv_dim]
-                .copy_from_slice(&st.conv[idx * conv_dim..(idx + 1) * conv_dim]);
+        {
+            let st = &self.linear_states[state_idx];
+            for j in 0..hist {
+                let idx = (conv_pos + j) % hist;
+                let src = idx * conv_dim..(idx + 1) * conv_dim;
+                let dst = &mut window[j * conv_dim..(j + 1) * conv_dim];
+                if fp16 {
+                    for (dst, &src) in dst.iter_mut().zip(&st.conv16[src]) {
+                        *dst = half_f32(src);
+                    }
+                } else {
+                    dst.copy_from_slice(&st.conv[src]);
+                }
+            }
         }
         window[hist * conv_dim..kernel * conv_dim].copy_from_slice(&qkv[..conv_dim]);
         // Overwrite the oldest slot with the new qkv, then advance the pointer.
-        st.conv[st.conv_pos * conv_dim..(st.conv_pos + 1) * conv_dim]
-            .copy_from_slice(&qkv[..conv_dim]);
-        st.conv_pos = (st.conv_pos + 1) % hist;
+        {
+            let st = &mut self.linear_states[state_idx];
+            let row = conv_pos * conv_dim..(conv_pos + 1) * conv_dim;
+            if fp16 {
+                for (dst, &src) in st.conv16[row].iter_mut().zip(&qkv[..conv_dim]) {
+                    *dst = f32_to_half(src);
+                }
+            } else {
+                st.conv[row].copy_from_slice(&qkv[..conv_dim]);
+            }
+            st.conv_pos = (conv_pos + 1) % hist;
+        }
 
         let mut conv_out = vec![0.0f32; conv_dim];
         for c in 0..conv_dim {
@@ -1201,7 +1303,7 @@ impl Qwen35 {
         // Recurrent state update (fp32), per value head. Scratch lives in the
         // instance state and is reused for every head/token.
         let st = &mut self.linear_states[state_idx];
-        let state = &mut st.state;
+        let mut work = if fp16 { vec![0.0; kd * vd] } else { Vec::new() };
         let scratch = &mut st.scratch;
         let mut o = vec![0.0f32; val_dim];
         for vh in 0..nvh {
@@ -1210,8 +1312,17 @@ impl Qwen35 {
             let kbase = kh * kd;
             let vbase = vh * vd;
             let sbase = vh * kd * vd;
+            let range = sbase..sbase + kd * vd;
+            let state = if fp16 {
+                for (dst, &src) in work.iter_mut().zip(&st.state16[range.clone()]) {
+                    *dst = half_f32(src);
+                }
+                &mut work[..]
+            } else {
+                &mut st.state[range.clone()]
+            };
             Self::deltanet_step(
-                &mut state[sbase..sbase + kd * vd],
+                state,
                 &q[qbase..qbase + kd],
                 &k[kbase..kbase + kd],
                 &v[vbase..vbase + vd],
@@ -1220,6 +1331,11 @@ impl Qwen35 {
                 scratch,
             );
             o[vbase..vbase + vd].copy_from_slice(&scratch.o[..vd]);
+            if fp16 {
+                for (dst, &src) in st.state16[range].iter_mut().zip(&work) {
+                    *dst = f32_to_half(src);
+                }
+            }
         }
 
         // Gated RMSNorm: norm(o) * norm.weight * silu(z).
@@ -2260,8 +2376,12 @@ impl Qwen35 {
         rope_half: usize,
     ) -> Qwen35 {
         validate_model_config(&config).expect("parity test config must be valid");
+        let rotary = (config.head_dim as f32 * config.partial_rotary_factor) as usize;
+        let inv: Vec<f32> = (0..rotary / 2)
+            .map(|d| 1.0 / config.rope_theta.powf(2.0 * d as f32 / rotary as f32))
+            .collect();
         let (_, _, _, full_states, linear_states) =
-            build_tables_and_states(&config, context_size, true);
+            build_tables_and_states(&config, &inv, context_size, true, false);
         let core = Arc::new(ModelCore {
             cpu_batch_prefill: true,
             cpu_f32_projections: true,
@@ -2331,6 +2451,7 @@ impl Qwen35 {
             rms_norm_eps: 1e-6,
             rope_theta: 1e4,
             partial_rotary_factor: 0.5,
+            rope_scaling: (1.0, 1.0),
             eos_token_ids: Vec::new(),
             enable_thinking: None,
         };
@@ -2557,10 +2678,65 @@ mod tests {
             core.weights
                 .insert(format!("{norm}{suffix}"), Matrix::from_vec(out, 4, values));
         }
-        let (_, _, _, _, linear) = build_tables_and_states(&core.config, core.context_size, true);
+        let rotary = (core.config.head_dim as f32 * core.config.partial_rotary_factor) as usize;
+        let inv: Vec<f32> = (0..rotary / 2)
+            .map(|d| 1.0 / core.config.rope_theta.powf(2.0 * d as f32 / rotary as f32))
+            .collect();
+        let (_, _, _, _, linear) =
+            build_tables_and_states(&core.config, &inv, core.context_size, true, false);
         core.linear_template = linear.clone();
         batched.linear_states = linear;
         batched
+    }
+
+    #[test]
+    fn recurrent_dtype_ab() {
+        let run = |fp16| {
+            let mut model = tiny_hybrid();
+            let core = Arc::get_mut(&mut model.core).unwrap();
+            let (_, _, _, _, linear) =
+                build_tables_and_states(&core.config, &[1.0], core.context_size, true, fp16);
+            core.linear_template = linear.clone();
+            model.linear_states = linear;
+            let mut rows = Vec::new();
+            for i in 0..48 {
+                rows.push(model.forward(&[(i * 17 + 3) % 261]).unwrap());
+            }
+            let bytes: usize = model
+                .linear_states
+                .iter()
+                .map(|s| {
+                    2 * (s.conv16.capacity() + s.state16.capacity())
+                        + 4 * (s.conv.capacity() + s.state.capacity())
+                })
+                .sum();
+            let snap = model.snapshot();
+            let next = model.forward(&[42]).unwrap();
+            model.reset();
+            model.restore(&snap);
+            assert_eq!(model.forward(&[42]).unwrap(), next);
+            (rows, bytes)
+        };
+        let (a, a_bytes) = run(false);
+        let (b, b_bytes) = run(true);
+        assert_eq!(a_bytes, 2 * b_bytes);
+        let mut max_delta = 0.0f32;
+        let mut flips = 0;
+        let argmax = |row: &[f32]| {
+            row.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0
+        };
+        for (a, b) in a.iter().zip(&b) {
+            flips += usize::from(argmax(a) != argmax(b));
+            for (&a, &b) in a.iter().zip(b) {
+                assert!(a.is_finite() && b.is_finite());
+                max_delta = max_delta.max((a - b).abs());
+            }
+        }
+        eprintln!("48 fixed-prefix steps: max logit delta={max_delta:e}, argmax flips={flips}, recurrent buffer capacity FP32={a_bytes} B FP16={b_bytes} B (persistent buffers only)");
     }
 
     fn close(a: &[f32], b: &[f32]) {
@@ -2641,6 +2817,7 @@ mod tests {
             rms_norm_eps: 1e-6,
             rope_theta: 1e4,
             partial_rotary_factor: 0.5,
+            rope_scaling: (1.0, 1.0),
             eos_token_ids: Vec::new(),
             enable_thinking: None,
         }
@@ -2913,6 +3090,18 @@ mod tests {
         assert!((x[1] - (2.0 * c + 1.0 * s)).abs() < 1e-6);
         assert_eq!(x[2], 3.0); // dims past the rotary width are untouched
         assert_eq!(x[3], 4.0);
+    }
+
+    #[test]
+    fn yarn_magnitude_changes_only_the_rotary_slice() {
+        let mut model = Qwen35::tiny();
+        let core = model.core_mut();
+        let (cos, sin) = crate::rope::tables(core.context_size, 1, &[1.0], 1.25);
+        core.rope_cos = cos;
+        core.rope_sin = sin;
+        let mut row = [1.0, 2.0, 3.0, 4.0];
+        model.apply_rope(&mut row, 4, 1, 0);
+        assert_eq!(row, [1.25, 2.5, 3.0, 4.0]);
     }
 
     #[test]

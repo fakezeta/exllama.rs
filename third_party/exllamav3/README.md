@@ -149,5 +149,38 @@ ptxas -arch=sm_80 src/kv_cache_quant.ptx -o /tmp/kv_cache_quant.cubin
 On the CUDA host, run the serial `cuda_` suite (including
 `cuda_quantized_kv_matches_codec_and_preserves_surrounding_rows`).
 
+## FP16 recurrent GDN decode (G6b)
+
+`gdn_half.cu` extracts `scan_body_128`, its operand struct and FP16 storage
+helpers from MIT-licensed upstream `exllamav3_ext/gdn.cu` at `896a4f1`
+(source SHA-256 `57eae1cfd7973b03db484ad9d0a971efb254ab6eccea732aafdc97126cb7ed53`).
+The standalone wrapper selects the upstream 32×4, four-value-tile GDN
+specialization for single-token decode and short multi-token prefill, with
+separate FP16 input/output state buffers for Candle ownership. It retains upstream BF16 scan inputs/output
+and FP32 register math. The same file adapts upstream's bias-free BF16
+`conv1d_update_kernel` math to a single-token, row-major circular ring:
+BF16 input/history/weights, FP32 accumulation and SiLU, BF16 output.
+Eligible ragged decode batches dispatch one recurrent scan per layer over a
+contiguous slot-indexed FP16 arena, using the upstream batch-row/head/value-tile
+grid. The accepted-prefix replay is a fused CUDA kernel with FP32 register math. The scan does not gather the
+state matrices. Single-token graph wrappers update stable buffers in place;
+convolution reads the persistent device position to choose the ring slot.
+Slotted accepted-prefix replay and target verification graph metadata are
+not ported.
+
+```sh
+nvcc -std=c++17 -arch=compute_80 -O3 -ptx third_party/exllamav3/gdn_half.cu -o src/gdn_half.ptx
+ptxas -arch=sm_80 -v src/gdn_half.ptx -o /tmp/gdn_half.cubin
+```
+
+Run `cuda_upstream_gdn_scan_matches_portable_recurrence` and
+`cuda_gdn_bf16_conv_wraps_and_matches_portable` on the CUDA host. Run
+`cuda_compact_decode_graph_replays_and_recaptures_after_prefill` to verify
+actual graph replay. CUDA 13.0 `ptxas` reported 58 and 28 registers for
+in-place graph scan and convolution, with zero spills on `sm_80`. The
+ragged batch kernel used 56 registers and zero spills. On CUDA, run
+`cuda_recurrent_slot_batch_matches_solo_and_swapped_slots` and
+`cuda_compact_ragged_decode_uses_slot_batch` to validate dispatch and parity.
+
 Do not otherwise edit the vendored headers; upstream fixes should be pulled in
 as a versioned update with a new commit SHA recorded here.

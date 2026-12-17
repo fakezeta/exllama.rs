@@ -1,7 +1,7 @@
 //! Portable SSD tensor adapter. Unlike the faster RAM tier, this path
 //! uses pageable host buffers and does not increase the pinned RAM budget.
 use candle_core::{DType, Device, Tensor};
-use half::f16;
+use half::{bf16, f16};
 
 use super::kv_cache_quant::CopyWords;
 use super::CandleExt;
@@ -10,6 +10,7 @@ use crate::kv_disk::{DType as DiskType, Role, TensorRecord};
 fn disk_type(dtype: DType) -> Option<DiskType> {
     match dtype {
         DType::F16 => Some(DiskType::F16),
+        DType::BF16 => Some(DiskType::Bf16),
         DType::F32 => Some(DiskType::F32),
         DType::U32 => Some(DiskType::U32),
         _ => None,
@@ -27,6 +28,12 @@ pub(super) fn export((role, t): (Role, Tensor)) -> Result<TensorRecord, String> 
     let bytes = match dtype {
         DiskType::F16 => flat
             .to_vec1::<f16>()
+            .ce()?
+            .into_iter()
+            .flat_map(|x| x.to_bits().to_le_bytes())
+            .collect(),
+        DiskType::Bf16 => flat
+            .to_vec1::<bf16>()
             .ce()?
             .into_iter()
             .flat_map(|x| x.to_bits().to_le_bytes())
@@ -78,6 +85,15 @@ pub(super) fn upload(dst: &Tensor, src: &TensorRecord) -> Result<(), String> {
                 .0
                 .iter()
                 .map(|&x| f16::from_bits(u16::from_le_bytes(x)))
+                .collect::<Vec<_>>(),
+            dst.shape(),
+            device,
+        ),
+        DiskType::Bf16 => Tensor::from_vec(
+            data.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&x| bf16::from_bits(u16::from_le_bytes(x)))
                 .collect::<Vec<_>>(),
             dst.shape(),
             device,
