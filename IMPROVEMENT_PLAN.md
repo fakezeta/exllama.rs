@@ -259,10 +259,13 @@ See [AGENTS.md](AGENTS.md) and the [porting guide](docs/architecture.md#porting-
      upstream exactly (max absolute delta 0) on the first real 4-bit row and
      head bias of layer 1 in the downloaded checkpoint. A staged streaming
      table reader indexes and validates the real 128-shard PLE table and its
-     auxiliary tensors, and reads that same row exactly; synthetic tests cover
-     shard boundaries and malformed metadata. Hash, row decode and reader are
-     compiled but not connected to dispatch; batching, decoder integration,
-     other real rows and end-to-end parity remain unimplemented.
+     auxiliary tensors. Combined hashing, streamed row lookup and decode match
+     pinned upstream exactly on four fixed tokens (including a synthetic EOS
+     boundary), 16 heads and real checkpoint rows; the opt-in oracle driver is
+     `tests/qwen4_upstream_ngram_lookup.py`. Synthetic tests cover shard
+     boundaries and malformed metadata. These components are compiled but not
+     connected to dispatch; batching, decoder integration, wider real-row
+     coverage and end-to-end parity remain unimplemented.
      Upstream license file SHA-256 at the source revision:
      `27a32b6263fcd96c79d3beeecf221c4366780bdf15ad51986f48650bd7369bff`.
 

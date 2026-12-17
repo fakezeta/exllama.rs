@@ -1012,6 +1012,38 @@ impl NgramTable {
         })
     }
 
+    /// Resolve a sequence of token IDs to concatenated PLE embeddings.
+    fn lookup(
+        &self,
+        ids: &[i64],
+        eos: i64,
+        heads_per_ngram: usize,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let rows = crate::model::qwen4_ngram::rows(
+            ids,
+            eos,
+            &self.multipliers,
+            &self.head_sizes,
+            &self.head_offsets,
+            heads_per_ngram,
+        )
+        .map_err(str::to_string)?;
+        let width = self
+            .head_offsets
+            .len()
+            .checked_mul(self.dim)
+            .ok_or("ngram output overflow")?;
+        rows.iter()
+            .map(|token_rows| {
+                let mut embedding = Vec::with_capacity(width);
+                for (head, &row) in token_rows.iter().enumerate() {
+                    embedding.extend(self.row(head, row)?);
+                }
+                Ok(embedding)
+            })
+            .collect()
+    }
+
     fn row(&self, head: usize, row: i64) -> Result<Vec<f32>, String> {
         let (&start, &size) = self
             .head_offsets
@@ -2303,6 +2335,11 @@ mod tests {
         assert!(table.row(0, 2).is_err());
         assert!(table.row(1, 1).is_err());
         assert!(table.row(2, 0).is_err());
+        let embedding = table.lookup(&[1], 0, 2).unwrap();
+        let mut expected = table.row(0, 1).unwrap();
+        expected.extend(table.row(1, 3).unwrap());
+        assert_eq!(embedding, vec![expected]);
+        assert!(table.lookup(&[1], 0, 3).is_err());
         let mut missing = synthetic_ngram_file();
         missing.tensors.remove("test.shard_0.trellis");
         assert!(super::NgramTable::from_file(missing, "test").is_err());
@@ -2349,6 +2386,63 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max_delta < 1e-6, "ngram row max delta {max_delta}");
+    }
+
+    #[test]
+    #[ignore = "requires EXLLAMA_QWEN4_MODEL and EXLLAMA_QWEN4_NGRAM_LOOKUP_ORACLE"]
+    fn qwen4_real_ngram_lookup_matches_upstream() {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("EXLLAMA_QWEN4_MODEL").expect("EXLLAMA_QWEN4_MODEL"),
+        );
+        let path = std::env::var_os("EXLLAMA_QWEN4_NGRAM_LOOKUP_ORACLE")
+            .expect("EXLLAMA_QWEN4_NGRAM_LOOKUP_ORACLE");
+        let fixture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let ids: Vec<i64> = fixture["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_i64().unwrap())
+            .collect();
+        let eos = fixture["eos"].as_i64().unwrap();
+        let prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
+        let table =
+            super::NgramTable::open(&root.join("ngram_embedding.safetensors"), prefix).unwrap();
+        let rows = crate::model::qwen4_ngram::rows(
+            &ids,
+            eos,
+            &table.multipliers,
+            &table.head_sizes,
+            &table.head_offsets,
+            8,
+        )
+        .unwrap();
+        let expected_rows: Vec<Vec<i64>> = fixture["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                v.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.as_i64().unwrap())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(rows, expected_rows);
+        let actual = table.lookup(&ids, eos, 8).unwrap();
+        let expected = fixture["output"].as_array().unwrap();
+        assert_eq!(actual.len(), expected.len());
+        let mut max_delta = 0f32;
+        for (row, expected_row) in actual.iter().zip(expected) {
+            let expected_row = expected_row.as_array().unwrap();
+            assert_eq!(row.len(), expected_row.len());
+            for (a, b) in row.iter().zip(expected_row) {
+                max_delta = max_delta.max((a - b.as_f64().unwrap() as f32).abs());
+            }
+        }
+        eprintln!("Qwen4 real PLE lookup max delta={max_delta}");
+        assert!(max_delta < 1e-6, "ngram lookup max delta {max_delta}");
     }
 
     #[test]
