@@ -882,6 +882,169 @@ fn dtype_size(dtype: &str) -> Option<usize> {
     }
 }
 
+/// Staged streaming reader for an ExLlamaV3 quantized n-gram table. Qwen4
+/// dispatch is deliberately disabled until the complete decoder is validated.
+#[allow(dead_code)]
+struct NgramTable {
+    file: SafeFile,
+    shards: Vec<(usize, RawTensor)>,
+    head_offsets: Vec<i64>,
+    head_sizes: Vec<i64>,
+    multipliers: Vec<i64>,
+    bias: Vec<f32>,
+    dim: usize,
+    bits: usize,
+}
+
+#[allow(dead_code)]
+impl NgramTable {
+    fn open(path: &Path, prefix: &str) -> Result<Self, String> {
+        Self::from_file(read_safetensors(path)?, prefix)
+    }
+
+    fn from_file(file: SafeFile, prefix: &str) -> Result<Self, String> {
+        let get = |suffix: &str| -> Result<(&str, &RawTensor), String> {
+            let name = format!("{prefix}.{suffix}");
+            file.tensors
+                .get_key_value(&name)
+                .map(|(k, v)| (k.as_str(), v))
+                .ok_or_else(|| format!("missing {name}"))
+        };
+        let ints = |suffix: &str| -> Result<Vec<i64>, String> {
+            let (name, t) = get(suffix)?;
+            if t.dtype != "I64" || t.shape.len() != 1 || t.shape[0].checked_mul(8) != Some(t.len) {
+                return Err(format!("invalid {name} geometry"));
+            }
+            file.decode(name, t.offset, t.shape[0], i64::from_le_bytes)
+        };
+        let head_offsets = ints("head_offsets")?;
+        let head_sizes = ints("head_vocab_sizes")?;
+        let multipliers = ints("layer_multipliers")?;
+        let (bias_name, bt) = get("head_bias")?;
+        if bt.dtype != "F16"
+            || bt.shape.len() != 2
+            || bt.shape[0] != head_offsets.len()
+            || bt.shape[1] == 0
+            || bt.shape[0]
+                .checked_mul(bt.shape[1])
+                .and_then(|n| n.checked_mul(2))
+                != Some(bt.len)
+            || head_offsets.is_empty()
+            || head_sizes.len() != head_offsets.len()
+            || multipliers.len() < 2
+        {
+            return Err(format!("invalid {bias_name} geometry"));
+        }
+        let dim = bt.shape[1];
+        let bias = file.decode(bias_name, bt.offset, bt.len / 2, |b| {
+            half_to_f32(u16::from_le_bytes(b))
+        })?;
+        let shard_prefix = format!("{prefix}.shard_");
+        let mut indexed = Vec::new();
+        for (name, tensor) in &file.tensors {
+            if let Some(part) = name
+                .strip_prefix(&shard_prefix)
+                .and_then(|s| s.strip_suffix(".trellis"))
+            {
+                let index: usize = part
+                    .parse()
+                    .map_err(|_| format!("invalid shard name {name}"))?;
+                if index.to_string() != part {
+                    return Err(format!("invalid shard name {name}"));
+                }
+                indexed.push((index, tensor.clone()));
+            }
+        }
+        indexed.sort_unstable_by_key(|(index, _)| *index);
+        if indexed.is_empty() {
+            return Err("missing ngram shards".into());
+        }
+        let mut shards = Vec::with_capacity(indexed.len());
+        let mut rows = 0usize;
+        let mut bits = 0;
+        for (expected, (index, tensor)) in indexed.into_iter().enumerate() {
+            if index != expected
+                || tensor.dtype != "I16"
+                || tensor.shape.len() != 2
+                || tensor.shape[0] == 0
+                || tensor.shape[1] < 2
+                || tensor.shape[0]
+                    .checked_mul(tensor.shape[1])
+                    .and_then(|n| n.checked_mul(2))
+                    != Some(tensor.len)
+            {
+                return Err("invalid ngram shard geometry".into());
+            }
+            let stream_bits = (tensor.shape[1] - 1)
+                .checked_mul(16)
+                .ok_or("ngram width overflow")?;
+            if stream_bits % dim != 0 {
+                return Err("invalid ngram bitrate".into());
+            }
+            let shard_bits = stream_bits / dim;
+            if !(1..=8).contains(&shard_bits) || (bits != 0 && bits != shard_bits) {
+                return Err("unsupported ngram bitrate".into());
+            }
+            bits = shard_bits;
+            let start = rows;
+            rows = rows
+                .checked_add(tensor.shape[0])
+                .ok_or("ngram row count overflow")?;
+            shards.push((start, tensor));
+        }
+        for (&offset, &size) in head_offsets.iter().zip(&head_sizes) {
+            let end = offset
+                .checked_add(size)
+                .ok_or("ngram head range overflow")?;
+            if offset < 0 || size <= 0 || usize::try_from(end).map_or(true, |v| v > rows) {
+                return Err("invalid ngram head range".into());
+            }
+        }
+        Ok(Self {
+            file,
+            shards,
+            head_offsets,
+            head_sizes,
+            multipliers,
+            bias,
+            dim,
+            bits,
+        })
+    }
+
+    fn row(&self, head: usize, row: i64) -> Result<Vec<f32>, String> {
+        let (&start, &size) = self
+            .head_offsets
+            .get(head)
+            .zip(self.head_sizes.get(head))
+            .ok_or("invalid ngram head")?;
+        if row < start || row >= start.checked_add(size).ok_or("ngram head range overflow")? {
+            return Err("row outside ngram head".into());
+        }
+        let row = usize::try_from(row).map_err(|_| "invalid ngram row")?;
+        let shard = self
+            .shards
+            .partition_point(|(start, _)| *start <= row)
+            .checked_sub(1)
+            .ok_or("invalid ngram row")?;
+        let (first, t) = &self.shards[shard];
+        let row_bytes = t.shape[1].checked_mul(2).ok_or("ngram row overflow")?;
+        let offset = (row - first)
+            .checked_mul(row_bytes)
+            .and_then(|v| t.offset.checked_add(v))
+            .ok_or("ngram row overflow")?;
+        let words = self
+            .file
+            .decode("ngram row", offset, t.shape[1], u16::from_le_bytes)?;
+        crate::model::qwen4_ngram::decode_row(
+            &words,
+            self.bits,
+            &self.bias[head * self.dim..(head + 1) * self.dim],
+        )
+        .map_err(str::to_string)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Sharded model loading
 // ---------------------------------------------------------------------------
@@ -2093,6 +2256,68 @@ impl Checkpoint {
 
 #[cfg(test)]
 mod tests {
+    fn synthetic_ngram_file() -> super::SafeFile {
+        let mut bytes = Vec::new();
+        let mut tensors = std::collections::HashMap::new();
+        let mut add = |name: &str, dtype: &str, shape: Vec<usize>, data: Vec<u8>| {
+            let offset = bytes.len();
+            bytes.extend_from_slice(&data);
+            tensors.insert(
+                format!("test.{name}"),
+                super::RawTensor {
+                    dtype: dtype.into(),
+                    shape,
+                    offset,
+                    len: data.len(),
+                },
+            );
+        };
+        let ints = |values: &[i64]| values.iter().flat_map(|x| x.to_le_bytes()).collect();
+        add("head_offsets", "I64", vec![2], ints(&[0, 2]));
+        add("head_vocab_sizes", "I64", vec![2], ints(&[2, 2]));
+        add("layer_multipliers", "I64", vec![2], ints(&[3, 5]));
+        add("head_bias", "F16", vec![2, 16], vec![0; 64]);
+        for (index, word) in [(0, 0x1234u16), (1, 0x9876u16)] {
+            let mut row = vec![0u16; 5];
+            row[0] = 0x3c00;
+            row[1..].fill(word);
+            let data: Vec<u8> = row
+                .iter()
+                .chain(&row)
+                .flat_map(|x| x.to_le_bytes())
+                .collect();
+            add(&format!("shard_{index}.trellis"), "I16", vec![2, 5], data);
+        }
+        super::SafeFile {
+            source: super::TensorSource::Memory(bytes),
+            tensors,
+        }
+    }
+
+    #[test]
+    fn ngram_table_streams_shards_and_rejects_bad_metadata() {
+        let table = super::NgramTable::from_file(synthetic_ngram_file(), "test").unwrap();
+        assert_eq!(table.row(0, 0).unwrap(), table.row(0, 1).unwrap());
+        assert_eq!(table.row(1, 2).unwrap(), table.row(1, 3).unwrap());
+        assert_ne!(table.row(0, 1).unwrap(), table.row(1, 2).unwrap());
+        assert!(table.row(0, 2).is_err());
+        assert!(table.row(1, 1).is_err());
+        assert!(table.row(2, 0).is_err());
+        let mut missing = synthetic_ngram_file();
+        missing.tensors.remove("test.shard_0.trellis");
+        assert!(super::NgramTable::from_file(missing, "test").is_err());
+        let mut truncated = synthetic_ngram_file();
+        truncated
+            .tensors
+            .get_mut("test.shard_1.trellis")
+            .unwrap()
+            .len -= 2;
+        assert!(super::NgramTable::from_file(truncated, "test").is_err());
+        let mut invalid = synthetic_ngram_file();
+        invalid.tensors.get_mut("test.head_bias").unwrap().shape[1] = 15;
+        assert!(super::NgramTable::from_file(invalid, "test").is_err());
+    }
+
     #[test]
     fn qwen4_ngram_row_matches_pinned_upstream() {
         let fixture: serde_json::Value =
@@ -2163,6 +2388,11 @@ mod tests {
             .collect();
         assert_eq!(words, expected_words);
         let actual = crate::model::qwen4_ngram::decode_row(&words, 4, &bias).unwrap();
+        let table =
+            super::NgramTable::open(&root.join("ngram_embedding.safetensors"), prefix).unwrap();
+        assert_eq!(table.row(0, 0).unwrap(), actual);
+        assert!(table.row(0, -1).is_err());
+        assert!(table.row(table.head_offsets.len(), 0).is_err());
         let expected = fixture["output"].as_array().unwrap();
         assert_eq!(actual.len(), expected.len());
         let max_delta = actual
