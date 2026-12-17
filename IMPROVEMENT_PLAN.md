@@ -161,7 +161,83 @@ See [AGENTS.md](AGENTS.md) and the [porting guide](docs/architecture.md#porting-
    assemble changed PTX with `ptxas -arch=sm_80`, and confirm actual dispatch
    with serial CUDA parity and matched A/B. Version or invalidate incompatible
    persisted state. Then review upstream periodically and on urgent fixes.
-4. **Pilot one approved text family.** Audit exact architecture IDs, upstream
+4. **Pilot one approved text family.** Pinned-source reconnaissance at
+   upstream `01194eba7a506a160ec9e05c8e172f2361a0b519` (2026-12-17;
+   source audit only, not a component import):
+   - `exllamav3/architecture/qwen4_exp.py`, SHA-256
+     `4714e29f6a001ce7dd81edb7099bc026013961b491ab0486d387d6d98b4fc6eb`,
+     registers dense `Qwen4ForCausalLM` / `Qwen4ForConditionalGeneration`
+     and MoE `Qwen4MoeForCausalLM`, `Qwen4MoeForConditionalGeneration`,
+     and `Qwen4ExpForConditionalGeneration`. Its Qwen4 path includes QSA,
+     gated-residual streams, GDN and PLE; it is not a Qwen3.5 alias.
+   - `exllamav3/architecture/inkling2_loop.py`, SHA-256
+     `b67b1ba66b12f9fd504d086a2569b7dcc10b3c013736a7522706a12c2c75948c`,
+     registers `Inkling2LoopForConditionalGeneration` and implements looped
+     layers, relative bias, causal convolutions and MoE. Its source describes
+     NVFP4 / MXFP8 expert tensors; checkpoint-specific weight handling needs
+     audit, with no requantization without approval.
+   - **Checkpoint availability audit (2026-12-17):** the host's EXL3 model
+     directory has neither candidate; external repositories exist but have not
+     been downloaded or run. [Inkling 2 Mini EXL3 4.0 bpw](https://huggingface.co/peasantsmith/Inkling-2-Mini-exl3-4.0bpw)
+     revision `ecafef0e6816b333a42ca5b95e8daa8dcbd212bf` declares
+     `Inkling2LoopForConditionalGeneration`; its two safetensors total about
+     14.58 GB decimal, and its card requires ExLlamaV3 1.6.9+. On the 16 GiB
+     CUDA host this leaves uncertain room for state and scratch. [Qwen4 35B
+     A3B EXL3 v2 16GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-v2-16GB)
+     revision `6866645ee44b889c9a417d84dd586057f53d7ca3` declares
+     `Qwen4MoeForConditionalGeneration`; its two main shards total about
+     14.66 GB decimal plus a 10.56 GB ngram embedding file. Its card claims
+     12.03 GiB GPU text weights and 9.84 GiB host table with stock upstream
+     1.7.1+; this is a publisher claim, not validation on our host. It calls
+     the format EXL3 v2, so quantization/layout compatibility must be checked.
+     The host reports 16,311 MiB GPU and about 40 GiB system RAM; disk free
+     on D: was about 176 GB decimal. No runtime, shard-header, tensor-format,
+     tokenization, or pinned-upstream oracle parity has been verified for
+     either checkpoint. The host's existing Qwen4 NVFP4 model is not an EXL3
+     fixture; don't convert it without approval.
+   - **Selected pilot:** owner approved Qwen4 MoE and the checkpoint download
+     to `F:\\exllama.rs\\Qwen4-35B-A3B-EXL3-v2-16GB` on 2026-12-17. Download
+     completed at pinned revision `6866645ee44b889c9a417d84dd586057f53d7ca3`.
+     Header audit: `Qwen4MoeForConditionalGeneration`, 40 decoder layers,
+     hidden size 2048, 256 experts, 8 routed experts/token, QSA indexer budget
+     2048 and four gated-residual streams. Main shards contain 77,843 and
+     50,175 tensor entries; the separate ngram embedding contains 132. Shard
+     SHA-256s in order: `fc905b4b9fa552e844afdf670859df00068c1de74ed56b6f460fa26cf41a1b6d`,
+     `a159b427445ea7ac97945b6b4a24e5277a2920cd34c7af02d892979f95f4aac5`,
+     `af10c94748985f4458b7cf656f3aba6416d189ec3e8c4cb0534db2a479b5627d`.
+     `config.json` SHA-256 `afc073c4609dd6d178a7841559d4a9dd951bb7d6fca4d27b059ce47e2a18fb02`.
+     Full header audit is on the host at `C:\\Users\\fakez\\exllama-ab\\qwen4-audit.log`.
+     Tensor names and dtypes were inspected, but format/loader compatibility,
+     oracle fixtures, and runtime fit remain unverified. The host's existing
+     development venv has ExLlamaV3 1.6.7, below the checkpoint card's 1.7.1+
+     requirement. With owner approval, the host's existing
+     `C:\\Users\\fakez\\exllama-ab\\venv` was upgraded from 1.6.7 to an
+     editable install of ExLlamaV3 1.7.4 at pinned source revision
+     `01194eba7a506a160ec9e05c8e172f2361a0b519`, in workspace
+     `C:\\Users\\fakez\\exllama-ab\\qwen4-oracle` (source ZIP SHA-256
+     `f79dbd602aad3a4de80feebb1e586f78649f51b3f53ef749ab141deb2f8279c0`).
+     `pip check` passes; this is not a dependency-locked environment. The
+     pinned JIT CUDA extension build completed in the workspace's separate
+     `torch-extensions` directory. The pinned source imported and loaded the
+     selected checkpoint on the RTX 5060 Ti. With `EXL3_GRAPHS=0`, fixed IDs
+     `[9419,11,1814,0,198,64,65,66]`, a 2048-token cache, and full-vocabulary
+     logits at positions 3–7, three fresh-process runs produced identical JSON
+     SHA-256 `8e4d77b4646da9c57b633f46be8a34f1ace0cd5e046747bc40acfa78a49776a7`.
+     The artifact and run logs are in the oracle workspace; the reproducible
+     opt-in driver is `tests/qwen4_upstream_oracle.py`. This establishes one
+     upstream baseline, not Rust parity or comprehensive oracle coverage.
+     Loader audit: the main shards expose EXL3-style `.trellis`, `.suh` and
+     `.svh` tensor families, but matching names do not prove their metadata or
+     quantization semantics are supported; the separate ngram shard includes
+     128 I16 tensors and I64 offsets. The current dispatcher explicitly rejects
+     Qwen4; a model-free test protects that fail-closed behavior until a real
+     decoder is added. First establish the oracle and a load/format fixture;
+     then implement eager decode with per-operation parity before adding serving
+     features.
+     Upstream license file SHA-256 at the source revision:
+     `27a32b6263fcd96c79d3beeecf221c4366780bdf15ad51986f48650bd7369bff`.
+
+   Audit exact architecture IDs, upstream
    source, real checkpoint headers and fixture/device availability before
    selecting Inkling 2 Mini, Qwen4 or another candidate. Existing Qwen4 tower
    scope is not decoder approval. Start with load, eager prefill/decode and

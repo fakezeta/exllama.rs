@@ -16,7 +16,9 @@ priorities or measured results change. Commit only when explicitly authorized.
   `Qwen3_5VLMoeModel`, `Qwen3_5MoeMTPModel`) are approved scope
   expansions (2026-12-11), tracked as future work in the Priority 4
   deferrals of [IMPROVEMENT_PLAN.md](IMPROVEMENT_PLAN.md); each needs its
-  own parity fixtures before scheduling. The MTP draft head runs via
+  own parity fixtures before scheduling. Qwen4 MoE text decoder support
+  (`Qwen4MoeForConditionalGeneration`) is also approved as the first
+  architecture pilot; its scope and parity gates are tracked in the plan. The MTP draft head runs via
   `--mtp` (GPU preferred, CPU fallback with the selected decoder backend).
   See the [vision setup instructions](README.md#still-image-input) for device
   requirements and the startup fix in v0.13.0.
