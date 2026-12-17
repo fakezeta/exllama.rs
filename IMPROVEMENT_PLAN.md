@@ -146,11 +146,14 @@ Upstream defaults CUDA graphs on and captures whole decode blocks from
 AOT-compiled Triton cubins (`bc_attn`, `bc_split`); our replay is opt-in and
 packed replay is not production-validated.
 
-- G5a: land the experimental compact graph parity fix: retain captured mask
-  and identity buffers, normalize ring storage offsets and resolve outstanding
-  graph allocations. Keep replay opt-in (D4). The experimental fix passed
-  the [G6 fixture and 2B A/B](#g6--decoder-math-and-state-parity-m) but has
-  not landed. Continue packed graph work per the
+- G5a compact correctness gate: retain captured mask and identity buffers,
+  materialize the zero-cursor ring at offset zero on write-back, and use
+  auto-free for compact decode graphs. The unchanged CUDA recapture fixture
+  passed. The matched 2B A/B (same settings as the G6 diagnostic) measured
+  median decode 38.82 → 47.25 tok/s packed and 64.31 → 71.34 tok/s dense
+  FP16, with all 192 generated IDs matching per weight mode. Replay stays
+  opt-in (D4). Larger-model throughput and peak VRAM remain unvalidated.
+  Continue packed graph work per the
   [graph entry](#cuda-graph-decode-path--implemented-2026-12-03): preallocated
   workspaces to avoid graph allocation churn (27B measured 0.10 tok/s) and
   the `CUDA_ERROR_INVALID_VALUE` replay failure at position 1,403 on the
@@ -1433,8 +1436,8 @@ outputs diverge, when the compared histories still match.
   packed weights (+18.1%) and **63.80 → 72.20 tok/s** for dense FP16 weights
   (+13.2%). All 192 generated token IDs matched within each weight-mode A/B.
   This is evidence for the 2B short-context workload, not a 9B/27B or
-  long-context performance or peak-VRAM result. The production graph fix
-  is tracked in G5a.
+  long-context performance or peak-VRAM result. The production patch and
+  its separate 2B A/B are recorded in G5a.
 G6a/G6b eager measurement runs are complete; graph parity is separate.
 
 *Acceptance:* G6a matches upstream rope/attention scaling on fixtures and

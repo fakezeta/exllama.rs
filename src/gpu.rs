@@ -2360,30 +2360,30 @@ impl GpuRunner {
                 layer.initial_state
             } else if compact {
                 let mut replay = layer.initial_state.clone();
-                let decays = Tensor::stack(
-                    &layer.updates[..consumed]
+                #[cfg(feature = "gpu-cuda")]
+                let stack =
+                    |rows: Vec<Tensor>| -> Result<_, String> { Tensor::stack(&rows, 0).ce() };
+                #[cfg(feature = "gpu-cuda")]
+                let decays = stack(
+                    layer.updates[..consumed]
                         .iter()
                         .map(|u| u.decay.flatten_all().unwrap())
-                        .collect::<Vec<_>>(),
-                    0,
-                )
-                .ce()?;
-                let keys = Tensor::stack(
-                    &layer.updates[..consumed]
+                        .collect(),
+                )?;
+                #[cfg(feature = "gpu-cuda")]
+                let keys = stack(
+                    layer.updates[..consumed]
                         .iter()
-                        .map(|u| u.key_column.squeeze(2).unwrap())
-                        .collect::<Vec<_>>(),
-                    0,
-                )
-                .ce()?;
-                let deltas = Tensor::stack(
-                    &layer.updates[..consumed]
+                        .map(|u| u.key_column.squeeze(2).ce().unwrap())
+                        .collect(),
+                )?;
+                #[cfg(feature = "gpu-cuda")]
+                let deltas = stack(
+                    layer.updates[..consumed]
                         .iter()
                         .map(|u| u.delta_row.flatten_all().unwrap())
-                        .collect::<Vec<_>>(),
-                    0,
-                )
-                .ce()?;
+                        .collect(),
+                )?;
                 #[cfg(feature = "gpu-cuda")]
                 if keys.dims().last() == Some(&128) {
                     gdn_scan::replay(&replay, &decays, &keys, &deltas, consumed).ce()?;
@@ -4467,7 +4467,8 @@ pub(crate) fn deltanet_step_all(
 /// Store a chronological history window in physical circular-buffer order.
 fn rotate_conv_window(window: &Tensor, pos: usize) -> Result<Tensor, String> {
     if pos == 0 {
-        return window.copy().ce();
+        // `copy` preserves a view’s offset; CUDA kernels need a zero-offset ring.
+        return window.force_contiguous().ce();
     }
     let split = window.dim(0).ce()? - pos;
     Tensor::cat(
@@ -5919,16 +5920,14 @@ fn try_capture_graph(
     }
 
     let r = runner.graph_forward(ctx);
-    let flags = if runner.weights.all_dense() {
+    let flags = if runner.weights.all_dense() && !runner.weights.cfg.recurrent_fp16 {
         sys::CUgraphInstantiate_flags(0)
     } else {
-        // Packed kernels can leave capture-time allocations live between
-        // launches. Reset graph-owned allocations before each replay.
+        // Packed and compact captures retain allocations between launches.
         sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
     };
     let captured = stream.end_capture(flags);
-    let keep = std::mem::take(&mut ctx.keep);
-
+    let mut keep = std::mem::take(&mut ctx.keep);
     let graph = match (r, captured) {
         (Ok(_), Ok(Some(g))) => g,
         (Err(e), _) => {
@@ -5959,10 +5958,9 @@ fn try_capture_graph(
 
     eprintln!("[gpu] CUDA graph captured (decode)");
 
-    let logits = keep
-        .last()
-        .cloned()
-        .ok_or_else(|| "graph produced no logits".to_string())?;
+    let logits = keep.last().cloned().ok_or("graph produced no logits")?;
+    // These device-side indices are read on replay, after GraphCtx drops.
+    keep.extend([ctx.t_range.clone(), ctx.gdn_ids.clone()]);
     Ok(Some(DecodeGraph {
         graph: SendGraph(graph),
         token: ctx.token.clone(),

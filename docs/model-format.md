@@ -90,8 +90,10 @@ Final: `x = RMSNorm(x)`; `logits = lm_head(x)`.
 See the [G6 validation results](../IMPROVEMENT_PLAN.md#g6--decoder-math-and-state-parity-m)
 for the long-context YaRN comparison and the matched 9B/27B recurrent-state
 runs. Compact storage reduces persistent state per lane, not necessarily
-peak device memory. Opt-in compact CUDA graph decode has a known eager-parity
-failure; disable graphs when comparing recurrent dtypes.
+peak device memory. Opt-in compact CUDA graph decode passed the recapture
+fixture and matched 2B eager A/B; disable graphs when comparing recurrent
+state dtypes. See [G5](../IMPROVEMENT_PLAN.md#g5--decode-graphs-batch-scale-and-aot-attention-l)
+for remaining graph validation.
 
 ## Vision tower
 
