@@ -1,6 +1,28 @@
-# Release notes through v0.19.0
+# Release notes through v0.20.0
 
 Historical behavior and benchmark results. For current usage and limits, see the [README](../../README.md) and [improvement plan](../../IMPROVEMENT_PLAN.md).
+
+## v0.20.0 — Decoder math and state parity (G6)
+
+- **YaRN/RoPE context extension** (`--rope-scale <F>`) mirrors upstream's
+  Qwen3.5 rope scaling and ramp, with checkpoint `rope_scaling` support. At
+  42,044 prompt tokens, scales 1 and 2 retrieved the same code with identical
+  greedy token IDs; this is not an extrapolation claim beyond the advertised
+  checkpoint context.
+- **FP16/BF16 recurrent state** is the GPU default for GDN state and
+  convolution history; scans still accumulate in FP32 with one rounding on
+  write-back. The convolution ring stays row-major circular.
+- **Matched CUDA A/Bs:** packed 2B, 64-token greedy decode was 37.5 tok/s in
+  FP32 versus 40.4 tok/s in FP16. On 9B and 27B, median matched decode was
+  21.61 → 23.04 and 17.89 → 20.44 tok/s, with 25.125 and 74.8125 MiB less
+  persistent recurrent storage per lane. Sampled peak VRAM did not fall.
+  Two of three prompts matched on each model; the third diverged after 68
+  (9B) and 46 (27B) tokens.
+- **Compact execution:** fused scan, slot-indexed arena and accepted-prefix
+  replay, plus dtype-preserving RAM/SSD offload. Hardware fixtures cover the
+  scan, convolution, replay, ragged batches and prefill/rollback. Opt-in
+  compact CUDA graph decode still has an unresolved eager-parity failure; the
+  experimental fix is not part of this release.
 
 ## v0.19.0 — Speculation and generation guards (G4)
 

@@ -4,6 +4,10 @@ This is the source of truth for open priorities and acceptance criteria.
 For implementation details, see the [architecture guide](docs/architecture.md);
 for the historical checklist, see the [archive](docs/archive/todo.md).
 
+> **Status (v0.20.0):** Adds YaRN/RoPE context extension and FP16/BF16
+> recurrent-state storage, with the FP16 default on GPU and the matched
+> 9B/27B and long-context YaRN measurements. See the [G6 record](#g6--decoder-math-and-state-parity-m).
+>
 > **Status (v0.19.0):** Adds opt-in prompt lookup, experimental confidence
 > gates for MTP drafting, streaming loop-detection metadata, and external
 > dense Qwen3.5 drafting. Existing defaults are unchanged. See the
