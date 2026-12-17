@@ -2534,6 +2534,96 @@ impl Qwen35 {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    #[ignore = "requires EXLLAMA_BASELINE_MODEL and EXLLAMA_BASELINE_OUTPUT; exclusive CUDA device"]
+    fn cuda_real_eager_decoder_baseline() {
+        let path = std::env::var("EXLLAMA_BASELINE_MODEL").expect("EXLLAMA_BASELINE_MODEL");
+        let output = std::env::var("EXLLAMA_BASELINE_OUTPUT").expect("EXLLAMA_BASELINE_OUTPUT");
+        assert_eq!(crate::compute::init("gpu", 4), crate::compute::Backend::Gpu);
+        let loaded = crate::model::load_with_kv(
+            &path,
+            1024,
+            4,
+            "f32",
+            crate::model::GpuWeightMode::Packed,
+            crate::kv_cache_quant::Mode::Fp16,
+            None,
+            false,
+            None,
+            crate::vision::Mode::Off,
+            None,
+            true,
+        )
+        .unwrap();
+        let any: Box<dyn std::any::Any + Send> = loaded.decoder;
+        let mut model = any
+            .downcast::<Qwen35>()
+            .unwrap_or_else(|_| panic!("expected Qwen3.5"));
+        let prompt = [9419, 11, 1814, 0];
+        let continuation = [198, 64, 65, 66];
+        model.forward_device(&prompt, true).unwrap();
+        let prefill = model.gpu.as_ref().unwrap().read_logits().unwrap();
+        let snapshot = model.snapshot();
+        let mut logits = Vec::new();
+        for id in continuation {
+            model.forward_device(&[id], true).unwrap();
+            logits.push(model.gpu.as_ref().unwrap().read_logits().unwrap());
+        }
+        let mut restored = model.spawn();
+        restored.restore(&snapshot);
+        for (id, expected) in continuation.iter().zip(&logits) {
+            restored.forward_device(&[*id], true).unwrap();
+            assert_eq!(
+                restored.gpu.as_ref().unwrap().read_logits().unwrap(),
+                *expected
+            );
+        }
+        let payload = serde_json::json!({"prompt_ids": prompt, "continuation_ids": continuation,
+            "prefill_logits": prefill, "continuation_logits": logits});
+        std::fs::write(output, serde_json::to_vec(&payload).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn decoder_baseline_contract() {
+        let model: Model = Box::new(tiny_hybrid());
+        let prefix = [3, 17, 5, 211, 9];
+        let continuation = [6, 8, 11];
+        let assert_logits = |a: &[f32], b: &[f32]| {
+            assert_eq!(a.len(), b.len());
+            assert!(!a.is_empty());
+            for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
+                assert!(
+                    x.is_finite() && y.is_finite() && (x - y).abs() < 1e-4,
+                    "logit {i}: {x} != {y}"
+                );
+            }
+        };
+        let mut whole = model.spawn();
+        let whole_logits = whole.advance(&prefix, true).unwrap();
+        let snapshot = whole.snapshot();
+        let mut chunked = model.spawn();
+        for (i, &id) in prefix.iter().enumerate() {
+            let logits = chunked.advance(&[id], true).unwrap();
+            if i + 1 == prefix.len() {
+                assert_logits(&whole_logits, &logits);
+            }
+        }
+        let mut restored = model.spawn();
+        restored.advance(&[41, 42], true).unwrap();
+        restored.restore(&snapshot).unwrap();
+        for &id in &continuation {
+            let expected = whole.advance(&[id], true).unwrap();
+            assert_logits(&expected, &chunked.advance(&[id], true).unwrap());
+            assert_logits(&expected, &restored.advance(&[id], true).unwrap());
+        }
+        let mut independent = model.spawn();
+        let fresh = independent.advance(&prefix, true).unwrap();
+        assert_logits(&whole_logits, &fresh);
+        independent.reset();
+        assert_logits(&whole_logits, &independent.advance(&prefix, true).unwrap());
+    }
+
     #[test]
     fn dispatches_dense_qwen_layouts_and_rejects_unknown_architectures() {
         use std::{fs, io::Write};

@@ -98,7 +98,25 @@ See [AGENTS.md](AGENTS.md) and the [porting guide](docs/architecture.md#porting-
    input IDs, precision, and backend settings. Capture eager prefill and
    continuation logits, greedy output, throughput and peak VRAM. Gate on
    reset, independent sequences, chunked advance and snapshot continuation.
-   Keep the graph fix below separate from this baseline.
+   **Baseline captured at `3665a97`:** `decoder_baseline_contract` checks
+   synthetic hybrid Qwen3.5 through `Decoder`, including cross-instance
+   restore and continuation logits. On the RTX 5060 Ti, packed
+   `qwen3.5_2_4bpw`, context 1024, 4 threads, FP16 recurrent state, FP16
+   activations and KV, eager (`EXLLAMA_CUDA_GRAPH=0`), fixed prompt IDs
+   `[9419,11,1814,0]` and continuation IDs `[198,64,65,66]` produced full
+   prefill and four continuation logit vectors. Cross-instance restore
+   matched continuation logits exactly. Host artifact:
+   `C:\\Users\\fakez\\exllama-ab\\g7-baseline-logits.json`, SHA-256
+   `ab98d33a1a8b03ce38a3ab65cf98e50aefd03c3f9f7f1636300da7e30bb9e103`.
+   Checkpoint SHA-256: `model.safetensors` `66d1f5e12a97b9c6d937ad7ba7888785f8a3f23728274f0a833f6b8d0de9caa9`;
+   `config.json` `e69a2d4ce0fe6f2c59919263fcb48e3f21d6c5c9f17c4f1000d1d29196efb447`;
+   `tokenizer.json` `5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42`.
+   One warmup plus three 96-token greedy HTTP requests measured decode
+   41.74, 41.29 and 41.98 tok/s (median 41.74), prefill 0.11, 0.04 and
+   0.56 s, and sampled peak 2245 MiB (12 MiB idle). Outputs, token IDs and
+   top logprobs are in `C:\\Users\\fakez\\exllama-ab\\g7-baseline`.
+   These single-run throughput numbers are a comparison baseline, not a
+   before/after benchmark. Keep the graph fix separate from this baseline.
 2. **Remove the Qwen-specific decode-batch seam.** Keep leases, scheduling,
    sampling and streaming in the engine. Have the runtime offer optional
    grouped forward with singleton fallback; check lane compatibility before

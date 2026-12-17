@@ -395,6 +395,23 @@ run it on an idle test GPU and turn it off for decode throughput comparisons.
 WDDM process budget, CUDA allocator counters, and board-wide free VRAM
 measure different things; report them separately.
 
+### Eager decoder baseline
+
+On an exclusive CUDA host, set `EXLLAMA_CUDA_GRAPH=0`,
+`EXLLAMA_BASELINE_MODEL` to the checkpoint directory, and
+`EXLLAMA_BASELINE_OUTPUT` to an output file. Run:
+
+```sh
+cargo test --locked --release --features gpu-cuda cuda_real_eager_decoder_baseline -- --ignored --test-threads=1 --nocapture
+```
+
+This opt-in fixture saves full prefill and continuation logit vectors for
+fixed token IDs and checks continuation after restoring into a fresh spawned
+instance. Compare the saved vectors with the frozen artifact before accepting
+a decoder refactor; this test alone does not compare against that artifact.
+The baseline settings, checkpoint hashes and host artifact locations are in
+[the architecture roadmap](../IMPROVEMENT_PLAN.md#upstream-aligned-architecture-and-import-roadmap).
+
 ### YaRN and recurrent-state A/B
 
 For YaRN, run the same long greedy prompt with `--rope-scale 1` and the
