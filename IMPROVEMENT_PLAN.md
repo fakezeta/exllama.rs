@@ -1397,6 +1397,11 @@ Qwen3.5 residuals that no other phase covers, verified against upstream
   in `exllama_gdn_half_replay`, speculation-only path) and is pending a fix.
   Intentional divergence: the convolution ring stays row-major circular
   rather than upstream's channel-major shifted window.
+  `cuda_compact_decode_graph_replays_and_recaptures_after_prefill` captures
+  and replays but its graphed logits diverge from eager by ~0.13 (tolerance
+  0.02): an in-place state/ring accumulation difference in the opt-in CUDA
+  graph path, not a staging or kernel-math bug; tracked as a known opt-in
+  divergence.
 
 *Acceptance:* G6a matches upstream Qwen3.5 rope and attention scaling on fixtures and records a long-context A/B; G6b keeps FP32 as the
 default, reports FP16 drift and VRAM savings on 9B/27B, and synthetic tests
