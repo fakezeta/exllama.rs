@@ -71,15 +71,133 @@ for the historical checklist, see the [archive](docs/archive/todo.md).
 
 ## Open priorities
 
-Priority 1 is complete within its decode-only scheduler scope. Priority 2 was
-resolved on 2026-12-12: the owner judged the documented manual GPU-host
-protocol adequate, so no CI GPU gate is added. G3 is complete within its
-single-resident, text SSD scope. Priority 3 stays optional. Cross-request
-prefill and continuous slot
-eviction remain outside the Priority 1 scheduler scope. See the
-[contributor guide](AGENTS.md) for project constraints. **Priority 4 —
-upstream gap closure** was adopted on 2026-12-11 with its decisions D1–D4
-resolved (see its adoption decisions).
+**Execution order:** First land the compact CUDA graph correctness fix from
+G5a as a standalone change. Revalidate repeated replay and recapture after
+prefill on CUDA with the unchanged parity fixture and a matched 2B eager/graph
+A/B. Keep replay opt-in. Once that gate passes, start the architecture roadmap
+below with the eager Qwen3.5 baseline. Full G5 completion is not a prerequisite.
+
+Defer G5b (higher batch ceilings) and G5c (AOT paged attention and quantized-KV
+MTP graphs) until the runtime boundary is in place. The remaining large-model
+graph performance and peak-VRAM work stays open under G5a but does not block the
+architecture roadmap.
+
+### Upstream-aligned architecture and import roadmap
+
+Keep the Rust server and existing `Decoder` contract. Treat upstream as a
+pinned reference for checkpoint semantics and kernels, not as the runtime.
+Preserve the CPU-default build, original EXL3 weights, and model-free default
+tests; Python/PyTorch are opt-in reference or development tooling only.
+See [AGENTS.md](AGENTS.md) and the [porting guide](docs/architecture.md#porting-an-upstream-text-architecture).
+
+1. **Freeze the Qwen3.5 baseline.** Record revision, checkpoint hashes,
+   input IDs, precision, and backend settings. Capture eager prefill and
+   continuation logits, greedy output, throughput and peak VRAM. Gate on
+   reset, independent sequences, chunked advance and snapshot continuation.
+   Keep the graph fix below separate from this baseline.
+2. **Remove the Qwen-specific decode-batch seam.** Keep leases, scheduling,
+   sampling and streaming in the engine. Have the runtime offer optional
+   grouped forward with singleton fallback; check lane compatibility before
+   mutation. Runtime owns physical KV, recurrence, rollback and graph/scratch
+   lifetimes; snapshots remain opaque. Exit when the engine no longer
+   downcasts to Qwen and singleton/ragged, incompatible-lane, isolation and
+   cross-instance restore tests pass without an unexplained baseline regression.
+3. **Rehearse one upstream fix, independently of model work.** Pin the full
+   upstream SHA, source paths/hashes, license, local patches, ABI and layout,
+   and artifact generation flags/hashes. Review source, adapter and PTX
+   together; retain the previous known-good pin. Run locked CPU/GPU suites,
+   assemble changed PTX with `ptxas -arch=sm_80`, and confirm actual dispatch
+   with serial CUDA parity and matched A/B. Version or invalidate incompatible
+   persisted state. Then review upstream periodically and on urgent fixes.
+4. **Pilot one approved text family.** Audit exact architecture IDs, upstream
+   source, real checkpoint headers and fixture/device availability before
+   selecting Inkling 2 Mini, Qwen4 or another candidate. Existing Qwen4 tower
+   scope is not decoder approval. Start with load, eager prefill/decode and
+   continuation parity; prefer CPU-first when feasible, otherwise explicitly
+   gate unavailable backends. Add batching, graphs, speculation and chat or
+   vision behavior separately. Exit when the pilot requires no HTTP or
+   scheduler changes and unsupported combinations fail clearly.
+5. **Extract what both families actually share.** Reuse EXL3 loading,
+   projections, attention or state machinery where the second port proves
+   the interface. Do not build a universal layer graph in advance. Keep the
+   row-major GDN ring unless a specific upstream import justifies switching;
+   if so, treat the layout change as a separate port with persistence,
+   rollback, recapture and performance gates.
+
+Owner decisions before scheduling: pilot family and support matrix, import
+cadence, acceptable benchmark regressions, and migration vs invalidation of
+incompatible SSD state.
+
+### Deferred serving and product work
+
+- Cross-request prefill and continuous slot eviction are separate from the
+  completed decode scheduler and from G3's validated paged-KV scope.
+- Extend reasoning/tool-output protocol support as families are ported.
+  Docker, crates.io publication, Anthropic `/v1/messages`, and structured
+  logging remain optional.
+
+### G5 — Decode graphs, batch scale, and AOT attention (L)
+
+Upstream defaults CUDA graphs on and captures whole decode blocks from
+AOT-compiled Triton cubins (`bc_attn`, `bc_split`); our replay is opt-in and
+packed replay is not production-validated.
+
+- G5a: land the experimental compact graph parity fix: retain captured mask
+  and identity buffers, normalize ring storage offsets and resolve outstanding
+  graph allocations. Keep replay opt-in (D4). The experimental fix passed
+  the [G6 fixture and 2B A/B](#g6--decoder-math-and-state-parity-m) but has
+  not landed. Continue packed graph work per the
+  [graph entry](#cuda-graph-decode-path--implemented-2026-12-03): preallocated
+  workspaces to avoid graph allocation churn (27B measured 0.10 tok/s) and
+  the `CUDA_ERROR_INVALID_VALUE` replay failure at position 1,403 on the
+  folded-FP16 2B.
+- G5b: raise admission and decode-batch ceilings toward upstream scale
+  (generator 256, decode slots 32) behind the existing VRAM admission-guard
+  pattern; D4 decides whether dense replay becomes default (measured dense
+  gain is only +0.5–2.5%).
+- G5c: port upstream's Triton paged-attention decode/prefill kernels to AOT
+  PTX with the proven [FLA recipe](third_party/exllamav3/fla/README.md)
+  (hash-checked extraction, `ptxas` validation, Candle loader), including the
+  FP16-KV and quantized-KV (`qc`) direct paths and graph-capture
+  compatibility. Direct quantized prefill and decode must read packed KV and
+  dequantize inside attention, with no separate FP16 KV staging buffer in
+  device memory. Enable the MTP target-layer graph for eligible quantized
+  KV on this direct path: write packed words and scales using device-side
+  slot indices, and update slot indices and valid extent in place without
+  changing captured buffer addresses. Keep the MTP LM-head graph opt-in
+  until G5c. In G5c, benchmark it on and off with the quantized target graph
+  enabled, and promote it only if matched runs show a consistent decode win
+  with output parity and acceptable peak VRAM. This also closes the attention gap
+  (FA2 prefill only versus paged decode kernels) and lands G3a's online-dequant
+  attention.
+
+*Acceptance:* G5a passes the recorded packed A/B acceptance (matching greedy
+SHA, repeated replay, peak VRAM, decode tok/s on 2B and 27B); G5b ceilings
+are VRAM-guarded with eager fallback; G5c matches the F32 reference bit-exact
+or with documented drift, validates on `sm_80` PTX, and reports a
+long-context decode throughput and peak-VRAM A/B. Verify that neither
+quantized direct path allocates a separate FP16 KV staging buffer. On real
+CUDA hardware, verify repeated quantized MTP target-graph replay with
+changing positions, accepted/rejected prefixes, and wrap/extent boundaries;
+compare against the non-graphed direct path and retain guarded fallback.
+
+### Deferred / out of scope
+
+- **Tensor-parallel multi-GPU and ROCm** (D2): the validation host is a
+  single RTX 5060 Ti; neither can be validated there and TP has a large
+  blast radius. Revisit only with hardware and approval.
+- New general-purpose dependencies without approval (AGENTS.md).
+- Requantizing EXL3 weights: prohibited without approval.
+- **Tracked for a future plan (deferred 2026-12-11):** video input for
+  Qwen3.5-VL (upstream's `qwen3_vl.py` video path; still-image support
+  stays) and the Qwen3.5 MoE variants (`Qwen3_5MoeModel`,
+  `Qwen3_5VLMoeModel`, `Qwen3_5MoeMTPModel`). The AGENTS.md scope
+  expansion was recorded on 2026-12-11; each item still needs its own
+  parity fixtures before scheduling.
+
+---
+
+## Completed work
 
 ### Priority 1 — Batched / continuous inference across requests (COMPLETE; CUDA acceptance validated 2026-12-11)
 
@@ -453,51 +571,11 @@ declined). The verification the task carried is satisfied by:
 Future GPU validation follows the manual protocol in
 [docs/testing.md](docs/testing.md).
 
-### Priority 3 — Feature exploration (optional, only after 1–2)
-
-- Port more upstream text architectures. Dispatch, decoder state and weight
-  selection are now separated from Qwen3.5; only dense Qwen3.5 is registered.
-  Start by porting one dense full-attention architecture and checking its
-  logits against upstream. MoE, other state layouts and tokenizer/chat
-  protocols need their own tests. See [the porting guide](docs/architecture.md#porting-an-upstream-text-architecture).
-- Extend checkpoint chat coverage as each decoder is ported. The opt-in
-  Jinja renderer formats prompts; non-Qwen reasoning and tool output
-  protocols still need implementations and fixtures.
-- Dockerfile, crates.io publish, Anthropic `/v1/messages` endpoint.
-- Structured logging (`EXLLAMA_LOG`). (Dead-code cleanup was done in v0.9.0 — see Priority A.)
-
 ### Priority 4 — Upstream gap closure (ADOPTED 2026-12-11; D1–D4 resolved)
 
-Drafted 2026-12-11 from a serving-layer comparison against upstream ExLlamaV3
-`896a4f1` (generator, cache, attention_fn, vendor/fla). It covers the recorded
-cons — determinism variability, the top-k cap, stochastic host copies, the CPU
-batching regression, missing constrained decoding, missing paged/quantized KV,
-missing loop detection / n-gram speculation / draft confidence, plus the
-Qwen3.5 decoder residuals — YaRN context extension, FP16 recurrent-state
-storage, external AR draft models and full CFG grammars — and the upstream
-pros: default-on graphs, AOT Triton attention blocks, larger batch ceilings,
-KV economics, and generation guards. Phases are sized S/M/L relative to
-Priority 1's scope.
-
-Constraints that bind every phase (from [AGENTS.md](AGENTS.md)): std-only
-apart from `serde_json` (the approved `llguidance` crate is the single
-exception, for G2); new default tests pass in a fresh clone with
-synthetic tensors; real-model tests are opt-in and serial on the CUDA host;
-PTX is validated with `ptxas -arch=sm_80`; performance changes are recorded as
-matched A/B with throughput and output parity; EXL3 weights are never
-requantized (G3a quantizes KV, which are new tensors, not weights); no
-Python or PyTorch at build or runtime.
-
-| Gap or upstream pro | Phase |
-|---|---|
-| 2B FP32 baseline SHA variability; top-k cap; stochastic vocab host copies; CPU batching regression | G1 |
-| Grammar-constrained decoding (formatron/llguidance) | G2 |
-| Quantized and paged KV cache; disk/CPU offload; recurrent-state checkpoint | G3 |
-| n-gram/SAM speculation, draft confidence, loop detection, external AR draft models | G4 |
-| Default-on graphs, larger batch ceilings, AOT Triton attention (incl. `qc` direct path) | G5 |
-| YaRN/RoPE context extension; FP16 recurrent-state storage | G6 |
-| Tensor-parallel multi-GPU; ROCm | Deferred (D2) |
-| Video input; Qwen3.5 MoE variants | Tracked deferral |
+G1–G4 and G6 records below preserve their implementation scope and benchmark
+evidence. G5 remains in Open priorities. The council roadmap supersedes the
+original sequencing; it does not change the recorded adoption decisions.
 
 #### G1 — Determinism and sampling hygiene (S)
 
@@ -1274,47 +1352,6 @@ matched serving A/Bs; G4d accepts drafts from
 an external AR drafter on fixture prompts with target-driven sampling
 unchanged and the batching guard exercised.
 
-#### G5 — Decode graphs, batch scale, and AOT attention (L)
-
-Upstream defaults CUDA graphs on and captures whole decode blocks from
-AOT-compiled Triton cubins (`bc_attn`, `bc_split`); our replay is opt-in and
-packed replay is broken.
-
-- G5a: fix packed graph replay per the
-  [graph entry](#cuda-graph-decode-path--implemented-2026-12-03): preallocated
-  workspaces to avoid graph allocation churn (27B measured 0.10 tok/s) and
-  the `CUDA_ERROR_INVALID_VALUE` replay failure at position 1,403 on the
-  folded-FP16 2B.
-- G5b: raise admission and decode-batch ceilings toward upstream scale
-  (generator 256, decode slots 32) behind the existing VRAM admission-guard
-  pattern; D4 decides whether dense replay becomes default (measured dense
-  gain is only +0.5–2.5%).
-- G5c: port upstream's Triton paged-attention decode/prefill kernels to AOT
-  PTX with the proven [FLA recipe](third_party/exllamav3/fla/README.md)
-  (hash-checked extraction, `ptxas` validation, Candle loader), including the
-  FP16-KV and quantized-KV (`qc`) direct paths and graph-capture
-  compatibility. Direct quantized prefill and decode must read packed KV and
-  dequantize inside attention, with no separate FP16 KV staging buffer in
-  device memory. Enable the MTP target-layer graph for eligible quantized
-  KV on this direct path: write packed words and scales using device-side
-  slot indices, and update slot indices and valid extent in place without
-  changing captured buffer addresses. Keep the MTP LM-head graph opt-in
-  until G5c. In G5c, benchmark it on and off with the quantized target graph
-  enabled, and promote it only if matched runs show a consistent decode win
-  with output parity and acceptable peak VRAM. This also closes the attention gap
-  (FA2 prefill only versus paged decode kernels) and lands G3a's online-dequant
-  attention.
-
-*Acceptance:* G5a passes the recorded packed A/B acceptance (matching greedy
-SHA, repeated replay, peak VRAM, decode tok/s on 2B and 27B); G5b ceilings
-are VRAM-guarded with eager fallback; G5c matches the F32 reference bit-exact
-or with documented drift, validates on `sm_80` PTX, and reports a
-long-context decode throughput and peak-VRAM A/B. Verify that neither
-quantized direct path allocates a separate FP16 KV staging buffer. On real
-CUDA hardware, verify repeated quantized MTP target-graph replay with
-changing positions, accepted/rejected prefixes, and wrap/extent boundaries;
-compare against the non-graphed direct path and retain guarded fallback.
-
 #### G6 — Decoder math and state parity (M)
 
 Qwen3.5 residuals verified against upstream `896a4f1`.
@@ -1363,7 +1400,7 @@ FP16 reduced persistent recurrent storage, but did not reduce sampled peak
 VRAM in these runs. Log-probability drift is reported only before the greedy
 outputs diverge, when the compared histories still match.
 
-**Divergences / open items.**
+**Layout decision and graph follow-up evidence.**
 - Convolution ring is row-major circular, not upstream's channel-major shifted
   window (layout only; no precision or memory impact).
 - **Opt-in CUDA decode graph investigation (RTX 5060 Ti):** the compact
@@ -1393,26 +1430,12 @@ outputs diverge, when the compared histories still match.
   (+13.2%). All 192 generated token IDs matched within each weight-mode A/B.
   This is evidence for the 2B short-context workload, not a 9B/27B or
   long-context performance or peak-VRAM result. The production graph fix
-  remains a follow-up.
-- G6a/G6b eager measurement runs are complete.
+  is tracked in G5a.
+G6a/G6b eager measurement runs are complete; graph parity is separate.
 
 *Acceptance:* G6a matches upstream rope/attention scaling on fixtures and
 records a long-context A/B; G6b reports FP16 drift and VRAM savings on 9B/27B;
 synthetic tests cover both without models.
-
-#### Deferred / out of scope
-
-- **Tensor-parallel multi-GPU and ROCm** (D2): the validation host is a
-  single RTX 5060 Ti; neither can be validated there and TP has a large
-  blast radius. Revisit only with hardware and approval.
-- New general-purpose dependencies without approval (AGENTS.md).
-- Requantizing EXL3 weights: prohibited without approval.
-- **Tracked for a future plan (deferred 2026-12-11):** video input for
-  Qwen3.5-VL (upstream's `qwen3_vl.py` video path; still-image support
-  stays) and the Qwen3.5 MoE variants (`Qwen3_5MoeModel`,
-  `Qwen3_5VLMoeModel`, `Qwen3_5MoeMTPModel`). The AGENTS.md scope
-  expansion was recorded on 2026-12-11; each item still needs its own
-  parity fixtures before scheduling.
 
 #### Adoption decisions (resolved 2026-12-11)
 
@@ -1441,17 +1464,6 @@ synthetic tests cover both without models.
   dense gain is only +0.5–2.5% while packed replay is broken (0.10 tok/s on
   27B; `CUDA_ERROR_INVALID_VALUE` at position 1,403). Revisit promotion only
   after G5a lands packed parity.
-- **Sequencing — resolved, amended 2026-12-11:** G1 alongside Priority 2
-  (cheap and it improves CUDA trust), then G2 (product value, full CFG
-  included), then G3a, G4 and G6 (G4d after G4a/b), then G5 and G3b, then
-  G3c (the offload tiers require G3b's paging first; G5c lands G3a's `qc`
-  direct path). Amended 2026-12-12: Priority 2 resolved by owner decision
-  (manual protocol adequate); G1 is the first active task, then the
-  sequencing above applies.
-
----
-
-## Completed work
 
 ### Flash Linear Attention for CUDA text prefill
 
