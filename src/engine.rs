@@ -4264,14 +4264,22 @@ mod tests {
             backend.name()
         );
 
-        let model = crate::model::load(
+        let recurrent_fp16 =
+            std::env::var_os("EXLLAMA_BENCH_RECURRENT_FP16").is_some_and(|v| v == "1");
+        eprintln!("BENCH recurrent_fp16={recurrent_fp16}");
+        let model = crate::model::load_with_kv(
             &dir,
             4096,
             threads,
             &weight_mode,
             gpu_weights,
+            crate::kv_cache_quant::Mode::Fp16,
+            None,
+            false,
             None,
             crate::vision::Mode::Off,
+            None,
+            recurrent_fp16,
         )
         .unwrap();
         let tok_path = std::path::Path::new(&dir).join("tokenizer.json");

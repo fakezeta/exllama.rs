@@ -4,13 +4,11 @@ use candle_core::cuda_backend::cudarc::driver::{
     CudaSlice, DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg,
 };
 use candle_core::cuda_backend::CudaDType;
-use candle_core::cuda_backend::DeviceId;
 use candle_core::op::BackpropOp;
 use candle_core::{
     CudaDevice, CudaStorage, DType, Device, Error, Result, Storage, StorageRef, Tensor,
 };
 use half::{bf16, f16};
-use std::sync::Arc;
 
 const NAME: &str = "exllama_gdn_half_128";
 const BATCH: &str = "exllama_gdn_half_batch";
@@ -144,54 +142,7 @@ pub(super) fn batch_supported(
     supported_layout(dev, nkh, nvh, kd, vd) && dev.get_or_load_custom_func(BATCH, NAME, PTX).is_ok()
 }
 
-/// Persistent per-device FP16 recurrent slot arena. Decoder leases borrow
-/// slots instead of stacking/copying full state matrices each batch.
-pub(super) struct Arena {
-    pool: Tensor,
-    next: std::sync::atomic::AtomicUsize,
-}
-
-#[cfg(feature = "gpu-cuda")]
-static ARENAS: std::sync::Mutex<Vec<((DeviceId, usize), Arc<Arena>)>> =
-    std::sync::Mutex::new(Vec::new());
-
-pub(super) fn arena(dev: &Device, nvh: usize) -> Arc<Arena> {
-    let Device::Cuda(dev) = dev else {
-        unreachable!("arena requires CUDA")
-    };
-    let key = (dev.id(), nvh);
-    let mut guard = ARENAS.lock().unwrap();
-    if let Some((_, arena)) = guard.iter().find(|(k, _)| *k == key) {
-        return arena.clone();
-    }
-    let pool = Tensor::zeros((64, nvh, 128, 128), DType::F16, &Device::Cuda(dev.clone())).unwrap();
-    let arena = Arc::new(Arena {
-        pool,
-        next: std::sync::atomic::AtomicUsize::new(0),
-    });
-    guard.push((key, arena.clone()));
-    arena
-}
-
-impl Arena {
-    /// A stable slot for one decoder lease; falls back to None when full.
-    pub(super) fn take_slot(&self) -> Option<usize> {
-        let i = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        (i < 64).then_some(i)
-    }
-
-    pub(super) fn pool(&self) -> &Tensor {
-        &self.pool
-    }
-
-    pub(super) fn slot(&self, row: usize) -> Tensor {
-        self.pool.get(row).unwrap().squeeze(0).unwrap()
-    }
-}
-
-/// All requests have one token, but their FP16 recurrent buffers occupy
-/// distinct decoder leases. Batch the small inputs and launch once with a
-/// device pointer table rather than gathering or copying full state matrices.
+/// Batched scan over a caller-owned, per-layer packed state pool.
 pub(super) fn scan_batch(
     pool: &Tensor,
     slots: &[i32],
@@ -212,6 +163,14 @@ pub(super) fn scan_batch(
         || pool.dims()[2] != 128
         || pool.dims()[3] != 128
         || pool.dims()[0] < rows
+        || pool.layout().start_offset() != 0
+        || slots
+            .iter()
+            .any(|&slot| slot < 0 || slot as usize >= pool.dims()[0])
+        || slots
+            .iter()
+            .enumerate()
+            .any(|(i, slot)| slots[..i].contains(slot))
     {
         candle_core::bail!("invalid compact GDN batch geometry");
     }
@@ -641,6 +600,24 @@ fn cuda_recurrent_slot_batch_matches_solo_and_swapped_slots() {
             .to_vec1::<f32>()
             .unwrap()
     };
+    let packed_qkv = Tensor::stack(&[&qkv[0], &qkv[1]], 0).unwrap();
+    let packed_g = Tensor::stack(&[&g[0], &g[1]], 0).unwrap();
+    let packed_beta = Tensor::stack(&[&beta[0], &beta[1]], 0).unwrap();
+    let pool = Tensor::stack(&[&states[0], &states[1]], 0).unwrap();
+    for slots in [[0, 0], [0, -1], [0, 2]] {
+        assert!(scan_batch(
+            &pool,
+            &slots,
+            &packed_qkv,
+            &packed_g,
+            &packed_beta,
+            nkh,
+            nvh
+        )
+        .is_err());
+    }
+    assert_eq!(read(&pool.get(0).unwrap()), read(&states[0]));
+    assert_eq!(read(&pool.get(1).unwrap()), read(&states[1]));
     for order in [[0, 1], [1, 0]] {
         let pack = |t: &[Tensor; 2]| Tensor::stack(&[&t[order[0]], &t[order[1]]], 0).unwrap();
         let pool = Tensor::stack(&[&states[order[0]], &states[order[1]]], 0).unwrap();

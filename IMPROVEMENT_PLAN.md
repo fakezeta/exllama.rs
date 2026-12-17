@@ -134,8 +134,28 @@ See [AGENTS.md](AGENTS.md) and the [porting guide](docs/architecture.md#porting-
    measured 61.38 → 61.60 aggregate tok/s, 30 → 31 grouped steps, with greedy
    token parity in each run. Logs: host `g7-batch-before.log` and
    `g7-batch-after.log`; one pair is a smoke-level performance comparison.
-3. **Rehearse one upstream fix, independently of model work.** Pin the full
-   upstream SHA, source paths/hashes, license, local patches, ABI and layout,
+3. **Rehearse one upstream fix, independently of model work.** Candidate:
+   upstream recurrent-slot allocation rollback fix
+   [`b0c700ceaf1a44c30920c922a94efdd4d43e4f65`](https://github.com/turboderp-org/exllamav3/commit/b0c700ceaf1a44c30920c922a94efdd4d43e4f65),
+   `exllamav3/cache/cache.py` SHA-256
+   `e7288489d9bd09dde05ef97bc386564eb1f1515db183d87a5e886e89304e2211`.
+   **Correctness fix:** the former persistent CUDA FP16 arena never released
+   slots, reused a lane's row across linear layers, and substituted slot zero
+   on exhaustion. It is removed: each batch packs the current layer's lane
+   states into a fresh pool and commits independent zero-offset state copies.
+   This eliminates persistent slot acquisition, exhaustion, and recycling;
+   it is not an upstream-style persistent arena. The synthetic CUDA fixture
+   `cuda_compact_multilayer_ragged_decode_matches_eager` checks two linear
+   layers, swapped lanes, different positions and singleton continuation.
+   The packed 2B two-request 32-token harness with
+   `EXLLAMA_BENCH_RECURRENT_FP16=1` measured 85.65 aggregate tok/s, 32 grouped
+   steps, and greedy parity against independent execution. Previous
+   `g7-batch-after.log` / `g7-batch-fixed.log` measurements used FP32 recurrent
+   state and therefore do not benchmark the changed compact path; no matched
+   before/after compact performance claim is made. Host log:
+   `g7-batch-fixed-fp16.log`. The upstream fix inspired the lifecycle audit;
+   no upstream code was copied.
+   Pin the full upstream SHA, source paths/hashes, license, local patches, ABI and layout,
    and artifact generation flags/hashes. Review source, adapter and PTX
    together; retain the previous known-good pin. Run locked CPU/GPU suites,
    assemble changed PTX with `ptxas -arch=sm_80`, and confirm actual dispatch
@@ -1410,7 +1430,7 @@ advertised 262,144-token context or real-model parity against upstream.
 BF16 (device) / FP16 (CPU) while scans compute in FP32 with one rounding per
 write-back; no persistent FP32 mirrors. Eligible CUDA decode uses the upstream
 128×128 register-resident scan (`ptxas -arch=sm_80`, zero spills); ragged
-batches dispatch one slot-indexed scan per layer over a persistent FP16 arena;
+batches dispatch one slot-indexed scan per layer over a temporary FP16 pool;
 accepted-prefix rollback uses a fused CUDA replay kernel. Batched prefill,
 non-graphed batched verification, and RAM/SSD offload preserving compact dtypes
 are supported. Synthetic CPU A/B: zero argmax flips, max logit delta 2.74e-6,

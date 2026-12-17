@@ -1380,9 +1380,6 @@ pub(crate) struct GpuRunner {
     graphs: Option<DecodeGraph>,
     #[cfg(feature = "gpu-cuda")]
     graph_capture_failed: bool,
-    /// Stable recurrent slot in the shared FP16 arena, once claimed.
-    #[cfg(feature = "gpu-cuda")]
-    arena_slot: Option<usize>,
     #[cfg(feature = "gpu-cuda")]
     verify_tail_graph: Option<VerifyTailGraph>,
     #[cfg(feature = "gpu-cuda")]
@@ -1590,8 +1587,6 @@ impl GpuRunner {
             graphs: None,
             #[cfg(feature = "gpu-cuda")]
             graph_capture_failed: false,
-            #[cfg(feature = "gpu-cuda")]
-            arena_slot: None,
             #[cfg(feature = "gpu-cuda")]
             verify_tail_graph: None,
             #[cfg(feature = "gpu-cuda")]
@@ -2708,7 +2703,6 @@ impl GpuRunner {
                 #[cfg(feature = "gpu-cuda")]
                 if fused_recurrence {
                     let idx = layer_idx(&w, layer, false);
-                    let arena = gdn_scan::arena(&w.device, w.cfg.linear_num_value_heads);
                     let mut inputs = Vec::with_capacity(lanes.len());
                     let mut decay = Vec::with_capacity(lanes.len());
                     let mut beta = Vec::with_capacity(lanes.len());
@@ -2723,22 +2717,16 @@ impl GpuRunner {
                         inputs.push(x);
                         decay.push(g);
                         beta.push(b);
-                        if lane.arena_slot.is_none() {
-                            lane.arena_slot = arena.take_slot();
-                            if let Some(slot) = lane.arena_slot {
-                                let view = arena.slot(slot);
-                                view.inplace_op2(
-                                    &lane.state.linear[idx].2,
-                                    &crate::gpu::kv_cache_quant::CopyWords,
-                                )
-                                .ce()?;
-                                lane.state.linear[idx].2 = view;
-                            }
-                        }
-                        slots.push(lane.arena_slot.unwrap_or(0) as i32);
+                        slots.push(i as i32);
                     }
+                    // Each layer has distinct per-lane state. Pack it into a
+                    // fresh pool so no slot can alias another layer, runner,
+                    // or snapshot; commit the resulting rows after the scan.
+                    let states: Vec<_> =
+                        lanes.iter().map(|lane| &lane.state.linear[idx].2).collect();
+                    let pool = Tensor::stack(&states, 0).ce()?;
                     let output = gdn_scan::scan_batch(
-                        arena.pool(),
+                        &pool,
                         &slots,
                         &Tensor::stack(&inputs, 0).ce()?,
                         &Tensor::stack(&decay, 0).ce()?,
@@ -2747,7 +2735,8 @@ impl GpuRunner {
                         w.cfg.linear_num_value_heads,
                     )
                     .ce()?;
-                    for i in 0..lanes.len() {
+                    for (i, lane) in lanes.iter_mut().enumerate() {
+                        lane.state.linear[idx].2 = pool.get(i).ce()?.force_contiguous().ce()?;
                         rows.push(Self::linear_scan_output(
                             &w,
                             layer,
@@ -8121,6 +8110,35 @@ mod tests {
             tiny_vec(dev, 128),
         );
         weights
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_compact_multilayer_ragged_decode_matches_eager() {
+        let dev = Device::new_cuda(0).expect("CUDA device required");
+        let mut weights = compact_cuda_weights(&dev);
+        let w = Arc::get_mut(&mut weights).unwrap();
+        let mats: Vec<_> = w
+            .mats
+            .iter()
+            .filter_map(|(name, tensor)| {
+                name.strip_prefix("layers.0.")
+                    .map(|suffix| (format!("layers.2.{suffix}"), tensor.clone()))
+            })
+            .collect();
+        let vecs: Vec<_> = w
+            .vecs
+            .iter()
+            .filter_map(|(name, tensor)| {
+                name.strip_prefix("layers.0.")
+                    .map(|suffix| (format!("layers.2.{suffix}"), tensor.clone()))
+            })
+            .collect();
+        w.mats.extend(mats);
+        w.vecs.extend(vecs);
+        w.cfg.num_layers = 3;
+        w.cfg.layer_types.push("linear_attention".into());
+        check_ragged_decode_batch(weights, 0.02);
     }
 
     #[cfg(feature = "gpu-cuda")]

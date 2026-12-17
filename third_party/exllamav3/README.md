@@ -161,9 +161,11 @@ and FP32 register math. The same file adapts upstream's bias-free BF16
 `conv1d_update_kernel` math to a single-token, row-major circular ring:
 BF16 input/history/weights, FP32 accumulation and SiLU, BF16 output.
 Eligible ragged decode batches dispatch one recurrent scan per layer over a
-contiguous slot-indexed FP16 arena, using the upstream batch-row/head/value-tile
-grid. The accepted-prefix replay is a fused CUDA kernel with FP32 register math. The scan does not gather the
-state matrices. Single-token graph wrappers update stable buffers in place;
+temporary per-layer, slot-indexed FP16 pool, using the upstream batch-row/head/value-tile
+grid. Each resulting state is copied to independent storage; no slots persist
+across batches. Packing and copying the state matrices incurs extra memory
+traffic compared with a persistent pool. The accepted-prefix replay is a
+fused CUDA kernel with FP32 register math. Single-token graph wrappers update stable buffers in place;
 convolution reads the persistent device position to choose the ring slot.
 Slotted accepted-prefix replay and target verification graph metadata are
 not ported.
