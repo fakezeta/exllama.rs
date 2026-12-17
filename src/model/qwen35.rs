@@ -2140,7 +2140,27 @@ impl Qwen35 {
     }
 }
 
+fn advance_qwen_decode_batch(
+    models: &mut [&mut dyn Decoder],
+    ids: &[u32],
+) -> Result<Vec<Vec<f32>>, String> {
+    let mut lanes = models
+        .iter_mut()
+        .map(|model| {
+            (*model as &mut dyn std::any::Any)
+                .downcast_mut::<Qwen35>()
+                .ok_or_else(|| "incompatible decode batch".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Qwen35::advance_decode_batch(&mut lanes, ids)
+}
+
 impl Decoder for Qwen35 {
+    fn decode_batch_fn(&self) -> Option<crate::model::DecodeBatchFn> {
+        self.supports_decode_batch()
+            .then_some(advance_qwen_decode_batch)
+    }
+
     fn spawn(&self) -> Model {
         Box::new(Qwen35::spawn(self))
     }
@@ -2777,6 +2797,34 @@ mod tests {
         core.linear_template = linear.clone();
         batched.linear_states = linear;
         batched
+    }
+
+    #[test]
+    fn grouped_decode_capability_validates_before_mutation() {
+        let mut base = tiny_hybrid();
+        Arc::get_mut(&mut base.core).unwrap().cpu_f32_projections = true;
+        let mut a: Model = Box::new(base);
+        let mut b = a.spawn();
+        let mut expected_a = a.spawn();
+        let mut expected_b = a.spawn();
+        assert!(crate::model::supports_decode_batch(&*a));
+        let rows = crate::model::advance_decode_batch(&mut [&mut *a, &mut *b], &[3, 5]).unwrap();
+        close(&rows[0], &expected_a.advance(&[3], true).unwrap());
+        close(&rows[1], &expected_b.advance(&[5], true).unwrap());
+
+        let mut other = tiny_hybrid();
+        Arc::get_mut(&mut other.core).unwrap().cpu_f32_projections = true;
+        let mut other: Model = Box::new(other);
+        assert!(crate::model::advance_decode_batch(&mut [&mut *a, &mut *other], &[7, 9]).is_err());
+        close(
+            &a.advance(&[7], true).unwrap(),
+            &expected_a.advance(&[7], true).unwrap(),
+        );
+        let mut fresh_other = other.spawn();
+        close(
+            &other.advance(&[9], true).unwrap(),
+            &fresh_other.advance(&[9], true).unwrap(),
+        );
     }
 
     #[test]

@@ -124,6 +124,16 @@ See [AGENTS.md](AGENTS.md) and the [porting guide](docs/architecture.md#porting-
    lifetimes; snapshots remain opaque. Exit when the engine no longer
    downcasts to Qwen and singleton/ragged, incompatible-lane, isolation and
    cross-instance restore tests pass without an unexplained baseline regression.
+   **Implemented:** `Decoder::decode_batch_fn` supplies an optional model-owned
+   grouped forward; the dispatcher rejects missing or mismatched capabilities
+   before invoking it, and Qwen validates all lane weights and context before
+   mutation. Synthetic grouped and incompatible-weight tests, the real CUDA
+   ragged fixture, and cross-instance baseline restoration pass. Fixed-token
+   real-model full-logit JSON matched the frozen baseline SHA-256 exactly.
+   A single matched 2B packed two-request CUDA run (32 tokens/lane, eager)
+   measured 61.38 → 61.60 aggregate tok/s, 30 → 31 grouped steps, with greedy
+   token parity in each run. Logs: host `g7-batch-before.log` and
+   `g7-batch-after.log`; one pair is a smoke-level performance comparison.
 3. **Rehearse one upstream fix, independently of model work.** Pin the full
    upstream SHA, source paths/hashes, license, local patches, ABI and layout,
    and artifact generation flags/hashes. Review source, adapter and PTX

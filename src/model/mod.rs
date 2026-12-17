@@ -13,6 +13,11 @@ use crate::json::Json;
 pub(crate) type Snapshot = Box<dyn Any + Send>;
 pub(crate) type Model = Box<dyn Decoder>;
 
+/// Model-owned grouped decode entry point. Implementations must reject all
+/// incompatible lanes before advancing any of them.
+pub(crate) type DecodeBatchFn =
+    fn(&mut [&mut dyn Decoder], &[u32]) -> Result<Vec<Vec<f32>>, String>;
+
 /// One inference instance. Spawned instances share weights, never sequence state.
 pub(crate) trait Decoder: Any + Send {
     fn spawn(&self) -> Model;
@@ -56,6 +61,11 @@ pub(crate) trait Decoder: Any + Send {
     /// Advance over a nonempty chunk. Return last-token host logits only when
     /// requested and sampling on the host. Otherwise return an empty vector.
     fn advance(&mut self, ids: &[u32], need_logits: bool) -> Result<Vec<f32>, String>;
+
+    /// Optional grouped decode capability for the current sequence state.
+    fn decode_batch_fn(&self) -> Option<DecodeBatchFn> {
+        None
+    }
 
     fn synchronize(&self) -> Result<(), String> {
         Ok(())
@@ -152,24 +162,27 @@ pub(crate) trait Decoder: Any + Send {
 
 /// The engine queues only tokens for instances of a compatible decoder.
 pub(crate) fn supports_decode_batch(model: &dyn Decoder) -> bool {
-    (model as &dyn Any)
-        .downcast_ref::<qwen35::Qwen35>()
-        .is_some_and(qwen35::Qwen35::supports_decode_batch)
+    model.decode_batch_fn().is_some()
 }
 
 pub(crate) fn advance_decode_batch(
     models: &mut [&mut dyn Decoder],
     ids: &[u32],
 ) -> Result<Vec<Vec<f32>>, String> {
-    let mut lanes = models
-        .iter_mut()
-        .map(|model| {
-            (*model as &mut dyn Any)
-                .downcast_mut::<qwen35::Qwen35>()
-                .ok_or_else(|| "incompatible decode batch".to_owned())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    qwen35::Qwen35::advance_decode_batch(&mut lanes, ids)
+    if models.len() < 2 || models.len() != ids.len() {
+        return Err("invalid decode batch size".into());
+    }
+    let run = models[0]
+        .decode_batch_fn()
+        .ok_or("decode batching unavailable")?;
+    if models.iter().any(|model| {
+        model
+            .decode_batch_fn()
+            .is_none_or(|other| !std::ptr::fn_addr_eq(run, other))
+    }) {
+        return Err("incompatible decode batch capabilities".into());
+    }
+    run(models, ids)
 }
 
 /// Sampling parameters shared by the engine and device decoders.

@@ -158,6 +158,9 @@ not aliases that run arbitrary models through the Qwen decoder.
    `model::load`. `spawn` shares immutable weights, and a snapshot must be
    restorable into any instance spawned from them. Return host logits for an
    initial CPU port; device sampling and synchronization hooks are optional.
+   Grouped decode is optional via `decode_batch_fn`; its implementation must
+   validate every lane, including shared weights and state compatibility,
+   before mutating any lane. The engine retains the singleton fallback.
 3. Test config/layout and multi-choice snapshot restore with synthetic tensors,
    then compare real-model greedy output or logits against upstream. Verify
    tokenizer compatibility independently. `hf-tokenizer` supports more
