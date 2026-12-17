@@ -149,7 +149,7 @@ fn decode_mcg(idx: u16) -> u16 {
 }
 
 #[inline]
-fn decode_mul1(idx: u16) -> u16 {
+pub(crate) fn decode_mul1(idx: u16) -> u16 {
     let x = (idx as u32).wrapping_mul(0x83dcd12d);
     let bsum = (x & 0xff) + ((x >> 8) & 0xff) + ((x >> 16) & 0xff) + ((x >> 24) & 0xff);
     let h = (0x6400u32 + bsum) as u16; // 1024 + byte sum, as fp16 bits
@@ -2116,27 +2116,61 @@ mod tests {
             .map(|x| x.as_f64().unwrap() as f32)
             .collect();
         let bits = fixture["bits"].as_u64().unwrap() as usize;
-        let stream = &words[1..];
-        let dim = stream.len() * 16 / bits;
-        assert_eq!(dim, expected.len());
-        let symbols: Vec<u32> = (0..dim)
-            .map(|i| {
-                let bit = i * bits;
-                let window = u32::from(stream[bit / 16])
-                    | (u32::from(stream[(bit / 16 + 1) % stream.len()]) << 16);
-                (window >> (bit % 16)) & ((1 << bits) - 1)
+        let actual = crate::model::qwen4_ngram::decode_row(&words, bits, &bias).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        let max_delta = actual
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_delta < 1e-6, "ngram row max delta {max_delta}");
+    }
+
+    #[test]
+    #[ignore = "requires EXLLAMA_QWEN4_MODEL and EXLLAMA_QWEN4_NGRAM_ORACLE"]
+    fn qwen4_real_ngram_row_matches_upstream() {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("EXLLAMA_QWEN4_MODEL").expect("EXLLAMA_QWEN4_MODEL"),
+        );
+        let oracle =
+            std::env::var_os("EXLLAMA_QWEN4_NGRAM_ORACLE").expect("EXLLAMA_QWEN4_NGRAM_ORACLE");
+        let fixture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(oracle).unwrap()).unwrap();
+        let file = super::read_safetensors(&root.join("ngram_embedding.safetensors")).unwrap();
+        let prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
+        let row_name = format!("{prefix}.shard_0.trellis");
+        let bias_name = format!("{prefix}.head_bias");
+        let row = &file.tensors[&row_name];
+        let bias = &file.tensors[&bias_name];
+        assert_eq!((row.dtype.as_str(), row.shape[1]), ("I16", 33));
+        assert_eq!(
+            (bias.dtype.as_str(), bias.shape.as_slice()),
+            ("F16", &[16, 128][..])
+        );
+        let words = file
+            .decode(&row_name, row.offset, 33, u16::from_le_bytes)
+            .unwrap();
+        let bias: Vec<f32> = file
+            .decode(&bias_name, bias.offset, 128, |bytes| {
+                super::half_to_f32(u16::from_le_bytes(bytes))
             })
+            .unwrap();
+        let expected_words: Vec<u16> = fixture["words"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap() as u16)
             .collect();
-        let scale = super::half_to_f32(words[0]);
-        let mut max_delta = 0.0f32;
-        for i in 0..dim {
-            let mut state = 0u32;
-            for j in 0..16_usize.div_ceil(bits) {
-                state |= symbols[(i + dim - j % dim) % dim] << (j * bits);
-            }
-            let value = super::half_to_f32(super::decode_mul1(state as u16)) * scale + bias[i];
-            max_delta = max_delta.max((value - expected[i]).abs());
-        }
+        assert_eq!(words, expected_words);
+        let actual = crate::model::qwen4_ngram::decode_row(&words, 4, &bias).unwrap();
+        let expected = fixture["output"].as_array().unwrap();
+        assert_eq!(actual.len(), expected.len());
+        let max_delta = actual
+            .iter()
+            .zip(expected)
+            .map(|(a, b)| (a - b.as_f64().unwrap() as f32).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("Qwen4 real PLE row max delta={max_delta}");
         assert!(max_delta < 1e-6, "ngram row max delta {max_delta}");
     }
 
