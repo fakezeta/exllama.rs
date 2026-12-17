@@ -1325,8 +1325,13 @@ truncate, degenerate-interval guard); resolves checkpoint `rope_scaling` or
 `--rope-scale <F>`; the magnitude multiplies sin/cos coefficients only; the
 extra GQA multiplier was removed (upstream Qwen3.5 passes `sm_scale=None`, so
 DeepSeek `mscale_all_dim` folding does not apply). Model-free fixtures pin
-configuration, magnitude and ramp endpoints. *Pending:* long-context greedy
-A/B on a supported checkpoint.
+configuration, magnitude and ramp endpoints. **CUDA A/B:** packed 2B
+`qwen3.5_2_4bpw`, 42,044 prompt tokens, context capacity 49,152, and otherwise
+identical eager settings. `--rope-scale 1` vs `2` both retrieved `LANTERN-4827`
+with identical greedy token IDs (10/10); max chosen-token log-probability
+Δ was 0.04858. Prefill took 15.62 vs 15.61 s; peak VRAM was 3,365 MiB in both.
+This exercises long-context scaling, not extrapolation beyond the checkpoint's
+advertised 262,144-token context or real-model parity against upstream.
 
 **G6b — FP16 recurrent-state storage.** `--recurrent-state-dtype fp16|fp32`
 (default `fp16` on GPU) stores GDN state in FP16 and convolution history in
@@ -1337,20 +1342,59 @@ batches dispatch one slot-indexed scan per layer over a persistent FP16 arena;
 accepted-prefix rollback uses a fused CUDA replay kernel. Batched prefill,
 non-graphed batched verification, and RAM/SSD offload preserving compact dtypes
 are supported. Synthetic CPU A/B: zero argmax flips, max logit delta 2.74e-6,
-persistent capacity 208 B → 104 B. CUDA-host A/B (packed 2B, 64-token greedy):
-FP32 37.5 tok/s vs FP16 40.4 tok/s. Fixtures passing on hardware: slot-batch,
-conv, replay, ragged-decode, prefill/rollback.
+persistent capacity 208 B → 104 B. Earlier packed 2B smoke runs recorded
+37.5 vs 40.4 tok/s on different prompts, so they are not a matched A/B.
+Fixtures passing on hardware: slot-batch, conv, replay, ragged-decode,
+prefill/rollback.
+
+**Matched CUDA A/B:** RTX 5060 Ti, build `9b58ae5`, packed eager, one instance,
+4,096 context, 256-token prefill chunks. One warm-up per arm; three identical
+prompts (23, 22, and 2,177 tokens), each generating 96 greedy tokens. Decode
+rate is the median across those three requests. Peak is sampled device-wide
+VRAM (`nvidia-smi`, 12 MiB idle); recurrent savings are calculated per lane
+from the checkpoint geometry and exclude transient allocations.
+
+| Checkpoint | Decode tok/s FP32 → FP16 | Peak MiB FP32 → FP16 | Recurrent MiB saved per lane | Greedy common prefixes (of 96) | Max chosen-token log-prob Δ on common prefixes |
+|---|---:|---:|---:|---|---:|
+| `qwen3.5_9B_4.0bpw` | 21.61 → 23.04 | 6,565 → 6,597 | 25.125 | 96 / 96 / 68 | 0.04616 |
+| `qwen3.8_27B_3bpw` | 17.89 → 20.44 | 15,879 → 15,879 | 74.8125 | 96 / 96 / 46 | 0.11190 |
+
+FP16 reduced persistent recurrent storage, but did not reduce sampled peak
+VRAM in these runs. Log-probability drift is reported only before the greedy
+outputs diverge, when the compared histories still match.
 
 **Divergences / open items.**
 - Convolution ring is row-major circular, not upstream's channel-major shifted
   window (layout only; no precision or memory impact).
-- `cuda_compact_decode_graph_replays_and_recaptures_after_prefill` captures and
-  replays but graphed logits diverge from eager by ~0.13 (tolerance 0.02): an
-  in-place state/ring accumulation difference in the opt-in graph path. Future
-  step: apply the eager scan's single FP32→FP16 rounding boundary in the captured
-  scan (or fall the compact graphed path back to the eager scan), then re-run.
-- *Pending measurements:* long-context YaRN A/B (G6a) and 9B/27B matched
-  FP16-vs-FP32 drift/VRAM/throughput A/B (G6b).
+- **Opt-in CUDA decode graph investigation (RTX 5060 Ti):** the compact
+  fixture exposes three independent issues. The dense graph contains 105
+  allocation nodes and 44 free nodes; without auto-free, its second launch
+  failed with `CUDA_ERROR_INVALID_VALUE`. After enabling auto-free for the
+  diagnostic, a prefill that ends at ring cursor zero left a BF16 convolution
+  view at offset 2,048 (`Tensor::copy()` preserves the layout). The graph
+  requires an offset-zero destination, and eager raw-pointer adapters must
+  not read a nonzero-offset view from its storage base. With both runners'
+  rings materialized at offset zero, the recurrence matched exactly but
+  post-recapture logits still differed by up to 0.302. The decode graph
+  retained `token` and `pos`, but not `t_range` (the full-attention causal
+  mask input) or `gdn_ids` (used by the noncompact path). Retaining these
+  tensors made ring, recurrent state, and logits match exactly across all
+  ten fixture tokens and both captures. The diagnostic changes were not
+  landed. Follow up by fixing buffer ownership and offset handling, and
+  resolving outstanding graph allocations.
+
+  **Auto-free performance check (experimental build):** with the keep-alive
+  and ring-offset fixes and `AUTO_FREE_ON_LAUNCH`, the unmodified compact
+  recapture fixture passed. On `qwen3.5_2_4bpw` (RTX 5060 Ti, context 1,024,
+  one instance, FP32 activations and FP16 recurrent state in both arms),
+  three matched short prompts generated 64 greedy tokens each. Median
+  decode, including capture per request, was **39.87 → 47.10 tok/s** for
+  packed weights (+18.1%) and **63.80 → 72.20 tok/s** for dense FP16 weights
+  (+13.2%). All 192 generated token IDs matched within each weight-mode A/B.
+  This is evidence for the 2B short-context workload, not a 9B/27B or
+  long-context performance or peak-VRAM result. The production graph fix
+  remains a follow-up.
+- G6a/G6b eager measurement runs are complete.
 
 *Acceptance:* G6a matches upstream rope/attention scaling on fixtures and
 records a long-context A/B; G6b reports FP16 drift and VRAM savings on 9B/27B;

@@ -395,6 +395,21 @@ run it on an idle test GPU and turn it off for decode throughput comparisons.
 WDDM process budget, CUDA allocator counters, and board-wide free VRAM
 measure different things; report them separately.
 
+### YaRN and recurrent-state A/B
+
+For YaRN, run the same long greedy prompt with `--rope-scale 1` and the
+factor under test. Keep `--context-size`, prefill chunk size, and recurrent
+dtype fixed; verify the reported prompt length and compare token IDs and
+retrieval accuracy. A test inside the advertised checkpoint context does not
+establish extrapolation quality.
+
+For recurrent state, compare `--recurrent-state-dtype fp32` and `fp16` with
+`EXLLAMA_CUDA_GRAPH=0`. Use fresh server processes, the same checkpoint and
+settings, and one warm-up per arm. Record decode throughput, sampled peak
+VRAM, and persistent state bytes separately. Compare greedy token IDs and
+measure chosen-token log-probability drift only while the generated prefixes
+match. See the [G6 results](../IMPROVEMENT_PLAN.md#g6--decoder-math-and-state-parity-m).
+
 ### Reporting results
 
 - Record the checkpoint, build, backend, weight and activation modes, context,
