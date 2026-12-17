@@ -14,7 +14,7 @@ pub(crate) fn rows(
 ) -> Result<Vec<Vec<i64>>, &'static str> {
     if heads == 0
         || multipliers.len() < 2
-        || sizes.len() != (multipliers.len() - 1) * heads
+        || (multipliers.len() - 1).checked_mul(heads) != Some(sizes.len())
         || offsets.len() != sizes.len()
         || sizes.iter().any(|&s| s <= 0)
     {
@@ -106,6 +106,7 @@ fn qwen4_ngram_segments_and_geometry() {
     );
     assert!(rows(&[1], 0, &[1, 2], &[0], &[0], 1).is_err());
     assert!(rows(&[1], 0, &[1, 2], &[5], &[], 1).is_err());
+    assert!(rows(&[1], 0, &[1, 2, 3], &[], &[], usize::MAX).is_err());
     assert!(decode_row(&[0, 0], 0, &[0.0; 16]).is_err());
     assert!(decode_row(&[0, 0], 4, &[0.0; 128]).is_err());
     assert!(decode_row(&[], 4, &[]).is_err());
