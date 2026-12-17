@@ -235,10 +235,14 @@ See [AGENTS.md](AGENTS.md) and the [porting guide](docs/architecture.md#porting-
      check selected config geometry, layer kinds and the exact dtype/shape of
      one 2.5-bpw expert's trellis, sign vectors and scalar `mul1`; they reject
      malformed examples. These are metadata-only fixtures, not a production
-     loader or validation of all quantization variants. Next implement and
-     test the actual loader/format validation against the downloaded shard
-     headers, then eager decode with per-operation parity before adding serving
-     features.
+     loader or validation of all quantization variants. The opt-in
+     `qwen4_real_shard_header_fixture` now reads all three downloaded shard
+     headers with the production safetensors parser, checks tensor counts and
+     indexes the checkpoint; it parses and loads one selected expert's packed
+     2.5-bpw components through `PackedUpload`. The host fixture passes. This
+     is not full-checkpoint, ngram-format, or numerical dequantization parity.
+     Next validate those formats against upstream and implement eager decode
+     with per-operation parity before adding serving features.
      Upstream license file SHA-256 at the source revision:
      `27a32b6263fcd96c79d3beeecf221c4366780bdf15ad51986f48650bd7369bff`.
 

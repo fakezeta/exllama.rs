@@ -2093,6 +2093,55 @@ impl Checkpoint {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires EXLLAMA_QWEN4_MODEL checkpoint; reads shard headers only"]
+    fn qwen4_real_shard_header_fixture() {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("EXLLAMA_QWEN4_MODEL").expect("set EXLLAMA_QWEN4_MODEL"),
+        );
+        let shards = [
+            "model-00001-of-00002.safetensors",
+            "model-00002-of-00002.safetensors",
+            "ngram_embedding.safetensors",
+        ];
+        let headers: Vec<_> = shards
+            .iter()
+            .map(|name| super::read_safetensors(&root.join(name)).unwrap())
+            .collect();
+        let prefix = "model.language_model.layers.0.mlp.experts.0.down_proj";
+        for (suffix, dtype, shape) in [
+            ("suh", "F16", vec![512]),
+            ("svh", "F16", vec![2048]),
+            ("mul1", "I32", vec![]),
+            ("trellis", "I16", vec![32, 128, 40]),
+        ] {
+            let name = format!("{prefix}.{suffix}");
+            let entry = headers[0]
+                .tensors
+                .get(&name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(entry.dtype, dtype, "{name}");
+            assert_eq!(entry.shape, shape, "{name}");
+        }
+        assert_eq!(headers[0].tensors.len(), 77843);
+        assert_eq!(headers[1].tensors.len(), 50175);
+        assert_eq!(headers[2].tensors.len(), 132);
+        assert!(headers[2]
+            .tensors
+            .iter()
+            .any(|(name, t)| name.contains("ngram_embedding") && t.dtype == "I64"));
+        let indexed = super::index_shards(&root).expect("index selected checkpoint shards");
+        let layout = super::parse_linear_layout(&indexed, prefix).expect("parse expert layout");
+        assert_eq!((layout.k, layout.n, layout.words_per_tile), (512, 2048, 40));
+        #[cfg(feature = "gpu")]
+        {
+            let packed =
+                super::PackedUpload::from_shards(&indexed, prefix).expect("load packed expert");
+            assert_eq!(packed.layout.k, 512);
+            assert_eq!(packed.layout.n, 2048);
+            assert_eq!(packed.words.len(), 32 * 128 * 40 / 2);
+        }
+    }
     use super::*;
 
     #[test]
