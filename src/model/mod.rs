@@ -1,6 +1,8 @@
 //! Architecture dispatch and the serving contract for text decoders.
 
 pub(crate) mod qwen35;
+#[cfg(test)]
+mod qwen4_fixture;
 
 use std::any::Any;
 use std::path::Path;

@@ -231,8 +231,13 @@ See [AGENTS.md](AGENTS.md) and the [porting guide](docs/architecture.md#porting-
      quantization semantics are supported; the separate ngram shard includes
      128 I16 tensors and I64 offsets. The current dispatcher explicitly rejects
      Qwen4; a model-free test protects that fail-closed behavior until a real
-     decoder is added. First establish the oracle and a load/format fixture;
-     then implement eager decode with per-operation parity before adding serving
+     decoder is added. Synthetic tests in `src/model/qwen4_fixture.rs` now
+     check selected config geometry, layer kinds and the exact dtype/shape of
+     one 2.5-bpw expert's trellis, sign vectors and scalar `mul1`; they reject
+     malformed examples. These are metadata-only fixtures, not a production
+     loader or validation of all quantization variants. Next implement and
+     test the actual loader/format validation against the downloaded shard
+     headers, then eager decode with per-operation parity before adding serving
      features.
      Upstream license file SHA-256 at the source revision:
      `27a32b6263fcd96c79d3beeecf221c4366780bdf15ad51986f48650bd7369bff`.
