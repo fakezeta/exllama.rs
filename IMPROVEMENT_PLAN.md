@@ -249,7 +249,11 @@ See [AGENTS.md](AGENTS.md) and the [porting guide](docs/architecture.md#porting-
      is `tests/qwen4_upstream_expert.py`. This covers one tensor and input,
      not all quantization variants or GPU decoder parity. Next validate those
      formats against upstream and implement eager decode
-     with per-operation parity before adding serving features.
+     with per-operation parity before adding serving features. The test-only
+     Qwen4 PLE n-gram hash reference (`qwen4_ngram_segments_and_geometry`)
+     reproduces the pinned upstream Torch implementation for a synthetic EOS
+     boundary case; table lookup, quantized rows, real-checkpoint metadata,
+     batching and decoder integration remain unimplemented.
      Upstream license file SHA-256 at the source revision:
      `27a32b6263fcd96c79d3beeecf221c4366780bdf15ad51986f48650bd7369bff`.
 

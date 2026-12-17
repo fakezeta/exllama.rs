@@ -3,6 +3,8 @@
 pub(crate) mod qwen35;
 #[cfg(test)]
 mod qwen4_fixture;
+#[cfg(test)]
+mod qwen4_ngram_fixture;
 
 use std::any::Any;
 use std::path::Path;
