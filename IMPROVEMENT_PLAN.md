@@ -541,9 +541,38 @@ known-good fallback until each replacement passes its gates.
   overhead and are not directly comparable to decode-only rates above.
   Artifacts host `pair-concurrent-ab` and `pair-concurrent-retained`, drivers
   `tests/qwen35_pair_concurrent_ab.py` and
-  `tests/qwen35_pair_concurrent_summary.py`. Longer contexts, grouped batching,
-  allocation lifetimes, mixed formats, and full decoder parity against
-  upstream remain open before considering promotion.
+  `tests/qwen35_pair_concurrent_summary.py`.
+
+  **CUDA pool follow-up:** opt-in test-only telemetry reads CUDA default-pool
+  current/high used and reserved bytes plus `cuMemGetInfo`, without changing
+  pool settings. In two fresh single-runner 27B processes per leg, snapshots
+  after logits readback at prefill and decode steps 8/16/32/64 were identical
+  for pair and unpaired: 15025.04 MiB used, 15072 MiB reserved, 15044.41 MiB
+  used high, and release threshold 0. One unpaired instrumented run disagreed
+  with its control at teacher-forced prediction index 6 (9419 vs 198); the
+  other unpaired and both paired runs matched their controls. This reproduces
+  the previously observed near-tie variability; it does not establish that
+  telemetry caused it.
+
+  A separate two-runner diagnostic coordinated both threads at prefill and
+  steps 8/16/32/64/128, after each runner's logits readback. Across two fresh
+  processes per leg, current default-pool use was 15164.80 MiB and reserved
+  15232 MiB at every checkpoint for both modes; used high was 15203.54 MiB in
+  both unpaired and one paired run, 15202.79 MiB in the other paired run.
+  Both lanes' teacher-forced IDs matched across all four processes. The driver
+  reported zero free bytes at these synchronized two-runner checkpoints,
+  despite successful execution; do not interpret that WDDM value as usable
+  headroom. High-water marks include model load/prefill, and readback and phase
+  barriers change allocation/scheduling, so this diagnostic **does not
+  explain or disprove** the 32–96 MiB sampled HTTP-server difference. It does
+  show no extra retained default-pool bytes at these synchronized checkpoints.
+  Artifacts host `qwen4-oracle/pair-{memory,concurrent-memory}-*.json`,
+  analyzers `tests/qwen35_pair_memory_summary.py` and
+  `tests/qwen35_pair_concurrent_memory_summary.py`; tests
+  `cuda_matched_decode_benchmark` with `MATCHED_GPU_MEMORY_PROFILE=1` and
+  ignored `cuda_pair_concurrent_memory_probe`. Longer contexts, grouped
+  batching, asynchronous HTTP allocation lifetimes, mixed formats, and full
+  decoder parity against upstream remain open before considering promotion.
   - Map every Rust consumer and last use of projection output, including
     concurrent lanes/requests, asynchronous launches, graph capture/replay,
     snapshots, cancellation, fallback and error paths. Design scoped leases or

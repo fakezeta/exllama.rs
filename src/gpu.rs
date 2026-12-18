@@ -1582,6 +1582,61 @@ impl GpuRunner {
         )
     }
 
+    #[cfg(all(test, feature = "gpu-cuda"))]
+    pub(crate) fn memory_snapshot_for_test(&self) -> Result<serde_json::Value, String> {
+        Self::device_memory_snapshot_for_test(&self.weights.device)
+    }
+
+    #[cfg(all(test, feature = "gpu-cuda"))]
+    pub(crate) fn device_for_test(&self) -> Device {
+        self.weights.device.clone()
+    }
+
+    #[cfg(all(test, feature = "gpu-cuda"))]
+    pub(crate) fn device_memory_snapshot_for_test(
+        dev: &Device,
+    ) -> Result<serde_json::Value, String> {
+        use candle_core::cuda_backend::cudarc::driver::sys;
+        let Device::Cuda(device) = dev else {
+            return Err("CUDA device required".into());
+        };
+        let stream = device.cuda_stream();
+        let ctx = stream.context();
+        ctx.bind_to_thread()
+            .map_err(|e| format!("CUDA bind: {e:?}"))?;
+        let (free, total) = ctx
+            .mem_get_info()
+            .map_err(|e| format!("CUDA memory info: {e:?}"))?;
+        let mut pool: sys::CUmemoryPool = std::ptr::null_mut();
+        let status = unsafe { sys::cuDeviceGetDefaultMemPool(&mut pool, ctx.cu_device()) };
+        if status != sys::CUresult::CUDA_SUCCESS {
+            return Err(format!("default pool: {status:?}"));
+        }
+        let read = |attr: sys::CUmemPool_attribute| -> Result<u64, String> {
+            let mut value = 0u64;
+            // SAFETY: the default pool belongs to this bound context/device;
+            // all queried pool attributes have uint64_t values.
+            let status = unsafe {
+                sys::cuMemPoolGetAttribute(
+                    pool,
+                    attr,
+                    &mut value as *mut u64 as *mut std::ffi::c_void,
+                )
+            };
+            if status == sys::CUresult::CUDA_SUCCESS {
+                Ok(value)
+            } else {
+                Err(format!("pool attribute {attr:?}: {status:?}"))
+            }
+        };
+        Ok(serde_json::json!({"free_bytes":free,"total_bytes":total,
+            "pool_reserved_bytes":read(sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT)?,
+            "pool_reserved_high_bytes":read(sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH)?,
+            "pool_used_bytes":read(sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT)?,
+            "pool_used_high_bytes":read(sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_HIGH)?,
+            "pool_release_threshold":read(sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD)?}))
+    }
+
     pub(crate) fn begin_decode_profile_for_test(&mut self) {
         self.decode_profile = Some([(0, Duration::ZERO); 3]);
     }

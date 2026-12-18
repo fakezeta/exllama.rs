@@ -2761,6 +2761,97 @@ mod tests {
         }
     }
 
+    /// Two independent runners, synchronized only at explicit memory snapshots.
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    #[ignore = "requires EXLLAMA_BASELINE_MODEL and MATCHED_MEMORY_OUTPUT; exclusive CUDA device"]
+    fn cuda_pair_concurrent_memory_probe() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let path = std::env::var("EXLLAMA_BASELINE_MODEL").expect("EXLLAMA_BASELINE_MODEL");
+        let output = std::env::var_os("MATCHED_MEMORY_OUTPUT").expect("MATCHED_MEMORY_OUTPUT");
+        assert_eq!(crate::compute::init("gpu", 4), crate::compute::Backend::Gpu);
+        let loaded = crate::model::load_with_kv(
+            &path,
+            1024,
+            4,
+            "f32",
+            crate::model::GpuWeightMode::Packed,
+            crate::kv_cache_quant::Mode::Fp16,
+            None,
+            false,
+            None,
+            crate::vision::Mode::Off,
+            None,
+            true,
+        )
+        .unwrap();
+        let any: Box<dyn std::any::Any + Send> = loaded.decoder;
+        let first = any
+            .downcast::<Qwen35>()
+            .unwrap_or_else(|_| panic!("expected Qwen3.5"));
+        let second = first.spawn();
+        let device = first.gpu.as_ref().unwrap().device_for_test();
+        let mut snapshots = Vec::new();
+        let mut last_ids = [Vec::new(), Vec::new()];
+        std::thread::scope(|scope| {
+            let (sender, receiver) = mpsc::channel();
+            let mut releases = Vec::new();
+            for (lane, mut model) in [*first, second].into_iter().enumerate() {
+                let sender = sender.clone();
+                let (resume, wait) = mpsc::channel();
+                releases.push(resume);
+                scope.spawn(move || {
+                    let prompt: Vec<u32> = if lane == 0 {
+                        [9419, 11, 1814, 0, 198, 64, 65, 66].repeat(4)
+                    } else {
+                        [9419, 11, 1814, 0, 198, 64, 65, 67].repeat(4)
+                    };
+                    let argmax = |x: &[f32]| {
+                        x.iter()
+                            .enumerate()
+                            .max_by(|a, b| a.1.total_cmp(b.1))
+                            .unwrap()
+                            .0 as u32
+                    };
+                    model.forward_device(&prompt, true).unwrap();
+                    let mut ids = Vec::new();
+                    ids.push(argmax(&model.gpu.as_ref().unwrap().read_logits().unwrap()));
+                    sender.send((lane, 0, ids.clone())).unwrap();
+                    wait.recv_timeout(Duration::from_secs(60)).unwrap();
+                    for i in 0..128 {
+                        model.forward_device(&[prompt[i % 8]], true).unwrap();
+                        ids.push(argmax(&model.gpu.as_ref().unwrap().read_logits().unwrap()));
+                        if [7, 15, 31, 63, 127].contains(&i) {
+                            sender.send((lane, i + 1, ids.clone())).unwrap();
+                            wait.recv_timeout(Duration::from_secs(60)).unwrap();
+                        }
+                    }
+                });
+            }
+            drop(sender);
+            for step in [0, 8, 16, 32, 64, 128] {
+                for _ in 0..2 {
+                    let (lane, got, ids) = receiver
+                        .recv_timeout(Duration::from_secs(60))
+                        .expect("runner failed or timed out");
+                    assert_eq!(step, got);
+                    last_ids[lane] = ids;
+                }
+                snapshots.push(serde_json::json!({"step":step,"result":crate::gpu::GpuRunner::device_memory_snapshot_for_test(&device)}));
+                for release in &releases {
+                    release.send(()).unwrap();
+                }
+            }
+        });
+        std::fs::write(
+            output,
+            serde_json::to_vec(&serde_json::json!({"ids":last_ids,"memory_snapshots":snapshots}))
+                .unwrap(),
+        )
+        .unwrap();
+    }
+
     #[cfg(feature = "gpu-cuda")]
     #[test]
     #[ignore = "requires EXLLAMA_BASELINE_MODEL and EXLLAMA_BASELINE_OUTPUT; exclusive CUDA device"]
@@ -2879,6 +2970,11 @@ mod tests {
                     && std::env::var("EXLLAMA_CUDA_GRAPH").as_deref() == Ok("0")),
             "profile requires untraced eager mode"
         );
+        let memory_profile = std::env::var("MATCHED_GPU_MEMORY_PROFILE").as_deref() == Ok("1");
+        let mut memory_snapshots = Vec::new();
+        if memory_profile {
+            memory_snapshots.push(serde_json::json!({"step":0,"result":model.gpu.as_ref().unwrap().memory_snapshot_for_test()}));
+        }
         let mut layer_trace = None;
         let mut stage_trace = None;
         let mut token = argmax(&logits);
@@ -2929,6 +3025,9 @@ mod tests {
                 stage_trace = Some(stages);
             }
             let logits = model.gpu.as_ref().unwrap().read_logits().unwrap();
+            if memory_profile && [7, 15, 31, 63].contains(&i) {
+                memory_snapshots.push(serde_json::json!({"step":i+1,"result":model.gpu.as_ref().unwrap().memory_snapshot_for_test()}));
+            }
             if event_profile && i >= 8 {
                 model
                     .gpu
@@ -2958,7 +3057,7 @@ mod tests {
         } else {
             None
         };
-        std::fs::write(output, serde_json::to_vec(&serde_json::json!({"prompt":prompt,"ids":ids,"prefill_s":prefill,"decode_s":elapsed,"decode_tokens":64,"step_seconds":step_seconds,"probe_index":probe_index,"probe_logits":probe_logits,"recurrent_dtype":recurrent,"layer_trace_index":trace_index,"layer_trace":layer_trace,"stage_trace":stage_trace,"stage_layer":stage_layer,"decode_profile":decode_profile,"decode_event_profile":decode_event_profile})).unwrap()).unwrap();
+        std::fs::write(output, serde_json::to_vec(&serde_json::json!({"prompt":prompt,"ids":ids,"prefill_s":prefill,"decode_s":elapsed,"decode_tokens":64,"step_seconds":step_seconds,"probe_index":probe_index,"probe_logits":probe_logits,"recurrent_dtype":recurrent,"layer_trace_index":trace_index,"layer_trace":layer_trace,"stage_trace":stage_trace,"stage_layer":stage_layer,"decode_profile":decode_profile,"decode_event_profile":decode_event_profile,"memory_snapshots":memory_snapshots})).unwrap()).unwrap();
         eprintln!(
             "MATCHED_DECODE elapsed={elapsed:.6} tok_per_s={:.3}",
             64.0 / elapsed
