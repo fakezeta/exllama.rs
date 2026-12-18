@@ -294,7 +294,10 @@ incompatible SSD state.
 
 **Goal:** close the measured decode and VRAM gap against pinned ExLlamaV3 while
 preserving the native Rust server, CPU-default build, original EXL3 weights,
-`Decoder` ownership boundary, and fail-closed fallback. The matched direct
+`Decoder` ownership boundary, and fail-closed fallback. **Recurrent-state
+policy:** FP16 remains the GPU default; FP32 is an explicit opt-in for
+precision diagnostics and test cases, not a proposed serving default. Keep
+`--recurrent-state-dtype fp32` available for those comparisons. The matched direct
 benchmark in G5 shows a gap, not its cause: do not assume the row-major GDN
 ring, graph capture granularity, or any single kernel is responsible. Work in
 small independently reversible imports and retain the current eager path as a
@@ -559,10 +562,10 @@ packed replay is not production-validated.
   `C:\\Users\\fakez\\exllama-ab\\causal2-*`, `causal-f32head-*`,
   `causal-f32-layer*`, and `causal-layer27-*`; summarize selected runs with
   `tests/qwen35_causal_summary.py`. Injections are test-only, require eager
-  Rust, identical prompt/state dtype, and do not validate production replay. This is a
-  useful isolated precision reference, not a full-FP64
-  dequantization or whole-model accuracy claim; output precision and selected
-  kernels differ, and no timing comparison was made.
+  Rust, identical prompt/state dtype, and do not validate production replay.
+  The projection reference is not a full-FP64 dequantization or whole-model
+  accuracy claim; output precision and selected kernels differ, and no timing
+  comparison was made.
   The opt-in oracle, CUDA test, CPU reference and analyzer are
   `tests/qwen35_upstream_projection.py`, `cuda_real_qkv_projection_matches_upstream`,
   `qwen35_real_qkv_f64_dot_reference`, and `tests/qwen35_compare_projection.py`.
@@ -572,9 +575,8 @@ packed replay is not production-validated.
   `matched-stages-27b`, and `matched-gdn-27b`; compare with
   `tests/qwen35_compare_layers.py` or `tests/qwen35_compare_gdn.py`. Enable
   the expanded upstream trace with `MATCHED_GDN_TRACE=1`, BC-GDN disabled,
-  `MATCHED_LAYER_TRACE_INDEX` and Rust eager mode. With FP32 recurrent state on both sides,
-  tracing with `MATCHED_LAYER_TRACE_INDEX` and Rust eager mode. With FP32 recurrent state on both sides,
-  a separate position-6 probe yields an upstream FP16-output tie at 14.390625
+  `MATCHED_LAYER_TRACE_INDEX` and Rust eager mode. With FP32 recurrent state on
+  both sides, a separate position-6 probe yields an upstream FP16-output tie at 14.390625
   for IDs 198 and 9419; Rust picks 198 by 0.000144, and its max/RMS difference
   from upstream is 0.04946/0.01020. The model-free CPU test
   `deltanet_storage_precision_against_f64_reference` compares a 128-step
