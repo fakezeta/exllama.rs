@@ -512,10 +512,24 @@ packed replay is not production-validated.
   evidence of general whole-model accuracy. Disabling upstream FP32 GEMV alone
   also permits its default INT8 GEMV and produced a much larger RMS error
   (0.00911 FP16); disabling **both** produced a shape-4 GEMM and RMS error
-  0.001286 FP16 / 0.000428 FP32. The upstream default dispatcher prefers its
-  FP32 GEMV on Blackwell for this 4-bpw shape, but return code 0 alone does not
-  prove kernel selection; confirm with trace/profiling before attributing the
-  difference. This is a useful isolated precision reference, not a full-FP64
+  0.001286 FP16 / 0.000428 FP32. PyTorch CUDA profiling now confirms that the
+  upstream default for this shape launches `exl3_gemv_fp32_kernel<4,false>`;
+  forcing `EXL3_FP32_GEMV=2` and disabling INT8 gave bit-identical FP16 and
+  FP32 outputs. The local packed path instead selects the vendored cooperative
+  `exl3_gemv_kernel` (see `exllama_gemv_with_cfg`): its FP16-output instance
+  explicitly stores the pre-output-Hadamard sum as FP16 and then applies a
+  half-input Hadamard, whereas its FP32 instance retains the sum in FP32.
+  The profiled upstream FP32 GEMV performs the output Hadamard on FP32 values
+  and rounds only at the final FP16 store. This identifies the extra
+  intermediate rounding responsible for the local output-dtype-path behavior;
+  different GEMV implementations also explain why the same-output-dtype
+  comparison cannot be reduced to final rounding. Local source SHA-256
+  `f20f24f846879d4706a49a3030288920f80f86d5f25fdb59c689091692af8893`;
+  pinned upstream FP32 GEMV source SHA-256
+  `69af015e7e6fb0e30d1659ac5f9464096e57c4238ae62781d932a661d1d55797`.
+  Profiling is opt-in via `MATCHED_PROFILE=1`. This isolates the projection
+  discrepancy, not the cause of the 27B end-to-end token divergence. This is a
+  useful isolated precision reference, not a full-FP64
   dequantization or whole-model accuracy claim; output precision and selected
   kernels differ, and no timing comparison was made.
   The opt-in oracle, CUDA test, CPU reference and analyzer are

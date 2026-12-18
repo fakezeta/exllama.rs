@@ -34,6 +34,12 @@ with ExitStack() as stack:
     shape = ext.exl3_gemm(x,tr,y,suh,temp,svh,0,cb=='mcg',cb=='mul1',0)
     shape_f32 = ext.exl3_gemm(x,tr,yf,suh,temp,svh,0,cb=='mcg',cb=='mul1',0)
     torch.cuda.synchronize()
+    if os.environ.get('MATCHED_PROFILE') == '1':
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]) as prof:
+            ext.exl3_gemm(x,tr,y,suh,temp,svh,0,cb=='mcg',cb=='mul1',0)
+            torch.cuda.synchronize()
+        for event in prof.key_averages():
+            print('PROFILE_KERNEL', event.key, flush=True)
     data = {'prefix':prefix,'input':x_cpu.float().tolist(), 'output':y.float().cpu().reshape(-1).tolist(),
             'output_f32':yf.cpu().reshape(-1).tolist(), 'trellis_shape':list(tr.shape),
             'codebook':cb,'kernel_shape':int(shape),'kernel_shape_f32':int(shape_f32),
