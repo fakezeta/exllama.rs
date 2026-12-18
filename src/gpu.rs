@@ -1426,7 +1426,7 @@ struct GpuDecodeEvents {
         candle_core::cuda_backend::cudarc::driver::CudaEvent,
         candle_core::cuda_backend::cudarc::driver::CudaEvent,
     )>,
-    totals: [(usize, f64); 3],
+    totals: [(usize, f64); 11],
 }
 
 #[cfg(all(test, feature = "gpu-cuda"))]
@@ -1434,7 +1434,7 @@ impl GpuRunner {
     pub(crate) fn begin_decode_event_profile_for_test(&mut self) {
         self.decode_event_profile = Some(GpuDecodeEvents {
             pending: Vec::new(),
-            totals: [(0, 0.0); 3],
+            totals: [(0, 0.0); 11],
         });
     }
 
@@ -1495,11 +1495,23 @@ impl GpuRunner {
             "decode event profile was not drained"
         );
         Some(
-            ["gdn", "attention", "mlp"]
-                .into_iter()
-                .zip(stats.totals)
-                .map(|(name, (count, ms))| (name, count, ms))
-                .collect(),
+            [
+                "gdn",
+                "attention",
+                "mlp",
+                "gdn_projections",
+                "gdn_core",
+                "gdn_output_projection",
+                "attention_projections",
+                "attention_core",
+                "attention_output_projection",
+                "mlp_gate_up",
+                "mlp_down",
+            ]
+            .into_iter()
+            .zip(stats.totals)
+            .map(|(name, (count, ms))| (name, count, ms))
+            .collect(),
         )
     }
 
@@ -3307,13 +3319,25 @@ impl GpuRunner {
     ) -> Result<Tensor, String> {
         let w = &self.weights;
         let xn = w.rms_norm_with(x, &w.norm1(&format!("{}.input_layernorm.weight", layer))?)?;
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        let event = self.decode_event_start_for_test()?;
         let qp = w.linear(&format!("{}.self_attn.q_proj", layer), &xn)?;
         let kp = w.linear(&format!("{}.self_attn.k_proj", layer), &xn)?;
         let vp = w.linear(&format!("{}.self_attn.v_proj", layer), &xn)?;
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        self.decode_event_end_for_test(6, event)?;
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        let event = self.decode_event_start_for_test()?;
         let attn = self.full_attention_row(layer, idx, [&qp, &kp, &vp], rope)?;
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        self.decode_event_end_for_test(7, event)?;
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        let event = self.decode_event_start_for_test()?;
         let y = self
             .weights
             .linear(&format!("{}.self_attn.o_proj", layer), &attn)?;
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        self.decode_event_end_for_test(8, event)?;
         if y.dim(0).ce()? != self.weights.cfg.hidden_size {
             return Err(format!("layer {}: unexpected o_proj shape", layer));
         }
@@ -3460,6 +3484,8 @@ impl GpuRunner {
             x,
             &w.norm1(&format!("layers.{}.input_layernorm.weight", layer))?,
         )?;
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        let event = self.decode_event_start_for_test()?;
         let qkv = w.linear(&format!("layers.{}.linear_attn.in_proj_qkv", layer), &xn)?;
         #[cfg(all(test, feature = "gpu-cuda"))]
         if layer == 0 {
@@ -3470,15 +3496,25 @@ impl GpuRunner {
         let b = w.linear(&format!("layers.{}.linear_attn.in_proj_b", layer), &xn)?;
         let a = w.linear(&format!("layers.{}.linear_attn.in_proj_a", layer), &xn)?;
         #[cfg(all(test, feature = "gpu-cuda"))]
+        self.decode_event_end_for_test(3, event)?;
+        #[cfg(all(test, feature = "gpu-cuda"))]
         if layer == 0 {
             trace_first_row(&mut self.layer_trace, "layer 0 z projection", &z)?;
             trace_first_row(&mut self.layer_trace, "layer 0 b projection", &b)?;
             trace_first_row(&mut self.layer_trace, "layer 0 a projection", &a)?;
         }
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        let event = self.decode_event_start_for_test()?;
         let o_norm = self.linear_attention_row(layer, [&qkv, &z, &b, &a])?;
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        self.decode_event_end_for_test(4, event)?;
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        let event = self.decode_event_start_for_test()?;
         let y = self
             .weights
             .linear(&format!("layers.{}.linear_attn.out_proj", layer), &o_norm)?;
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        self.decode_event_end_for_test(5, event)?;
         if y.dim(0).ce()? != self.weights.cfg.hidden_size {
             return Err(format!("layer {}: unexpected out_proj shape", layer));
         }
@@ -4292,10 +4328,18 @@ impl GpuRunner {
             if i == 0 {
                 trace_first_row(&mut self.layer_trace, "layer 0 mlp input", &xn)?;
             }
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            let event = self.decode_event_start_for_test()?;
             let gate = w.linear(&format!("layers.{}.mlp.gate_proj", i), &xn)?;
             let up = w.linear(&format!("layers.{}.mlp.up_proj", i), &xn)?;
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            self.decode_event_end_for_test(9, event)?;
             let act = gate.silu().ce()?.mul(&up).ce()?;
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            let event = self.decode_event_start_for_test()?;
             let mlp = w.linear(&format!("layers.{}.mlp.down_proj", i), &act)?;
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            self.decode_event_end_for_test(10, event)?;
             #[cfg(all(test, feature = "gpu-cuda"))]
             if i == 0 {
                 trace_first_row(&mut self.layer_trace, "layer 0 mlp output", &mlp)?;

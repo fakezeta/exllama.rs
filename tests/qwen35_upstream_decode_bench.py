@@ -40,9 +40,10 @@ if os.environ.get('MATCHED_UPSTREAM_LOGITS_F32') == '1':
 prompt = [9419, 11, 1814, 0, 198, 64, 65, 66] * 4
 profile = os.environ.get('MATCHED_DECODE_PROFILE') == '1'
 event_profile = os.environ.get('MATCHED_GPU_EVENT_PROFILE') == '1'
-if profile and event_profile:
+kernel_trace = os.environ.get('MATCHED_KERNEL_TRACE') == '1'
+if sum((profile, event_profile, kernel_trace)) > 1:
     raise ValueError('choose one profiler')
-if (profile or event_profile) and (os.environ.get('MATCHED_LAYER_TRACE_INDEX') or os.environ.get('MATCHED_INJECT_MODE')):
+if (profile or event_profile or kernel_trace) and (os.environ.get('MATCHED_LAYER_TRACE_INDEX') or os.environ.get('MATCHED_INJECT_MODE')):
     raise ValueError('profile cannot be combined with tracing or injection')
 profile_active = [False]
 profile_stats = {'gdn':[0,0.0], 'attention':[0,0.0], 'mlp':[0,0.0]}
@@ -323,7 +324,12 @@ with torch.inference_mode():
     start = time.perf_counter()
     ids=[]
     step_seconds=[]
+    kernel_profiler = None
+    kernel_summary = None
     for i in range(64):
+        if kernel_trace and i == 8:
+            kernel_profiler = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA])
+            kernel_profiler.start()
         if (profile or event_profile) and i == 8:
             profile_active[0] = True
         step_start = time.perf_counter()
@@ -340,6 +346,15 @@ with torch.inference_mode():
                 event_stats[phase][1] += begin.elapsed_time(end)
             pending_events.clear()
         step_seconds.append(time.perf_counter() - step_start)
+        if kernel_trace and i == 15:
+            kernel_profiler.stop()
+            summary = {}
+            for event in kernel_profiler.events():
+                if str(event.device_type).endswith('CUDA'):
+                    row = summary.setdefault(event.name, [0, 0.0])
+                    row[0] += 1
+                    row[1] += event.time_range.elapsed_us()
+            kernel_summary = sorted(((name,count,us) for name,(count,us) in summary.items()), key=lambda x:x[2], reverse=True)
     elapsed = time.perf_counter() - start
 for component in profile_patched:
     del component.forward
@@ -347,5 +362,5 @@ if states:
     for state in states:
         state.free()
 with open(out,'w') as f:
-    json.dump({'prompt':prompt,'ids':ids,'prefill_s':prefill_s,'decode_s':elapsed,'decode_tokens':64,'step_seconds':step_seconds,'probe_index':probe_index,'probe_logits':probe_logits,'upstream_logits_dtypes':sorted(observed_dtypes),'recurrent_dtype':recurrent_dtype,'layer_trace_index':trace_index,'layer_trace':layer_trace if trace_index is not None else None,'stage_trace':stage_trace if trace_index is not None else None,'injection_mode':inject_mode,'injection_layer':inject_layer if inject_mode else None,'decode_profile':profile_stats if profile else None,'decode_event_profile':event_stats if event_profile else None}, f)
+    json.dump({'prompt':prompt,'ids':ids,'prefill_s':prefill_s,'decode_s':elapsed,'decode_tokens':64,'step_seconds':step_seconds,'probe_index':probe_index,'probe_logits':probe_logits,'upstream_logits_dtypes':sorted(observed_dtypes),'recurrent_dtype':recurrent_dtype,'layer_trace_index':trace_index,'layer_trace':layer_trace if trace_index is not None else None,'stage_trace':stage_trace if trace_index is not None else None,'injection_mode':inject_mode,'injection_layer':inject_layer if inject_mode else None,'decode_profile':profile_stats if profile else None,'decode_event_profile':event_stats if event_profile else None,'kernel_summary_us':kernel_summary}, f)
 print(f'MATCHED_DECODE elapsed={elapsed:.6f} tok_per_s={64/elapsed:.3f}',flush=True)

@@ -18,6 +18,8 @@ for model in ('2B', '27B'):
     for mode in ('upstream', 'rust-eager'):
         for repeat in range(2):
             name = f'{model}-{mode}-{repeat}.json'
+            if not (profiled / name).exists() and not (control / name).exists():
+                continue
             a, b = [json.loads((root / name).read_text()) for root in (profiled, control)]
             if a['prompt'] != b['prompt'] or a['probe_index'] != b['probe_index'] or len(a['probe_logits']) != len(b['probe_logits']):
                 raise ValueError(f'{name}: incompatible fixture')

@@ -425,6 +425,36 @@ known-good fallback until each replacement passes its gates.
   Artifacts: host `decode-event-with-norms` and `decode-event-control`, analyzer
   `tests/qwen35_event_profile_summary.py`; Rust test binary SHA-256
   `d3f640c307532c8b4d81c99e338ce5e486fda94fddf002335ac8aeaf45e06d3f`.
+
+  **Initial kernel/substage follow-up:** upstream CUDA activity was captured
+  for eight matched decode steps with PyTorch profiler (`MATCHED_KERNEL_TRACE=1`).
+  On 27B, name-classified projection kernels accounted for 33.52 ms/token of
+  summed kernel activity; separately named attention, GDN recurrence and GDN
+  convolution kernels accounted for 0.092, 0.286 and 0.024 ms/token. This is
+  **not** an exclusive component cost: upstream fuses operations, including
+  convolution, into projection kernels, and activity durations may overlap.
+  The traced eight-step wall time was 37.21 vs 36.42 ms/token control. The
+  profiled 2B/27B IDs and position-6 full logits matched controls exactly.
+  One run each; trace `upstream-kernel-profile`, analyzer
+  `tests/qwen35_kernel_profile_summary.py`.
+
+  Nested Rust stream events separately measured projection spans inside the
+  existing component spans; these numbers overlap and must not be added to
+  their parent spans. Across two 27B runs, GDN input projections were
+  7.74–7.75 ms/token, GDN core 4.05–4.07, GDN output projection 3.05–3.10;
+  attention projections/core/output were 2.37/2.52–2.59/1.12–1.14; MLP
+  gate+up/down projections were 17.21–17.22/9.15–9.16. Event spans may
+  include device idle time while the host submits work and are not directly
+  comparable to upstream's summed kernel activity. Nested event overhead was
+  2.5–3.1% wall time on 27B and 13.7–14.4% on 2B relative to controls. All
+  IDs and position-6 full logits matched the respective controls in those runs.
+  Artifacts `rust-nested-event-profile` and `rust-nested-event-control`,
+  analyzer `tests/qwen35_event_profile_summary.py`; test binary SHA-256
+  `f63834dcf027ca144cd00a1c3999bf227ec61be70196aaa43cf968667f64b1b4`.
+  The data prioritizes projection/fusion and GDN work for further shape-level
+  attribution; it does not rule out attention or justify default promotion.
+  Next trace Rust kernels and match projection shapes, launch counts and graph
+  boundaries; retain opt-in status and measure allocation lifetimes.
 - **Promotion decision:** require reproducible supported-shape numerical and
   state-isolation tests; characterized drift and repeatability across workloads;
   graph capture/recapture or an explicit acceptable fallback policy; and
