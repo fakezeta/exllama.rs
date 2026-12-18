@@ -371,6 +371,49 @@ known-good fallback until each replacement passes its gates.
   runtime's actual per-device/per-stream workspace and output ownership, graph
   and non-graph behavior, sizing/growth, zeroing and teardown; record source
   and artifact provenance before designing the Rust adapter.
+
+  **Initial pinned-source audit** (`01194eba7a506a160ec9e05c8e172f2361a0b519`):
+  `modules/quant/exl3.py` creates the one-row input-Hadamard scratch via
+  `g_tensor_cache.get(device, (1, in_features), dtype)`, shared by cache key;
+  its ordinary `forward` calls `BC_LinearEXL3::run_alloc`. In
+  `exllamav3_ext/libtorch/linear.cpp`, `run_alloc` creates a fresh output via
+  `at::empty`, while the lower-level `run_gr` accepts caller-owned output and
+  uses that cached scratch for one row (multirow allocates `empty_like` scratch).
+  Thus upstream **does not universally reuse final projection outputs**.
+  `modules/mlp.py` constructs a fused `BC_GatedMLP` with cached intermediate
+  gate/up, activation and input-scratch tensors and allocates its returned
+  result; `libtorch/mlp.cpp` passes those intermediates to kernels and may
+  graph/replay the operation. These caches are keyed by device, shape, dtype and
+  tag in `util/tensor.py`, not by stream or request. `get_scratch` retains
+  power-of-two buckets for up to 32 rows, but its documented contract excludes
+  graph-captured buffers; `drop_all` clears the cache, whereas individual drops
+  and several unload calls are commented out.
+
+  The FP32 GEMV implementation (`quant/exl3_gemv_fp32.cu`) separately holds a
+  lazily allocated, zero-initialized **16 MiB per-device static workspace**
+  (`WORKSPACE_SIZE` in `exl3_devctx.cuh`), with 8192 counter words and partials
+  after them. Successful split kernels reset their counters themselves. The
+  same source passes this workspace to launches on the supplied stream and
+  contains no per-stream or per-request workspace partitioning/locking; this
+  audit alone does not establish safety for overlapping streams, graph
+  instances, failed launches, or model teardown. Do not copy that global
+  sharing into Rust without proving stronger ownership. Rust's current imported
+  split path instead allocates and zeros a per-launch buffer, while its ordinary
+  projection outputs are independently owned tensors. In particular, Q/K/V,
+  GDN QKV/Z/B/A and MLP gate/up results can coexist; a single reusable output
+  slot would overwrite live inputs.
+
+  **Output-allocation diagnostic:** on 27B, two fresh upstream processes each
+  alternated five 32-launch CUDA-event samples for each of the four fixed
+  weights used above, with either a reused output or `torch.empty_like` per
+  call and the same retained input scratch. Outputs were bit-identical between
+  variants. Per-shape medians differed by about 0.1–1.0 µs (for QKV,
+  68.90–68.90 µs reused vs 69.12–69.34 allocated). This is only a hot-cache,
+  direct-extension microbenchmark, not a serving or cross-framework matched
+  allocator test; it does not explain the much larger Rust/upstream event-span
+  difference or rule out allocation cost in Rust. Artifacts:
+  `qwen4-oracle/shape-upstream-alloc-{0,1}.json`; driver
+  `tests/qwen35_projection_shapes.py`.
   - Map every Rust consumer and last use of projection output, including
     concurrent lanes/requests, asynchronous launches, graph capture/replay,
     snapshots, cancellation, fallback and error paths. Design scoped leases or

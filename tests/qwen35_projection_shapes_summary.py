@@ -3,7 +3,8 @@
 
 Usage: python qwen35_projection_shapes_summary.py UPSTREAM_JSON RUST_JSON...
 One weight per shape; fixed repeated weights can benefit from cache residency.
-Upstream reuses output/scratch, Rust allocates; event spans are not kernel-only
+Upstream records reused and (when present) newly allocated outputs, but reuses
+scratch; Rust allocates output and split scratch. Event spans are not kernel-only
 and the two implementations do not have matched workspace lifetimes.
 """
 import json
@@ -28,7 +29,8 @@ for file in sys.argv[2:]:
         ia=max(range(len(row['output'])),key=row['output'].__getitem__)
         ib=max(range(len(upstream['output'])),key=upstream['output'].__getitem__)
         print(row['name'],f'{row["k"]}x{row["n"]}',f'words={row["words"]}',
-              f'upstream_us={statistics.median(upstream["timings_us"]):.3f}',
+              f'upstream_reuse_us={statistics.median(upstream["timings_us"]):.3f}',
+              f'upstream_alloc_us={statistics.median(upstream["allocated_timings_us"]):.3f}' if 'allocated_timings_us' in upstream else 'upstream_alloc_us=unmeasured',
               f'rust_us={statistics.median(row["timings_us"]):.3f}',
               f'max={max(map(abs,d)):.7g}',f'rms={math.sqrt(sum(x*x for x in d)/len(d)):.7g}',
               'argmax_equal',ia==ib, 'baseline_output_equal',row['output']==baseline[row['name']]['output'],
