@@ -2561,6 +2561,11 @@ mod tests {
         let path = std::env::var("EXLLAMA_BASELINE_MODEL").expect("EXLLAMA_BASELINE_MODEL");
         let output = std::env::var("EXLLAMA_BASELINE_OUTPUT").expect("EXLLAMA_BASELINE_OUTPUT");
         assert_eq!(crate::compute::init("gpu", 4), crate::compute::Backend::Gpu);
+        let recurrent = std::env::var("MATCHED_RECURRENT_DTYPE").unwrap_or_else(|_| "f16".into());
+        assert!(
+            matches!(recurrent.as_str(), "f16" | "f32"),
+            "invalid MATCHED_RECURRENT_DTYPE"
+        );
         let loaded = crate::model::load_with_kv(
             &path,
             1024,
@@ -2573,7 +2578,7 @@ mod tests {
             None,
             crate::vision::Mode::Off,
             None,
-            true,
+            recurrent == "f16",
         )
         .unwrap();
         let any: Box<dyn std::any::Any + Send> = loaded.decoder;
@@ -2592,6 +2597,16 @@ mod tests {
         model.forward_device(&prompt, true).unwrap();
         let logits = model.gpu.as_ref().unwrap().read_logits().unwrap();
         let prefill = prefill_start.elapsed().as_secs_f64();
+        let probe_index: Option<usize> = std::env::var("MATCHED_LOGITS_INDEX").ok().map(|value| {
+            value
+                .parse()
+                .expect("MATCHED_LOGITS_INDEX must be an integer")
+        });
+        let mut probe_logits = if probe_index == Some(0) {
+            Some(logits.clone())
+        } else {
+            None
+        };
         let mut token = argmax(&logits);
         let mut ids = Vec::new();
         let mut step_seconds = Vec::new();
@@ -2601,11 +2616,14 @@ mod tests {
             ids.push(token);
             model.forward_device(&[prompt[i % 8]], true).unwrap();
             let logits = model.gpu.as_ref().unwrap().read_logits().unwrap();
+            if probe_index == Some(i + 1) {
+                probe_logits = Some(logits.clone());
+            }
             token = argmax(&logits);
             step_seconds.push(step_start.elapsed().as_secs_f64());
         }
         let elapsed = start.elapsed().as_secs_f64();
-        std::fs::write(output, serde_json::to_vec(&serde_json::json!({"prompt":prompt,"ids":ids,"prefill_s":prefill,"decode_s":elapsed,"decode_tokens":64,"step_seconds":step_seconds})).unwrap()).unwrap();
+        std::fs::write(output, serde_json::to_vec(&serde_json::json!({"prompt":prompt,"ids":ids,"prefill_s":prefill,"decode_s":elapsed,"decode_tokens":64,"step_seconds":step_seconds,"probe_index":probe_index,"probe_logits":probe_logits,"recurrent_dtype":recurrent})).unwrap()).unwrap();
         eprintln!(
             "MATCHED_DECODE elapsed={elapsed:.6} tok_per_s={:.3}",
             64.0 / elapsed

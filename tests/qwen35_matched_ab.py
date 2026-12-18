@@ -31,9 +31,16 @@ base['EXL3_BC_ATTN_TRACE'] = '1'
 base['EXLLAMA_BATCHED_PREFILL'] = '1'
 base['EXLLAMA_PACKED_FP16_ACTIVATIONS'] = '0'
 models = {'2B': base['G5A_MODEL_2B'], '27B': base['G5A_MODEL_27B']}
+selected_models = set(base.get('MATCHED_MODELS', '2B,27B').split(','))
+modes = base.get('MATCHED_MODES', 'upstream,upstream-no-bc,rust-eager,rust-graph').split(',')
+repeats = int(base.get('MATCHED_REPEATS', '2'))
+if selected_models - models.keys() or set(modes) - {'upstream', 'upstream-no-bc', 'rust-eager', 'rust-graph'} or repeats < 1:
+    raise SystemExit('invalid MATCHED_MODELS, MATCHED_MODES, or MATCHED_REPEATS')
 for label, model in models.items():
-    for mode in ('upstream', 'upstream-no-bc', 'rust-eager', 'rust-graph'):
-        for repeat in range(2):
+    if label not in selected_models:
+        continue
+    for mode in modes:
+        for repeat in range(repeats):
             name=f'{label}-{mode}-{repeat}'
             env=dict(base)
             result=(out/(name+'.json')).resolve()

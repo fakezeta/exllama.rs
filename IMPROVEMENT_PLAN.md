@@ -458,9 +458,25 @@ packed replay is not production-validated.
   measures direct decoder plus full-logit transfers, not serving throughput;
   output parity was exact for all 64 2B argmax predictions but the 27B default
   upstream differed at one of 64 positions (index 6: upstream ID 9419, all
-  other legs ID 198). Inputs remain identical after that difference. These
-  results motivate importing upstream component kernels/graph strategy, but do
-  not prove which individual divergence causes the remaining gap. Harness:
+  other legs ID 198). Inputs remain identical after that difference. A
+  full-vocabulary position-6 probe (248,320 logits) found upstream default
+  top IDs 9419/198 at 14.390625/14.3828125 (margin 0.0078125); upstream
+  BC-off ties those IDs at 14.359375 and selects 198; Rust eager and graph
+  match each other exactly and put 198/9419 at 14.409692/14.399131 (margin
+  0.010561). Against upstream default, BC-off max/RMS absolute logit error
+  is 0.19336/0.02720 and Rust is 0.34273/0.04903. Upstream returns FP16
+  logits cast to FP32 for the probe, while Rust returns FP32 logits; thus
+  this bounds a near-tie but does not attribute the first diverging layer or
+  isolate output-rounding effects. With FP32 recurrent state on both sides,
+  a separate position-6 probe yields an upstream FP16-output tie at 14.390625
+  for IDs 198 and 9419; Rust picks 198 by 0.000144, and its max/RMS difference
+  from upstream is 0.04946/0.01020. This single case implicates a precision-
+  sensitive path but does not prove which operation causes the difference.
+  Full probe artifacts are under host `C:\\Users\\fakez\\exllama-ab\\matched-logits-27b`
+  and `matched-logits-27b-f32`, summarized by `tests/qwen35_compare_probes.py`;
+  `MATCHED_LOGITS_INDEX` and `MATCHED_RECURRENT_DTYPE` select probe and storage.
+  These results motivate importing upstream component kernels/graph strategy,
+  but do not prove which individual divergence causes the remaining gap. Harness:
   `tests/qwen35_matched_ab.py`, `tests/qwen35_upstream_decode_bench.py`, and
   ignored `cuda_matched_decode_benchmark`. Artifacts and logs:
   `C:\\Users\\fakez\\exllama-ab\\matched-upstream-timing`; Rust test binary
