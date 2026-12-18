@@ -78,12 +78,15 @@ for the historical checklist, see the [archive](docs/archive/todo.md).
 **Execution order:** The G5a compact correctness gate and the model-owned
 runtime boundary have landed; graphs remain opt-in. The matched upstream
 benchmark below now makes **upstream-aligned Qwen3.5 decode the next performance
-priority**, alongside the approved Qwen4 correctness pilot. Execute the staged
-import and attribution plan below before optimizing the current whole-forward
-graph further. G5b batch-scale work and G5c quantized-KV/MTP work remain open;
-the FP16 paged-attention portion of G5c is an explicit candidate in the staged
-comparison, not a prerequisite to the first attribution step. Do not treat
-this ordering as evidence that any particular divergence caused the gap.
+priority**, alongside the approved Qwen4 correctness pilot. The first FP32
+GEMV import is staged; its split experiments show model-dependent performance
+and 27B output variation. Keep it experimental and pursue **GEMV repeatability
+and launch attribution alongside attention/graph profiling**, rather than
+finishing the entire GEMV port before investigating other bottlenecks. Defer
+optimizing the current whole-forward graph until that attribution is available.
+G5b batch-scale work and G5c quantized-KV/MTP work remain open; the FP16
+paged-attention portion of G5c is an explicit candidate in the comparison. Do
+not treat this ordering as evidence that any one divergence caused the gap.
 
 ### Upstream-aligned architecture and import roadmap
 
@@ -310,6 +313,51 @@ ring, graph capture granularity, or any single kernel is responsible. Work in
 small independently reversible imports and retain the current eager path as a
 known-good fallback until each replacement passes its gates.
 
+**Current execution tranche (updated after the split A/B):**
+
+- **No default promotion yet.** The opt-in 4-bpw/mul1 import with explicit
+  splits showed short-run 27B gains at splits 4/8 but a 2B regression, plus
+  27B greedy drift and split-4 run-to-run variation. These are limited,
+  single-lane measurements, not a universal shape policy or a default decision.
+  Keep `EXLLAMA_UPSTREAM_FP32_GEMV=1` opt-in, its current graph fallback, and
+  the existing eager kernel. Keep FP16 recurrent state as the GPU default.
+- **First establish repeatability and explain drift.** Repeat identical fixed
+  inputs and greedy requests across fresh processes and within a process for
+  baseline and splits 1/2/4/8, alternating order on both 2B and 27B. Compare
+  complete logits, maximum/RMS differences, top-token margins and IDs at the
+  first divergence; quantify baseline variation as well as import variation.
+  Stress counter initialization, stream-ordered workspace retirement, slot/
+  tensor independence and repeated concurrent requests with synthetic and real
+  CUDA fixtures; investigate whether split-4 variation is caused by the new
+  split kernel/workspace, pre-existing nondeterminism, sampling or a near tie.
+  Do not characterize a numerically different result as wrong without an
+  independent reference. Record any diagnostic instrumentation's effects.
+- **Then test upstream-style shape selection and workspace reuse.** Profile
+  the pinned upstream occupancy/shape and k-split selection on supported
+  devices, including actual dispatch, shared memory, workspace lifetime and
+  fallback. Prototype an opt-in guarded policy and safely owned reusable
+  workspace; prove no counter leaks, stale partials, cross-stream/instance
+  aliasing or unsafe reclamation before benchmarking. Compare against both
+  explicit splits and the current baseline with matched throughput, latency,
+  output parity and peak/transient VRAM. Keep unsupported devices, shapes and
+  memory conditions on the existing path. Do not silently make a fixed split
+  or the current experimental kernel the default.
+- **Profile attention and graph costs without waiting for GEMV completion.**
+  Attribute matched upstream vs Rust attention/KV, GDN, projection and
+  sampling/transfer time, plus graph capture/replay and allocation costs on
+  2B/27B, short and long contexts. Verify dispatch and state/layout differences
+  before selecting the next upstream component import. This is diagnostic work
+  independent of GEMV implementation; do not assume either component explains
+  the entire end-to-end gap. Prototype graph or attention replacements only
+  after their own parity, lifetime and real-CUDA gates.
+- **Promotion decision:** require reproducible supported-shape numerical and
+  state-isolation tests; characterized drift and repeatability across workloads;
+  graph capture/recapture or an explicit acceptable fallback policy; and
+  repeated matched 2B/27B short/long serving A/Bs for throughput, latency and
+  peak VRAM. Present per-shape results and the remaining regressions to the
+  owner. Possible outcomes are retain opt-in, enable only demonstrably eligible
+  shapes, or make it default; a single fast 27B split is not sufficient.
+
 1. **Make the comparison diagnostic and reproducible.**
    - Pin source revisions, toolchain, generated artifacts, checkpoint/config/
      tokenizer hashes and device/driver; retain the current reference and
@@ -380,7 +428,9 @@ known-good fallback until each replacement passes its gates.
      correctness and measured tradeoffs justify them; document precision drift
      and unsupported shapes. Do not infer a production win from a smoke test.
 
-4. **Align graph granularity and memory management after attribution.** Map
+4. **Align graph granularity and memory management after attribution.** Begin
+   the attention/graph profiling in the current tranche while GEMV remains
+   experimental; only then select and implement a graph strategy. Map
    upstream's captured component/block graphs, preallocated workspaces,
    stable addresses, update parameters, cache keys and invalidation/recapture
    rules onto the Rust runtime. Prototype component-level replay with no
