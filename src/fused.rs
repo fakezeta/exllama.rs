@@ -5098,7 +5098,7 @@ fn cuda_upstream_fp32_gemv4_matches_host_and_validates_geometry() {
     for input in [&xt, &half_input] {
         for split in [1, 2, 3, 7, 8] {
             let (g, u) = crate::gpu::upstream_fp32_gemv_pair::pair(
-                input, &wt, &wt2, &sf, &sf2, &vf, &vf2, layout, split,
+                input, &wt, &wt2, &sf, &sf2, &vf, &vf2, layout, layout, 2, 2, split,
             )
             .unwrap()
             .unwrap();
@@ -5130,9 +5130,35 @@ fn cuda_upstream_fp32_gemv4_matches_host_and_validates_geometry() {
         }
     }
     let pair = |t1: &Tensor, layout: PackedLayout, split| {
-        crate::gpu::upstream_fp32_gemv_pair::pair(&xt, &wt, t1, &sf, &sf2, &vf, &vf2, layout, split)
-            .unwrap()
+        crate::gpu::upstream_fp32_gemv_pair::pair(
+            &xt, &wt, t1, &sf, &sf2, &vf, &vf2, layout, layout, 2, 2, split,
+        )
+        .unwrap()
     };
+    assert!(crate::gpu::upstream_fp32_gemv_pair::pair(
+        &xt, &wt, &wt2, &sf, &sf2, &vf, &vf2, layout, layout, 2, 1, 4
+    )
+    .unwrap()
+    .is_none());
+    assert!(crate::gpu::upstream_fp32_gemv_pair::pair(
+        &xt,
+        &wt,
+        &wt2,
+        &sf,
+        &sf2,
+        &vf,
+        &vf2,
+        layout,
+        PackedLayout {
+            words_per_tile: 56,
+            ..layout
+        },
+        2,
+        2,
+        4
+    )
+    .unwrap()
+    .is_none());
     assert!(pair(&wt2, layout, 0).is_none());
     assert!(pair(&wt2, PackedLayout { n: 255, ..layout }, 4).is_none());
     assert!(pair(
@@ -5169,6 +5195,107 @@ fn cuda_upstream_fp32_gemv4_matches_host_and_validates_geometry() {
         .narrow(0, layout.k, layout.k)
         .unwrap();
     assert!(run(&offset, layout, 2).is_none());
+}
+
+/// Long alternating shapes/splits retain independent outputs and scratch.
+#[cfg(all(test, feature = "gpu-cuda"))]
+#[test]
+fn cuda_upstream_fp32_gemv4_pair_mixed_shape_long_run() {
+    struct Case {
+        layout: PackedLayout,
+        split: usize,
+        x: Tensor,
+        t0: Tensor,
+        t1: Tensor,
+        su: Tensor,
+        sv: Tensor,
+        sv2: Tensor,
+        reference: (Vec<f32>, Vec<f32>),
+    }
+    let dev = candle_core::Device::new_cuda(0).expect("CUDA device required");
+    let mut cases = Vec::new();
+    for (k, n) in [(128, 128), (256, 512), (512, 256), (1024, 512)] {
+        let layout = PackedLayout {
+            k,
+            n,
+            tiles_k: k / 16,
+            tiles_n: n / 16,
+            words_per_tile: 64,
+            k_bits_int: 4,
+            k_half: false,
+        };
+        let mut seed = (k * 17 + n) as u64;
+        let words: Vec<u32> = (0..layout.tiles_k * layout.tiles_n * 32)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u32
+            })
+            .collect();
+        let words2: Vec<u32> = words.iter().map(|w| w.rotate_left(9)).collect();
+        let t0 = Tensor::from_vec(words, layout.tiles_k * layout.tiles_n * 32, &dev).unwrap();
+        let t1 = Tensor::from_vec(words2, layout.tiles_k * layout.tiles_n * 32, &dev).unwrap();
+        let su = Tensor::ones(k, DType::F16, &dev).unwrap();
+        let sv = Tensor::ones(n, DType::F16, &dev).unwrap();
+        let sv2 = sv.neg().unwrap();
+        for dtype in [DType::F16, DType::F32] {
+            let x: Vec<f32> = (0..k)
+                .map(|i| (((i * 11 + k) % 31) as f32 - 15.0) / 32.0)
+                .collect();
+            let x = Tensor::from_vec(x, k, &dev)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap();
+            for split in [1, 3, 16] {
+                let single = |t: &Tensor, s: &Tensor| {
+                    crate::gpu::upstream_fp32_gemv::try_gemv_split(t, &x, &su, s, layout, 2, split)
+                        .unwrap()
+                        .unwrap()
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap()
+                };
+                let reference = (single(&t0, &sv), single(&t1, &sv2));
+                cases.push(Case {
+                    layout,
+                    split,
+                    x: x.clone(),
+                    t0: t0.clone(),
+                    t1: t1.clone(),
+                    su: su.clone(),
+                    sv: sv.clone(),
+                    sv2: sv2.clone(),
+                    reference,
+                });
+            }
+        }
+    }
+    let mut pending = Vec::new();
+    for i in 0..1024 {
+        let index = (i * 17) % cases.len();
+        let c = &cases[index];
+        let result = crate::gpu::upstream_fp32_gemv_pair::pair(
+            &c.x, &c.t0, &c.t1, &c.su, &c.su, &c.sv, &c.sv2, c.layout, c.layout, 2, 2, c.split,
+        )
+        .unwrap()
+        .unwrap();
+        pending.push((index, result));
+    }
+    for (index, (a, b)) in pending {
+        let values = |x: Tensor| x.to_dtype(DType::F32).unwrap().to_vec1::<f32>().unwrap();
+        assert_eq!(
+            values(a),
+            cases[index].reference.0,
+            "first projection case {index}"
+        );
+        assert_eq!(
+            values(b),
+            cases[index].reference.1,
+            "second projection case {index}"
+        );
+    }
 }
 
 /// Paired launches own independent workspaces even across concurrent streams.
@@ -5241,7 +5368,7 @@ fn cuda_upstream_fp32_gemv4_pair_concurrent_streams() {
                 let split = splits[i % 4];
                 pending.push(
                     crate::gpu::upstream_fp32_gemv_pair::pair(
-                        &xt, &t0, &t1, &su, &su, &sv, &sv2, layout, split,
+                        &xt, &t0, &t1, &su, &su, &sv, &sv2, layout, layout, 2, 2, split,
                     )
                     .unwrap()
                     .unwrap(),

@@ -17,12 +17,34 @@ pub(crate) fn pair(
     sv0: &Tensor,
     sv1: &Tensor,
     layout: PackedLayout,
+    layout1: PackedLayout,
+    codebook0: usize,
+    codebook1: usize,
     split: usize,
 ) -> Result<Option<(Tensor, Tensor)>> {
     let Device::Cuda(dev) = input.device() else {
         return Ok(None);
     };
-    if !(1..=16).contains(&split)
+    if codebook0 != 2
+        || codebook1 != 2
+        || (
+            layout.k,
+            layout.n,
+            layout.tiles_k,
+            layout.tiles_n,
+            layout.words_per_tile,
+            layout.k_bits_int,
+            layout.k_half,
+        ) != (
+            layout1.k,
+            layout1.n,
+            layout1.tiles_k,
+            layout1.tiles_n,
+            layout1.words_per_tile,
+            layout1.k_bits_int,
+            layout1.k_half,
+        )
+        || !(1..=16).contains(&split)
         || layout.k_half
         || layout.k_bits_int != 4
         || layout.words_per_tile != 64

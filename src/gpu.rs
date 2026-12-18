@@ -8215,9 +8215,22 @@ mod tests {
                 )
             };
             let pair = || {
-                upstream_fp32_gemv_pair::pair(&x, gt, ut, gs, us, gv, uv, *gl, split)
-                    .unwrap()
-                    .unwrap()
+                upstream_fp32_gemv_pair::pair(
+                    &x,
+                    gt,
+                    ut,
+                    gs,
+                    us,
+                    gv,
+                    uv,
+                    *gl,
+                    *ul,
+                    gc.id(),
+                    uc.id(),
+                    split,
+                )
+                .unwrap()
+                .unwrap()
             };
             for _ in 0..8 {
                 single();

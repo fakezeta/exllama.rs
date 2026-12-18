@@ -472,10 +472,35 @@ known-good fallback until each replacement passes its gates.
   `src-tree/pair-oracle.log`, `pair-concurrent.log`; comparator
   `tests/qwen35_pair_projection_parity.py` (0.02 absolute-error ceiling).
   The updated serial CUDA suite passed 49 tests, with 12 ignored.
-  Next validate longer mixed-shape runs, production ownership, unsupported
-  quantization/fallback and graph safety before even an opt-in serving
-  integration; match allocation, graph and working-set behavior and test both
-  models.
+
+  A further synthetic long run queued 1024 paired launches across 24 cases:
+  four K/N geometries, both output dtypes, and splits 1/3/16 (including split
+  clamping), retaining every output until readback. Results matched separate
+  launches bitwise. The test-only pair adapter now checks **both** layouts and
+  codebooks explicitly and declines mixed codebooks, mismatched bitrates and
+  shapes before launching; the model benchmark passes the actual metadata for
+  both weights. These are rejection checks, not yet a production fallback.
+  `cuda_upstream_fp32_gemv4_pair_mixed_shape_long_run` and
+  `cuda_upstream_fp32_gemv4_matches_host_and_validates_geometry`; host logs
+  `src-tree/pair-mixed.log` and `pair-mixed-suite.log` (serial CUDA suite:
+  50 passed, 12 ignored).
+
+  **Initial Rust ownership map:** `GpuWeights` is shared through `Arc`, and
+  `forward_token` obtains independent gate/up results through `linear` before
+  both are consumed by SiLU/multiply. `linear`/`packed_linear` preserve dense,
+  exact, INT8, GEMM and legacy GEMV dispatches; a pair lookup must check both
+  weights and fall back to those original calls unchanged on any unsupported
+  combination. Other gate/up sites include grouped decode, batched prefill,
+  MTP verification and graph-context code, and must not silently inherit a
+  single-row-only change. The experimental pair currently owns both outputs
+  and its workspace per launch, but drops scratch after launch and has no
+  graph keep-alive or failure-recovery contract. Captured pointers and scratch
+  must remain valid across replay/recapture; ordinary stream-order retirement
+  alone does not establish that. Do not enable pair graph replay based on the
+  eager tests. Before opt-in serving integration, implement and test the
+  dispatch/fallback contract and keep all graph, batch and MTP paths on their
+  existing implementations. Match allocation/working-set behavior and run
+  real serving parity, throughput and VRAM gates for both models.
   - Map every Rust consumer and last use of projection output, including
     concurrent lanes/requests, asynchronous launches, graph capture/replay,
     snapshots, cancellation, fallback and error paths. Design scoped leases or
