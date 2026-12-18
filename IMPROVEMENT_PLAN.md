@@ -466,8 +466,20 @@ packed replay is not production-validated.
   0.010561). Against upstream default, BC-off max/RMS absolute logit error
   is 0.19336/0.02720 and Rust is 0.34273/0.04903. Upstream returns FP16
   logits cast to FP32 for the probe, while Rust returns FP32 logits; thus
-  this bounds a near-tie but does not attribute the first diverging layer or
-  isolate output-rounding effects. With FP32 recurrent state on both sides,
+  this bounds a near-tie but does not by itself attribute a layer or isolate
+  output-rounding effects. An opt-in position-6 trace recorded embedding and
+  all 64 block outputs for 27B FP16-state eager execution. Compared with
+  upstream default, the Rust embedding RMS delta was 4.49e-10; after block 0
+  the max/RMS delta was 0.00263/8.37e-5, and later differences accumulated.
+  This locates an early observable divergence, not its first responsible
+  operation. Instrumenting upstream disables its deferred residual fusion,
+  though traced versus untraced probe logits matched exactly in this run;
+  Rust traced versus untraced probe max/RMS differed by 0.01436/0.00219
+  (same 64 argmax IDs), so this trace perturbs or exposes numerical variation
+  and must not be used as proof of the uninstrumented path's exact error.
+  Artifacts: host `C:\\Users\\fakez\\exllama-ab\\matched-layers-27b`,
+  compared by `tests/qwen35_compare_layers.py`; enable the opt-in trace with
+  `MATCHED_LAYER_TRACE_INDEX` and Rust eager mode. With FP32 recurrent state on both sides,
   a separate position-6 probe yields an upstream FP16-output tie at 14.390625
   for IDs 198 and 9419; Rust picks 198 by 0.000144, and its max/RMS difference
   from upstream is 0.04946/0.01020. The model-free CPU test

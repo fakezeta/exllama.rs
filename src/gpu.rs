@@ -1395,6 +1395,30 @@ pub(crate) struct GpuRunner {
 }
 
 #[cfg(all(test, feature = "gpu-cuda"))]
+impl GpuRunner {
+    pub(crate) fn begin_layer_trace_for_test(&mut self) {
+        self.layer_trace = Some(Vec::new());
+    }
+
+    pub(crate) fn take_layer_trace_for_test(
+        &mut self,
+    ) -> Result<Vec<(&'static str, Vec<f32>)>, String> {
+        self.layer_trace
+            .take()
+            .ok_or_else(|| "layer trace was not started".to_string())?
+            .into_iter()
+            .filter(|(label, _)| matches!(*label, "embedding" | "block output"))
+            .map(|(label, tensor)| {
+                Ok((
+                    label,
+                    tensor.to_dtype(DType::F32).ce()?.to_vec1::<f32>().ce()?,
+                ))
+            })
+            .collect()
+    }
+}
+
+#[cfg(all(test, feature = "gpu-cuda"))]
 fn trace_first_row(
     trace: &mut Option<Vec<(&'static str, Tensor)>>,
     label: &'static str,

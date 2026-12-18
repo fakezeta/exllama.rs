@@ -2607,6 +2607,23 @@ mod tests {
         } else {
             None
         };
+        let trace_index: Option<usize> =
+            std::env::var("MATCHED_LAYER_TRACE_INDEX")
+                .ok()
+                .map(|value| {
+                    value
+                        .parse()
+                        .expect("MATCHED_LAYER_TRACE_INDEX must be an integer")
+                });
+        assert!(
+            trace_index.is_none_or(|i| (1..=64).contains(&i)),
+            "layer trace index must be 1..=64"
+        );
+        assert!(
+            trace_index.is_none() || std::env::var("EXLLAMA_CUDA_GRAPH").as_deref() == Ok("0"),
+            "layer trace requires eager mode"
+        );
+        let mut layer_trace = None;
         let mut token = argmax(&logits);
         let mut ids = Vec::new();
         let mut step_seconds = Vec::new();
@@ -2614,7 +2631,20 @@ mod tests {
         for i in 0..64 {
             let step_start = std::time::Instant::now();
             ids.push(token);
+            if trace_index == Some(i + 1) {
+                model.gpu.as_mut().unwrap().begin_layer_trace_for_test();
+            }
             model.forward_device(&[prompt[i % 8]], true).unwrap();
+            if trace_index == Some(i + 1) {
+                layer_trace = Some(
+                    model
+                        .gpu
+                        .as_mut()
+                        .unwrap()
+                        .take_layer_trace_for_test()
+                        .unwrap(),
+                );
+            }
             let logits = model.gpu.as_ref().unwrap().read_logits().unwrap();
             if probe_index == Some(i + 1) {
                 probe_logits = Some(logits.clone());
@@ -2623,7 +2653,7 @@ mod tests {
             step_seconds.push(step_start.elapsed().as_secs_f64());
         }
         let elapsed = start.elapsed().as_secs_f64();
-        std::fs::write(output, serde_json::to_vec(&serde_json::json!({"prompt":prompt,"ids":ids,"prefill_s":prefill,"decode_s":elapsed,"decode_tokens":64,"step_seconds":step_seconds,"probe_index":probe_index,"probe_logits":probe_logits,"recurrent_dtype":recurrent})).unwrap()).unwrap();
+        std::fs::write(output, serde_json::to_vec(&serde_json::json!({"prompt":prompt,"ids":ids,"prefill_s":prefill,"decode_s":elapsed,"decode_tokens":64,"step_seconds":step_seconds,"probe_index":probe_index,"probe_logits":probe_logits,"recurrent_dtype":recurrent,"layer_trace_index":trace_index,"layer_trace":layer_trace})).unwrap()).unwrap();
         eprintln!(
             "MATCHED_DECODE elapsed={elapsed:.6} tok_per_s={:.3}",
             64.0 / elapsed

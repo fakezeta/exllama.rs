@@ -8,6 +8,7 @@ IDs and host argmax, synchronizing and transferring full logits every step.
 """
 import json
 import os
+import re
 import sys
 import time
 import torch
@@ -37,10 +38,36 @@ with torch.inference_mode():
     model.prefill(input_ids=torch.tensor([prompt[:-1]], dtype=torch.long), params=params)
     states = params.get('recurrent_states')
     observed_dtypes = set()
-    def step(token, pos):
+    trace_index = int(os.environ['MATCHED_LAYER_TRACE_INDEX']) if 'MATCHED_LAYER_TRACE_INDEX' in os.environ else None
+    if trace_index is not None and not 1 <= trace_index <= 64:
+        raise ValueError('MATCHED_LAYER_TRACE_INDEX must be 1..=64')
+    layer_trace = []
+    def step(token, pos, trace=False):
         p = {'attn_mode':'flash_attn', 'cache':cache, 'past_len':pos,
              'batch_shape':(1,1024), 'recurrent_states':states}
-        logits = model.forward(input_ids=torch.tensor([[token]],dtype=torch.long),params=p)
+        patched = []
+        if trace:
+            # Upstream sees per-instance forward patches and disables deferred
+            # residual fusion for these blocks; compare traced logits as well.
+            for module in model.modules:
+                match = re.fullmatch(r'model\.language_model\.layers\.(\d+)', module.key or '')
+                if not match:
+                    continue
+                index = int(match.group(1))
+                original = module.forward
+                def wrapper(x, params, original=original, index=index):
+                    if index == 0:
+                        layer_trace.append(('embedding', x.detach().float().cpu().reshape(-1).tolist()))
+                    output = original(x, params)
+                    layer_trace.append(('block output', output.detach().float().cpu().reshape(-1).tolist()))
+                    return output
+                module.forward = wrapper
+                patched.append(module)
+        try:
+            logits = model.forward(input_ids=torch.tensor([[token]],dtype=torch.long),params=p)
+        finally:
+            for module in patched:
+                del module.forward
         observed_dtypes.add(str(logits.dtype))
         return logits.float().cpu().reshape(-1)
     logits = step(prompt[-1],len(prompt)-1)
@@ -54,7 +81,7 @@ with torch.inference_mode():
     for i in range(64):
         step_start = time.perf_counter()
         ids.append(token)
-        logits = step(prompt[i % 8],len(prompt)+i)
+        logits = step(prompt[i % 8],len(prompt)+i, trace=trace_index == i + 1)
         if probe_index == i + 1:
             probe_logits = logits.tolist()
         token = int(logits.argmax())
@@ -64,5 +91,5 @@ if states:
     for state in states:
         state.free()
 with open(out,'w') as f:
-    json.dump({'prompt':prompt,'ids':ids,'prefill_s':prefill_s,'decode_s':elapsed,'decode_tokens':64,'step_seconds':step_seconds,'probe_index':probe_index,'probe_logits':probe_logits,'upstream_logits_dtypes':sorted(observed_dtypes),'recurrent_dtype':recurrent_dtype}, f)
+    json.dump({'prompt':prompt,'ids':ids,'prefill_s':prefill_s,'decode_s':elapsed,'decode_tokens':64,'step_seconds':step_seconds,'probe_index':probe_index,'probe_logits':probe_logits,'upstream_logits_dtypes':sorted(observed_dtypes),'recurrent_dtype':recurrent_dtype,'layer_trace_index':trace_index,'layer_trace':layer_trace if trace_index is not None else None}, f)
 print(f'MATCHED_DECODE elapsed={elapsed:.6f} tok_per_s={64/elapsed:.3f}',flush=True)
