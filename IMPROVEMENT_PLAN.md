@@ -414,6 +414,30 @@ known-good fallback until each replacement passes its gates.
   difference or rule out allocation cost in Rust. Artifacts:
   `qwen4-oracle/shape-upstream-alloc-{0,1}.json`; driver
   `tests/qwen35_projection_shapes.py`.
+
+  **Test-only scratch-reuse rehearsal:** the imported split GEMV now has a
+  test-only caller-supplied workspace path; the serving path still allocates a
+  fresh buffer. The rehearsal checks exact stream identity and capacity and
+  clears the entire buffer before every launch. Synthetic real-CUDA checks
+  seed stale counters/partials, alternate inputs and split counts, queue 64
+  launches without host synchronization while retaining their outputs, compare
+  fresh/reused FP32 and FP16 results, and reject insufficient capacity and a
+  different stream. This is not a pool or a production ownership design and
+  does not establish graph, cancellation or CUDA-error recovery safety.
+
+  An ignored real-27B QKV test alternated seven samples of 64 split-4 launches
+  per leg in each of two fresh processes, with identical FP16 inputs and fresh
+  output allocation in both legs; the reused leg still clears its full scratch
+  each call. Fresh-workspace median event spans were 131.71/131.85 µs per
+  call, versus 131.81/132.04 µs reused; outputs matched bit-for-bit. The single
+  repeatedly used weight can be cache-resident, CUDA events can include host
+  idle time, and this is not a serving benchmark. It shows no measurable
+  benefit from **this conservative reuse variant**, not that all workspace
+  reuse is ineffective. Serial CUDA suite: 48 passed, 11 ignored. Host logs
+  `src-tree/scratch-bench-{0,1}.log` and `scratch-cuda-suite.log`;
+  `cuda_real_gemv_scratch_reuse_benchmark` is opt-in. Prefer investigating
+  fused gate/up and matched Rust kernel/launch attribution before promoting or
+  broadening the scratch prototype.
   - Map every Rust consumer and last use of projection output, including
     concurrent lanes/requests, asynchronous launches, graph capture/replay,
     snapshots, cancellation, fallback and error paths. Design scoped leases or

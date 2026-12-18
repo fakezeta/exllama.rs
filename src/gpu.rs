@@ -8138,6 +8138,116 @@ mod tests {
         }
     }
 
+    /// Reused split scratch vs fresh allocation, with the same real weight and input.
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    #[ignore = "requires EXLLAMA_TEST_PACKED_MTP_MODEL and CUDA"]
+    fn cuda_real_gemv_scratch_reuse_benchmark() {
+        use candle_core::cuda_backend::cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT;
+        let dir =
+            std::env::var("EXLLAMA_TEST_PACKED_MTP_MODEL").expect("EXLLAMA_TEST_PACKED_MTP_MODEL");
+        assert_eq!(crate::compute::init("gpu", 4), crate::compute::Backend::Gpu);
+        let mut model = crate::model::load(
+            &dir,
+            128,
+            4,
+            "packed",
+            crate::model::GpuWeightMode::Packed,
+            None,
+            crate::vision::Mode::Off,
+        )
+        .unwrap();
+        let runner = (&mut *model.decoder as &mut dyn std::any::Any)
+            .downcast_mut::<crate::model::qwen35::Qwen35>()
+            .unwrap()
+            .cuda_runner_for_test();
+        let w = &runner.weights;
+        let QuantWeight::Packed {
+            trellis,
+            suh_f16,
+            svh_f16,
+            layout,
+            codebook,
+            ..
+        } = w.q("layers.0.linear_attn.in_proj_qkv").expect("QKV")
+        else {
+            panic!("packed QKV required")
+        };
+        assert_eq!(codebook.id(), 2);
+        let Device::Cuda(device) = &w.device else {
+            panic!("CUDA model required")
+        };
+        let stream = device.cuda_stream();
+        let x: Vec<f32> = (0..layout.k)
+            .map(|i| (((i * 13) % 31) as f32 - 15.0) / 32.0)
+            .collect();
+        let x = Tensor::from_vec(x, (layout.k,), &w.device)
+            .unwrap()
+            .to_dtype(DType::F16)
+            .unwrap();
+        let split = 4;
+        let mut scratch = device.alloc_zeros::<u32>(8192 + split * layout.n).unwrap();
+        let mut run = |reuse| {
+            if reuse {
+                upstream_fp32_gemv::try_gemv_split_reusing(
+                    trellis,
+                    &x,
+                    suh_f16,
+                    svh_f16,
+                    *layout,
+                    codebook.id(),
+                    split,
+                    &mut scratch,
+                )
+            } else {
+                upstream_fp32_gemv::try_gemv_split(
+                    trellis,
+                    &x,
+                    suh_f16,
+                    svh_f16,
+                    *layout,
+                    codebook.id(),
+                    split,
+                )
+            }
+            .unwrap()
+            .expect("eligible QKV")
+        };
+        for _ in 0..8 {
+            run(false);
+            run(true);
+        }
+        let fresh = run(false)
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let reused = run(true)
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert_eq!(fresh, reused);
+        let mut timings = [Vec::new(), Vec::new()];
+        for rep in 0..7 {
+            for i in [rep % 2, 1 - rep % 2] {
+                let begin = stream.record_event(Some(CU_EVENT_DEFAULT)).unwrap();
+                for _ in 0..64 {
+                    run(i == 1);
+                }
+                let end = stream.record_event(Some(CU_EVENT_DEFAULT)).unwrap();
+                timings[i].push(f64::from(begin.elapsed_ms(&end).unwrap()) * 1000.0 / 64.0);
+            }
+        }
+        for t in &mut timings {
+            t.sort_by(f64::total_cmp);
+        }
+        eprintln!(
+            "REUSE_BENCH {}x{} split={split} fresh_us={:?} reuse_us={:?} outputs_equal=true",
+            layout.k, layout.n, timings[0], timings[1]
+        );
+    }
+
     /// Same real weights and fixed FP16 inputs as qwen35_projection_shapes.py.
     #[cfg(feature = "gpu-cuda")]
     #[test]

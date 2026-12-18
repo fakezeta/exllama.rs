@@ -4972,6 +4972,135 @@ fn cuda_upstream_fp32_gemv4_matches_host_and_validates_geometry() {
             }
         }
     }
+    // Reuse is a test-only rehearsal, not connected to the serving path.
+    // Seed every word, including counters, to expose stale-state mistakes.
+    let candle_core::Device::Cuda(cuda) = &dev else {
+        unreachable!()
+    };
+    let mut scratch = cuda
+        .cuda_stream()
+        .clone_htod(&vec![0xdead_beefu32; 8192 + 8 * layout.n])
+        .unwrap();
+    let alternate = xt.neg().unwrap();
+    for i in 0..64 {
+        let input = if i % 2 == 0 { &xt } else { &alternate };
+        let split = [2, 3, 4, 8][i % 4];
+        let fresh =
+            crate::gpu::upstream_fp32_gemv::try_gemv_split(&wt, input, &sf, &vf, layout, 2, split)
+                .unwrap()
+                .unwrap();
+        let reused = crate::gpu::upstream_fp32_gemv::try_gemv_split_reusing(
+            &wt,
+            input,
+            &sf,
+            &vf,
+            layout,
+            2,
+            split,
+            &mut scratch,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            fresh.to_vec1::<f32>().unwrap(),
+            reused.to_vec1::<f32>().unwrap()
+        );
+    }
+    let half_input = xt.to_dtype(DType::F16).unwrap();
+    let half_fresh =
+        crate::gpu::upstream_fp32_gemv::try_gemv_split(&wt, &half_input, &sf, &vf, layout, 2, 4)
+            .unwrap()
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+    let half_reused = crate::gpu::upstream_fp32_gemv::try_gemv_split_reusing(
+        &wt,
+        &half_input,
+        &sf,
+        &vf,
+        layout,
+        2,
+        4,
+        &mut scratch,
+    )
+    .unwrap()
+    .unwrap()
+    .to_dtype(DType::F32)
+    .unwrap()
+    .to_vec1::<f32>()
+    .unwrap();
+    assert_eq!(half_fresh, half_reused);
+    let expected_positive =
+        crate::gpu::upstream_fp32_gemv::try_gemv_split(&wt, &xt, &sf, &vf, layout, 2, 4)
+            .unwrap()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+    let expected_negative =
+        crate::gpu::upstream_fp32_gemv::try_gemv_split(&wt, &alternate, &sf, &vf, layout, 2, 4)
+            .unwrap()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+    let mut pending = Vec::new();
+    for i in 0..64 {
+        let input = if i % 2 == 0 { &xt } else { &alternate };
+        pending.push(
+            crate::gpu::upstream_fp32_gemv::try_gemv_split_reusing(
+                &wt,
+                input,
+                &sf,
+                &vf,
+                layout,
+                2,
+                4,
+                &mut scratch,
+            )
+            .unwrap()
+            .unwrap(),
+        );
+    }
+    for (i, output) in pending.iter().enumerate() {
+        assert_eq!(
+            output.to_vec1::<f32>().unwrap(),
+            if i % 2 == 0 {
+                &expected_positive
+            } else {
+                &expected_negative
+            }
+            .as_slice()
+        );
+    }
+    let other_device = candle_core::Device::new_cuda(0).unwrap();
+    let candle_core::Device::Cuda(other_cuda) = &other_device else {
+        unreachable!()
+    };
+    let mut wrong_stream = other_cuda.alloc_zeros::<u32>(8192 + 4 * layout.n).unwrap();
+    assert!(crate::gpu::upstream_fp32_gemv::try_gemv_split_reusing(
+        &wt,
+        &xt,
+        &sf,
+        &vf,
+        layout,
+        2,
+        4,
+        &mut wrong_stream
+    )
+    .is_err());
+    let mut too_small = cuda.alloc_zeros::<u32>(8192).unwrap();
+    assert!(crate::gpu::upstream_fp32_gemv::try_gemv_split_reusing(
+        &wt,
+        &xt,
+        &sf,
+        &vf,
+        layout,
+        2,
+        4,
+        &mut too_small
+    )
+    .is_err());
     assert!(
         crate::gpu::upstream_fp32_gemv::try_gemv_split(&wt, &xt, &sf, &vf, layout, 2, 0).is_err()
     );

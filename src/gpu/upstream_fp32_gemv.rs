@@ -1,6 +1,6 @@
 //! Opt-in, single-row 4-bpw mul1 upstream FP32 GEMV import rehearsal.
 //! See third_party/exllamav3/README.md for provenance and restrictions.
-use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+use candle_core::cuda_backend::cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
 use candle_core::op::BackpropOp;
 use candle_core::{CudaStorage, DType, Device, Error, Result, Storage, Tensor};
 use half::f16;
@@ -40,6 +40,46 @@ pub(crate) fn try_gemv_split(
     layout: PackedLayout,
     codebook: usize,
     requested: usize,
+) -> Result<Option<Tensor>> {
+    try_gemv_split_inner(trellis, input, suh, svh, layout, codebook, requested, None)
+}
+
+/// Test-only rehearsal: caller owns scratch and must retain it until stream work
+/// completes. Production continues to allocate an independent workspace.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_gemv_split_reusing(
+    trellis: &Tensor,
+    input: &Tensor,
+    suh: &Tensor,
+    svh: &Tensor,
+    layout: PackedLayout,
+    codebook: usize,
+    requested: usize,
+    workspace: &mut CudaSlice<u32>,
+) -> Result<Option<Tensor>> {
+    try_gemv_split_inner(
+        trellis,
+        input,
+        suh,
+        svh,
+        layout,
+        codebook,
+        requested,
+        Some(workspace),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_gemv_split_inner(
+    trellis: &Tensor,
+    input: &Tensor,
+    suh: &Tensor,
+    svh: &Tensor,
+    layout: PackedLayout,
+    codebook: usize,
+    requested: usize,
+    reused: Option<&mut CudaSlice<u32>>,
 ) -> Result<Option<Tensor>> {
     if !(1..=16).contains(&requested) {
         return Err(Error::Msg(
@@ -126,10 +166,30 @@ pub(crate) fn try_gemv_split(
         block_dim: (128, 1, 1),
         shared_mem_bytes: (chunks * 512 + 1024) as u32,
     };
-    // Each launch owns a zeroed counter/partial buffer. It remains alive until
-    // its stream-ordered free after the kernel; there is no cross-call sharing.
+    // Production keeps one zeroed counter/partial buffer per launch. The
+    // test-only caller may supply a stream-affine buffer; zeroing before every
+    // launch prevents stale data after prior successful work. CUDA failures
+    // and cancellation still need an explicit production recovery policy.
+    let mut owned;
     let mut workspace = if splits > 1 {
-        Some(dev.alloc_zeros::<u32>(8192 + splits * layout.n)?)
+        let words = 8192 + splits * layout.n;
+        match reused {
+            Some(ws) => {
+                if ws.len() < words || !std::sync::Arc::ptr_eq(ws.stream(), &dev.cuda_stream()) {
+                    return Err(Error::Msg(
+                        "reused GEMV workspace has wrong stream or capacity".into(),
+                    ));
+                }
+                dev.cuda_stream()
+                    .memset_zeros(ws)
+                    .map_err(|e| Error::Cuda(Box::new(e)))?;
+                Some(ws)
+            }
+            None => {
+                owned = dev.alloc_zeros::<u32>(words)?;
+                Some(&mut owned)
+            }
+        }
     } else {
         None
     };
@@ -139,7 +199,7 @@ pub(crate) fn try_gemv_split(
         let mut output = unsafe { dev.alloc::<f16>(layout.n)? };
         let mut args = kernel.builder();
         args.arg(x).arg(t).arg(&mut output).arg(s).arg(v);
-        if let Some(ws) = &mut workspace {
+        if let Some(ws) = workspace.as_deref_mut() {
             args.arg(ws);
         }
         args.arg(&k).arg(&n);
@@ -160,7 +220,7 @@ pub(crate) fn try_gemv_split(
         let mut output = unsafe { dev.alloc::<f32>(layout.n)? };
         let mut args = kernel.builder();
         args.arg(x).arg(t).arg(&mut output).arg(s).arg(v);
-        if let Some(ws) = &mut workspace {
+        if let Some(ws) = workspace.as_deref_mut() {
             args.arg(ws);
         }
         args.arg(&k).arg(&n);
