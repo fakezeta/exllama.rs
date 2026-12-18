@@ -1407,7 +1407,6 @@ impl GpuRunner {
             .take()
             .ok_or_else(|| "layer trace was not started".to_string())?
             .into_iter()
-            .filter(|(label, _)| matches!(*label, "embedding" | "block output"))
             .map(|(label, tensor)| {
                 Ok((
                     label,
@@ -4040,15 +4039,27 @@ impl GpuRunner {
                 (self.forward_linear_attn(i, &x)?, full_idx)
             };
             full_idx = next_full;
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            if i == 0 {
+                trace_first_row(&mut self.layer_trace, "layer 0 attention output", &attn)?;
+            }
             x = x.add(&attn).ce()?;
             let xn = w.rms_norm_with(
                 &x,
                 &w.norm1(&format!("layers.{}.post_attention_layernorm.weight", i))?,
             )?;
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            if i == 0 {
+                trace_first_row(&mut self.layer_trace, "layer 0 mlp input", &xn)?;
+            }
             let gate = w.linear(&format!("layers.{}.mlp.gate_proj", i), &xn)?;
             let up = w.linear(&format!("layers.{}.mlp.up_proj", i), &xn)?;
             let act = gate.silu().ce()?.mul(&up).ce()?;
             let mlp = w.linear(&format!("layers.{}.mlp.down_proj", i), &act)?;
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            if i == 0 {
+                trace_first_row(&mut self.layer_trace, "layer 0 mlp output", &mlp)?;
+            }
             x = x.add(&mlp).ce()?;
             if let Some(tap) = taps.get(i) {
                 let tap = tap.to_dtype(x.dtype()).ce()?;

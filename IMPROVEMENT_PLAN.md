@@ -477,9 +477,21 @@ packed replay is not production-validated.
   Rust traced versus untraced probe max/RMS differed by 0.01436/0.00219
   (same 64 argmax IDs), so this trace perturbs or exposes numerical variation
   and must not be used as proof of the uninstrumented path's exact error.
-  Artifacts: host `C:\\Users\\fakez\\exllama-ab\\matched-layers-27b`,
-  compared by `tests/qwen35_compare_layers.py`; enable the opt-in trace with
-  `MATCHED_LAYER_TRACE_INDEX` and Rust eager mode. With FP32 recurrent state on both sides,
+  A subsequent block-0 stage trace compared matching upstream and Rust
+  normalization, attention output, and MLP input/output. Before rounding, the
+  Rust normalized GDN input differed from upstream by max/RMS 0.003220/
+  0.000192; rounding the Rust input to FP16 reduced that to 1.79e-6/3.43e-8,
+  so most of that input difference is an output-dtype boundary, not evidence
+  that the normalization algorithm is wrong. Attention-output max/RMS was
+  0.001028/4.65e-5 and MLP-output 0.001602/6.20e-5; upstream default vs
+  BC-off attention output also differed (0.000337/4.02e-5). The further
+  instrumented upstream probe logits still matched its untraced run exactly;
+  Rust traced vs untraced max/RMS was 0.02349/0.00343 with the same argmax
+  IDs. These comparisons do not yet separate projection, convolution, and
+  recurrence causes, and the diagnostic path is not a performance benchmark.
+  Artifacts: host `C:\\Users\\fakez\\exllama-ab\\matched-layers-27b` and
+  `matched-stages-27b`, compared by `tests/qwen35_compare_layers.py`; enable
+  tracing with `MATCHED_LAYER_TRACE_INDEX` and Rust eager mode. With FP32 recurrent state on both sides,
   a separate position-6 probe yields an upstream FP16-output tie at 14.390625
   for IDs 198 and 9419; Rust picks 198 by 0.000144, and its max/RMS difference
   from upstream is 0.04946/0.01020. The model-free CPU test

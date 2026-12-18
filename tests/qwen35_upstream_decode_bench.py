@@ -42,6 +42,7 @@ with torch.inference_mode():
     if trace_index is not None and not 1 <= trace_index <= 64:
         raise ValueError('MATCHED_LAYER_TRACE_INDEX must be 1..=64')
     layer_trace = []
+    stage_trace = []
     def step(token, pos, trace=False):
         p = {'attn_mode':'flash_attn', 'cache':cache, 'past_len':pos,
              'batch_shape':(1,1024), 'recurrent_states':states}
@@ -63,6 +64,26 @@ with torch.inference_mode():
                     return output
                 module.forward = wrapper
                 patched.append(module)
+                if index == 0:
+                    for component, label, capture_input in (
+                        (module.attn_norm, 'layer 0 qkv input', False),
+                        (module.attn, 'layer 0 attention output', False),
+                        (module.mlp, 'layer 0 mlp input', True),
+                        (module.mlp, 'layer 0 mlp output', False),
+                    ):
+                        # Wrap MLP once and capture both input and output below.
+                        if label == 'layer 0 mlp output':
+                            continue
+                        component_forward = component.forward
+                        def component_wrapper(x, *args, original=component_forward, label=label, capture_input=capture_input, **kwargs):
+                            if capture_input:
+                                stage_trace.append((label, x.detach().float().cpu().reshape(-1).tolist()))
+                            result = original(x, *args, **kwargs)
+                            out_label = 'layer 0 mlp output' if capture_input else label
+                            stage_trace.append((out_label, result.detach().float().cpu().reshape(-1).tolist()))
+                            return result
+                        component.forward = component_wrapper
+                        patched.append(component)
         try:
             logits = model.forward(input_ids=torch.tensor([[token]],dtype=torch.long),params=p)
         finally:
@@ -91,5 +112,5 @@ if states:
     for state in states:
         state.free()
 with open(out,'w') as f:
-    json.dump({'prompt':prompt,'ids':ids,'prefill_s':prefill_s,'decode_s':elapsed,'decode_tokens':64,'step_seconds':step_seconds,'probe_index':probe_index,'probe_logits':probe_logits,'upstream_logits_dtypes':sorted(observed_dtypes),'recurrent_dtype':recurrent_dtype,'layer_trace_index':trace_index,'layer_trace':layer_trace if trace_index is not None else None}, f)
+    json.dump({'prompt':prompt,'ids':ids,'prefill_s':prefill_s,'decode_s':elapsed,'decode_tokens':64,'step_seconds':step_seconds,'probe_index':probe_index,'probe_logits':probe_logits,'upstream_logits_dtypes':sorted(observed_dtypes),'recurrent_dtype':recurrent_dtype,'layer_trace_index':trace_index,'layer_trace':layer_trace if trace_index is not None else None,'stage_trace':stage_trace if trace_index is not None else None}, f)
 print(f'MATCHED_DECODE elapsed={elapsed:.6f} tok_per_s={64/elapsed:.3f}',flush=True)

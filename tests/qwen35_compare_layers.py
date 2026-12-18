@@ -7,6 +7,7 @@ check its effect on logits before treating layer differences as representative.
 """
 import json
 import math
+import struct
 from pathlib import Path
 import sys
 
@@ -25,6 +26,18 @@ for name in names:
     print(name, 'trace_count', len(records[name]['layer_trace']),
           'trace_vs_plain_logits(max,rms)', diff(records[name]['probe_logits'],plain[name]['probe_logits']),
           'trace_ids_equal', records[name]['ids']==plain[name]['ids'])
+for name in names[1:]:
+    upstream = dict(records['upstream'].get('stage_trace') or [])
+    candidate = dict(records[name].get('stage_trace') or [])
+    if upstream and candidate:
+        print('\nstages', name)
+        for label in upstream.keys() & candidate.keys():
+            mx, rms = diff(upstream[label], candidate[label])
+            print(label, f'max={mx:.8g} rms={rms:.8g}')
+            if label == 'layer 0 qkv input' and name == 'rust-eager':
+                rounded = [struct.unpack('<e', struct.pack('<e', x))[0] for x in candidate[label]]
+                mx, rms = diff(upstream[label], rounded)
+                print(label, 'Rust rounded to FP16', f'max={mx:.8g} rms={rms:.8g}')
 reference = records['upstream']['layer_trace']
 for name in names[1:]:
     rows = records[name]['layer_trace']
