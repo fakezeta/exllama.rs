@@ -12,6 +12,7 @@ import re
 import sys
 import time
 import torch
+import exllamav3.modules.gated_delta_net as upstream_gdn
 from exllamav3 import Model, Cache
 from exllamav3.architecture.qwen3_5 import Qwen3_5VLBaseConfig, Qwen3_5VLModel
 
@@ -47,6 +48,8 @@ with torch.inference_mode():
         p = {'attn_mode':'flash_attn', 'cache':cache, 'past_len':pos,
              'batch_shape':(1,1024), 'recurrent_states':states}
         patched = []
+        restore_multi = None
+        restore_gdn = None
         if trace:
             # Upstream sees per-instance forward patches and disables deferred
             # residual fusion for these blocks; compare traced logits as well.
@@ -84,11 +87,52 @@ with torch.inference_mode():
                             return result
                         component.forward = component_wrapper
                         patched.append(component)
+                    if os.environ.get('MATCHED_GDN_TRACE') == '1':
+                        attn = module.attn
+                        if attn.bc_split:
+                            raise ValueError('MATCHED_GDN_TRACE requires EXL3_BC_GDN=0')
+                        # Force separately observable projections for this one step.
+                        restore_multi = (attn, getattr(attn, 'multi_qkvz', None))
+                        attn.multi_qkvz = None
+                        for component, label in ((attn.qkv_proj, 'layer 0 qkv output'),
+                                                 (attn.z_proj, 'layer 0 z projection'),
+                                                 (attn.b_proj, 'layer 0 b projection'),
+                                                 (attn.a_proj, 'layer 0 a projection')):
+                            original = component.forward
+                            def projection_wrapper(x, *args, original=original, label=label, **kwargs):
+                                result = original(x, *args, **kwargs)
+                                stage_trace.append((label, result.detach().float().cpu().reshape(-1).tolist()))
+                                return result
+                            component.forward = projection_wrapper
+                            patched.append(component)
+                        original_conv = upstream_gdn.causal_conv1d_update
+                        original_scan = upstream_gdn.gated_delta_rule_fn
+                        restore_gdn = (original_conv, original_scan)
+                        def conv_wrapper(*args, **kwargs):
+                            result = original_conv(*args, **kwargs)
+                            if not any(label == 'layer 0 conv output' for label, _ in stage_trace):
+                                stage_trace.append(('layer 0 conv output', result.detach().float().cpu().reshape(-1).tolist()))
+                            return result
+                        def scan_wrapper(*args, **kwargs):
+                            capture = not any(label == 'layer 0 recurrence output' for label, _ in stage_trace)
+                            if capture:
+                                for key, label in (('g', 'layer 0 decay gate'), ('beta', 'layer 0 beta gate')):
+                                    stage_trace.append((label, kwargs[key].detach().float().cpu().reshape(-1).tolist()))
+                            result = original_scan(*args, **kwargs)
+                            if capture:
+                                stage_trace.append(('layer 0 recurrence output', result.detach().float().cpu().reshape(-1).tolist()))
+                            return result
+                        upstream_gdn.causal_conv1d_update = conv_wrapper
+                        upstream_gdn.gated_delta_rule_fn = scan_wrapper
         try:
             logits = model.forward(input_ids=torch.tensor([[token]],dtype=torch.long),params=p)
         finally:
             for module in patched:
                 del module.forward
+            if restore_multi is not None:
+                restore_multi[0].multi_qkvz = restore_multi[1]
+            if restore_gdn is not None:
+                upstream_gdn.causal_conv1d_update, upstream_gdn.gated_delta_rule_fn = restore_gdn
         observed_dtypes.add(str(logits.dtype))
         return logits.float().cpu().reshape(-1)
     logits = step(prompt[-1],len(prompt)-1)

@@ -487,10 +487,22 @@ packed replay is not production-validated.
   BC-off attention output also differed (0.000337/4.02e-5). The further
   instrumented upstream probe logits still matched its untraced run exactly;
   Rust traced vs untraced max/RMS was 0.02349/0.00343 with the same argmax
-  IDs. These comparisons do not yet separate projection, convolution, and
-  recurrence causes, and the diagnostic path is not a performance benchmark.
-  Artifacts: host `C:\\Users\\fakez\\exllama-ab\\matched-layers-27b` and
-  `matched-stages-27b`, compared by `tests/qwen35_compare_layers.py`; enable
+  IDs. A more invasive GDN trace compared Rust eager with upstream BC-off,
+  forcing upstream's separate QKV/Z projections for the traced step. Both
+  traced logits matched their respective untraced BC-off/eager probes exactly
+  in this run. QKV output max/RMS delta was 0.01880/0.001064 (still
+  0.03125/0.001069 after rounding Rust output to FP16); convolution output
+  0.125/0.002268 and recurrence output 0.015625/0.000360. The beta gate
+  matched exactly after rounding Rust's captured FP32 beta to BF16, as the
+  compact scan does. This identifies a pre-convolution projection difference
+  under these traced inputs, but cannot attribute it to a kernel: the inputs
+  and projection modes are not yet controlled bit-for-bit, and the upstream
+  BC-on fused path was not inspected. These are diagnostic, not benchmarks.
+  Artifacts: host `C:\\Users\\fakez\\exllama-ab\\matched-layers-27b`,
+  `matched-stages-27b`, and `matched-gdn-27b`; compare with
+  `tests/qwen35_compare_layers.py` or `tests/qwen35_compare_gdn.py`. Enable
+  the expanded upstream trace with `MATCHED_GDN_TRACE=1`, BC-GDN disabled,
+  `MATCHED_LAYER_TRACE_INDEX` and Rust eager mode. With FP32 recurrent state on both sides,
   tracing with `MATCHED_LAYER_TRACE_INDEX` and Rust eager mode. With FP32 recurrent state on both sides,
   a separate position-6 probe yields an upstream FP16-output tie at 14.390625
   for IDs 198 and 9419; Rust picks 198 by 0.000144, and its max/RMS difference

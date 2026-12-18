@@ -3277,6 +3277,12 @@ impl GpuRunner {
         let z = w.linear(&format!("layers.{}.linear_attn.in_proj_z", layer), &xn)?;
         let b = w.linear(&format!("layers.{}.linear_attn.in_proj_b", layer), &xn)?;
         let a = w.linear(&format!("layers.{}.linear_attn.in_proj_a", layer), &xn)?;
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        if layer == 0 {
+            trace_first_row(&mut self.layer_trace, "layer 0 z projection", &z)?;
+            trace_first_row(&mut self.layer_trace, "layer 0 b projection", &b)?;
+            trace_first_row(&mut self.layer_trace, "layer 0 a projection", &a)?;
+        }
         let o_norm = self.linear_attention_row(layer, [&qkv, &z, &b, &a])?;
         let y = self
             .weights
@@ -3379,6 +3385,24 @@ impl GpuRunner {
         [qkv, z, b, a]: [&Tensor; 4],
     ) -> Result<Tensor, String> {
         let (conv_out, g, beta) = self.prepare_linear_scan(layer, qkv, b, a)?;
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        if layer == 0 {
+            trace_first_row(
+                &mut self.layer_trace,
+                "layer 0 conv output",
+                &conv_out.flatten_all().ce()?,
+            )?;
+            trace_first_row(
+                &mut self.layer_trace,
+                "layer 0 decay gate",
+                &g.flatten_all().ce()?,
+            )?;
+            trace_first_row(
+                &mut self.layer_trace,
+                "layer 0 beta gate",
+                &beta.flatten_all().ce()?,
+            )?;
+        }
         let w = &self.weights;
         let cfg = &w.cfg;
         let kd = cfg.linear_key_head_dim;
@@ -3415,6 +3439,14 @@ impl GpuRunner {
             }
         };
         *sstate = new_state;
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        if layer == 0 {
+            trace_first_row(
+                &mut self.layer_trace,
+                "layer 0 recurrence output",
+                &o_all.flatten_all().ce()?,
+            )?;
+        }
 
         Self::linear_scan_output(w, layer, &o_all, z)
     }
