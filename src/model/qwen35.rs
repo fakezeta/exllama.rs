@@ -3389,6 +3389,79 @@ mod tests {
         }
     }
 
+    /// Isolated precision experiment, not a claim about full-model accuracy.
+    #[test]
+    fn deltanet_storage_precision_against_f64_reference() {
+        let (kd, vd) = (8usize, 5usize);
+        let make_scratch = || DeltaNetScratch {
+            kd,
+            vd,
+            qh: vec![0.0; kd],
+            kh: vec![0.0; kd],
+            mem: vec![0.0; vd],
+            delta: vec![0.0; vd],
+            o: vec![0.0; vd],
+        };
+        let mut f32_state = vec![0.0f32; kd * vd];
+        let mut f16_state = f32_state.clone();
+        let mut reference = vec![0.0f64; kd * vd];
+        let mut f32_scratch = make_scratch();
+        let mut f16_scratch = make_scratch();
+        let mut f32_max = 0.0f64;
+        let mut f16_max = 0.0f64;
+        for step in 0..128usize {
+            let q: Vec<f32> = (0..kd)
+                .map(|i| (((step * 7 + i * 11) % 31) as f32 - 15.0) / 32.0)
+                .collect();
+            let k: Vec<f32> = (0..kd)
+                .map(|i| (((step * 13 + i * 5) % 29) as f32 - 14.0) / 32.0)
+                .collect();
+            let v: Vec<f32> = (0..vd)
+                .map(|i| (((step * 3 + i * 17) % 37) as f32 - 18.0) / 32.0)
+                .collect();
+            let (g, beta) = (-0.03125f32, 0.4375f32);
+            Qwen35::deltanet_step(&mut f32_state, &q, &k, &v, g, beta, &mut f32_scratch);
+            Qwen35::deltanet_step(&mut f16_state, &q, &k, &v, g, beta, &mut f16_scratch);
+            let norm =
+                |x: &[f32]| (x.iter().map(|&y| f64::from(y).powi(2)).sum::<f64>() + 1e-6).sqrt();
+            let qn = norm(&q);
+            let kn = norm(&k);
+            let q64: Vec<f64> = q
+                .iter()
+                .map(|&x| f64::from(x) / qn / (kd as f64).sqrt())
+                .collect();
+            let k64: Vec<f64> = k.iter().map(|&x| f64::from(x) / kn).collect();
+            for x in &mut reference {
+                *x *= f64::from(g).exp();
+            }
+            let mut delta = vec![0.0f64; vd];
+            for j in 0..vd {
+                let mem = (0..kd).map(|i| reference[i * vd + j] * k64[i]).sum::<f64>();
+                delta[j] = (f64::from(v[j]) - mem) * f64::from(beta);
+            }
+            for i in 0..kd {
+                for j in 0..vd {
+                    reference[i * vd + j] += k64[i] * delta[j];
+                }
+            }
+            for j in 0..vd {
+                let expected = (0..kd).map(|i| reference[i * vd + j] * q64[i]).sum::<f64>();
+                f32_max = f32_max.max((f64::from(f32_scratch.o[j]) - expected).abs());
+                f16_max = f16_max.max((f64::from(f16_scratch.o[j]) - expected).abs());
+            }
+            for x in &mut f16_state {
+                *x = crate::exl3::half_to_f32(crate::exl3::f32_to_half(*x));
+            }
+        }
+        eprintln!("synthetic GDN vs F64: F32 state max={f32_max:.9}, F16 storage max={f16_max:.9}");
+        assert!(f32_max < 1e-5);
+        assert!(f16_max < 0.005);
+        assert!(
+            f32_max < f16_max,
+            "expected F32 closer for this fixture only"
+        );
+    }
+
     #[test]
     fn deltanet_step_uses_updated_state_and_decay() {
         let (kd, vd) = (2usize, 2usize);

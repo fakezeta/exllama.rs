@@ -470,8 +470,14 @@ packed replay is not production-validated.
   isolate output-rounding effects. With FP32 recurrent state on both sides,
   a separate position-6 probe yields an upstream FP16-output tie at 14.390625
   for IDs 198 and 9419; Rust picks 198 by 0.000144, and its max/RMS difference
-  from upstream is 0.04946/0.01020. This single case implicates a precision-
-  sensitive path but does not prove which operation causes the difference.
+  from upstream is 0.04946/0.01020. The model-free CPU test
+  `deltanet_storage_precision_against_f64_reference` compares a 128-step
+  synthetic recurrence to an independently computed FP64 reference: max
+  output error is 2.7e-8 with FP32 state versus 6.74e-5 with emulated FP16
+  persistent-state rounding. This demonstrates storage error on that fixture,
+  not overall model accuracy or upstream-vs-Rust correctness. The real-model
+  case implicates a precision-sensitive path but does not prove which operation
+  causes the difference.
   Full probe artifacts are under host `C:\\Users\\fakez\\exllama-ab\\matched-logits-27b`
   and `matched-logits-27b-f32`, summarized by `tests/qwen35_compare_probes.py`;
   `MATCHED_LOGITS_INDEX` and `MATCHED_RECURRENT_DTYPE` select probe and storage.
