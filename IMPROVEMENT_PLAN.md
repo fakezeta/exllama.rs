@@ -438,6 +438,32 @@ known-good fallback until each replacement passes its gates.
   `cuda_real_gemv_scratch_reuse_benchmark` is opt-in. Prefer investigating
   fused gate/up and matched Rust kernel/launch attribution before promoting or
   broadening the scratch prototype.
+
+  **Test-only paired gate/up rehearsal:** a narrowed adaptation of the pinned
+  upstream multi-matrix FP32 GEMV combines two same-shaped 4-bpw/mul1 GEMVs
+  into one launch, retaining separate outputs and a per-launch zeroed
+  workspace. It does not fuse activation/down projection and is not connected
+  to serving. Synthetic CUDA checks two distinct weights/sign vectors,
+  FP16/FP32 output and splits 1, 2, 3, 7 and 8 against separate imported
+  launches; outputs matched bitwise. PTX assembled with `ptxas -arch=sm_80`;
+  provenance and regeneration are in `third_party/exllamav3/README.md`.
+
+  On real 27B layer-20 gate/up weights (5120→17408), two fresh processes each
+  alternated seven event samples of 32 repeated pairs per leg, allocating both
+  outputs in both legs and fresh workspace per launch. Split-4 medians were
+  237.47/236.35 µs for two imported launches and 220.83/219.72 µs for the
+  paired launch (about 7% lower for this isolated pair); both outputs matched
+  bit-for-bit. Split-8 medians were 230.86/230.31 vs 223.35/222.69 µs.
+  Split-1 measurements varied widely (roughly 222–433 µs across samples).
+  Event spans can include host idle and the same two repeatedly used weights
+  can be cache-resident. This is not a matched baseline-server or upstream
+  end-to-end benchmark, and does not prove a model-throughput gain. The 2B
+  checkpoint uses MCG, which this mul1-only experiment cannot handle. Serial
+  CUDA suite: 48 passed, 12 ignored. Host logs `pair-bench-{0,1}.log` and
+  `pair-cuda-suite.log`; opt-in `cuda_real_gate_up_pair_benchmark`.
+  Next validate concurrency, long runs, real-weight upstream parity and mixed
+  quantization/fallback before even an opt-in serving integration; match
+  allocation, graph and working-set behavior and test both models.
   - Map every Rust consumer and last use of projection output, including
     concurrent lanes/requests, asynchronous launches, graph capture/replay,
     snapshots, cancellation, fallback and error paths. Design scoped leases or

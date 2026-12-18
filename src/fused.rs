@@ -5089,6 +5089,46 @@ fn cuda_upstream_fp32_gemv4_matches_host_and_validates_geometry() {
         &mut wrong_stream
     )
     .is_err());
+    // A one-launch two-matrix adapter must match two independently launched
+    // upstream GEMVs, including distinct weights and Hadamard signs.
+    let words2: Vec<u32> = words.iter().map(|w| w.rotate_left(11)).collect();
+    let wt2 = Tensor::from_slice(&words2, words2.len(), &dev).unwrap();
+    let sf2 = sf.neg().unwrap();
+    let vf2 = vf.neg().unwrap();
+    for input in [&xt, &half_input] {
+        for split in [1, 2, 3, 7, 8] {
+            let (g, u) = crate::gpu::upstream_fp32_gemv_pair::pair(
+                input, &wt, &wt2, &sf, &sf2, &vf, &vf2, layout, split,
+            )
+            .unwrap()
+            .unwrap();
+            let expected_g = crate::gpu::upstream_fp32_gemv::try_gemv_split(
+                &wt, input, &sf, &vf, layout, 2, split,
+            )
+            .unwrap()
+            .unwrap();
+            let expected_u = crate::gpu::upstream_fp32_gemv::try_gemv_split(
+                &wt2, input, &sf2, &vf2, layout, 2, split,
+            )
+            .unwrap()
+            .unwrap();
+            for (actual, expected) in [(g, expected_g), (u, expected_u)] {
+                assert_eq!(
+                    actual
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap(),
+                    expected
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap(),
+                    "pair split {split}"
+                );
+            }
+        }
+    }
     let mut too_small = cuda.alloc_zeros::<u32>(8192).unwrap();
     assert!(crate::gpu::upstream_fp32_gemv::try_gemv_split_reusing(
         &wt,

@@ -39,6 +39,8 @@ mod kv_ssd;
 mod topk;
 #[cfg(feature = "gpu-cuda")]
 pub(crate) mod upstream_fp32_gemv;
+#[cfg(all(test, feature = "gpu-cuda"))]
+pub(crate) mod upstream_fp32_gemv_pair;
 
 trait CandleExt<T> {
     fn ce(self) -> Result<T, String>;
@@ -8135,6 +8137,121 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Matched one-launch vs two-launch real gate/up, not a serving benchmark.
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    #[ignore = "requires EXLLAMA_TEST_PACKED_MTP_MODEL and CUDA"]
+    fn cuda_real_gate_up_pair_benchmark() {
+        use candle_core::cuda_backend::cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT;
+        let dir =
+            std::env::var("EXLLAMA_TEST_PACKED_MTP_MODEL").expect("EXLLAMA_TEST_PACKED_MTP_MODEL");
+        assert_eq!(crate::compute::init("gpu", 4), crate::compute::Backend::Gpu);
+        let mut model = crate::model::load(
+            &dir,
+            128,
+            4,
+            "packed",
+            crate::model::GpuWeightMode::Packed,
+            None,
+            crate::vision::Mode::Off,
+        )
+        .unwrap();
+        let runner = (&mut *model.decoder as &mut dyn std::any::Any)
+            .downcast_mut::<crate::model::qwen35::Qwen35>()
+            .unwrap()
+            .cuda_runner_for_test();
+        let w = &runner.weights;
+        let QuantWeight::Packed {
+            trellis: gt,
+            suh_f16: gs,
+            svh_f16: gv,
+            layout: gl,
+            codebook: gc,
+            ..
+        } = w.q("layers.20.mlp.gate_proj").expect("gate")
+        else {
+            panic!("packed gate required")
+        };
+        let QuantWeight::Packed {
+            trellis: ut,
+            suh_f16: us,
+            svh_f16: uv,
+            layout: ul,
+            codebook: uc,
+            ..
+        } = w.q("layers.20.mlp.up_proj").expect("up")
+        else {
+            panic!("packed up required")
+        };
+        assert_eq!(
+            (gl.k, gl.n, gl.words_per_tile, gc.id()),
+            (ul.k, ul.n, ul.words_per_tile, uc.id())
+        );
+        assert_eq!((gl.words_per_tile, gc.id()), (64, 2));
+        let Device::Cuda(device) = &w.device else {
+            panic!("CUDA model required")
+        };
+        let stream = device.cuda_stream();
+        let x: Vec<f32> = (0..gl.k)
+            .map(|i| (((i * 13) % 31) as f32 - 15.0) / 32.0)
+            .collect();
+        let x = Tensor::from_vec(x, (gl.k,), &w.device)
+            .unwrap()
+            .to_dtype(DType::F16)
+            .unwrap();
+        for split in [1, 4, 8] {
+            let single = || {
+                (
+                    upstream_fp32_gemv::try_gemv_split(gt, &x, gs, gv, *gl, gc.id(), split)
+                        .unwrap()
+                        .unwrap(),
+                    upstream_fp32_gemv::try_gemv_split(ut, &x, us, uv, *ul, uc.id(), split)
+                        .unwrap()
+                        .unwrap(),
+                )
+            };
+            let pair = || {
+                upstream_fp32_gemv_pair::pair(&x, gt, ut, gs, us, gv, uv, *gl, split)
+                    .unwrap()
+                    .unwrap()
+            };
+            for _ in 0..8 {
+                single();
+                pair();
+            }
+            let (g, u) = single();
+            let (gp, up) = pair();
+            for (a, b) in [(g, gp), (u, up)] {
+                assert_eq!(
+                    a.to_dtype(DType::F32).unwrap().to_vec1::<f32>().unwrap(),
+                    b.to_dtype(DType::F32).unwrap().to_vec1::<f32>().unwrap()
+                );
+            }
+            let mut timings = [Vec::new(), Vec::new()];
+            for rep in 0..7 {
+                for i in [rep % 2, 1 - rep % 2] {
+                    let begin = stream.record_event(Some(CU_EVENT_DEFAULT)).unwrap();
+                    for _ in 0..32 {
+                        if i == 0 {
+                            single();
+                        } else {
+                            pair();
+                        }
+                    }
+                    let end = stream.record_event(Some(CU_EVENT_DEFAULT)).unwrap();
+                    timings[i].push(f64::from(begin.elapsed_ms(&end).unwrap()) * 1000.0 / 32.0);
+                }
+            }
+            for t in &mut timings {
+                t.sort_by(f64::total_cmp);
+            }
+            eprintln!(
+                "PAIR_BENCH {}x{} split={split} single_us={:?} pair_us={:?} outputs_equal=true",
+                gl.k, gl.n, timings[0], timings[1]
+            );
         }
     }
 
