@@ -332,6 +332,27 @@ known-good fallback until each replacement passes its gates.
   split kernel/workspace, pre-existing nondeterminism, sampling or a near tie.
   Do not characterize a numerically different result as wrong without an
   independent reference. Record any diagnostic instrumentation's effects.
+  **Progress:** on one real 27B layer-0 QKV input, baseline and split 4 each
+  produced bit-identical F16 and F32 outputs across 100 repeated launches in
+  each of two fresh processes, with the outputs also matching across processes.
+  A synthetic four-thread/four-stream split-4 fixture passed 64 independent
+  launches per stream against a host reference, and the synthetic split
+  fixture alternates inputs across 16 fresh-workspace launches for each split.
+  This covers isolated projections, not the entire decoder or allocator.
+  In serving, one prompt repeated six times in each of three fresh processes
+  produced stable IDs per mode (18/18 baseline, 18/18 split 4), though top
+  logprobs differed across processes. With three prompts interleaved twice per
+  process, **baseline itself** produced two different completions on two
+  prompts across three fresh processes, each divergence at a near tie; split 4
+  happened to remain stable in that run. Thus the earlier split-4 A/B variation
+  cannot be attributed to its workspace from these data. A separate
+  teacher-forced full-logit replay of the first near-tie was numerically identical
+  across three fresh processes within each mode, but differed between modes
+  (max/RMS 0.04883/0.005499). These cases do not prove general determinism or
+  rule out a split race. Host artifacts `gemv4-repeat-serving`,
+  `gemv4-repeat-mixed` and `qwen4-oracle/{qkv-repeat-*,serving-repeat-*}`;
+  analyzers `tests/qwen35_repeat_summary.py` and
+  `tests/qwen35_compare_serving_probe.py`.
 - **Then test upstream-style shape selection and workspace reuse.** Profile
   the pinned upstream occupancy/shape and k-split selection on supported
   devices, including actual dispatch, shared memory, workspace lifetime and

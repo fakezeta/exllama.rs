@@ -4933,13 +4933,30 @@ fn cuda_upstream_fp32_gemv4_matches_host_and_validates_geometry() {
                 .unwrap()
         };
         // Repeated fresh workspaces exercise counter initialization and retirement.
-        for _ in 0..3 {
+        let mut first: Option<Vec<f32>> = None;
+        let mut first_alternate: Option<Vec<f32>> = None;
+        let alternate = xt.neg().unwrap();
+        for _ in 0..16 {
             let y = execute(&xt).to_vec1::<f32>().unwrap();
+            if let Some(previous) = &first {
+                assert_eq!(y, *previous, "split {split} changed across launches");
+            } else {
+                first = Some(y.clone());
+            }
             for (a, b) in y.iter().zip(&expected) {
                 assert!(
                     (a - b).abs() < 0.01 + 0.002 * b.abs(),
                     "split {split}: {a} vs {b}"
                 );
+            }
+            let other = execute(&alternate).to_vec1::<f32>().unwrap();
+            if let Some(previous) = &first_alternate {
+                assert_eq!(
+                    other, *previous,
+                    "split {split} changed after intervening input"
+                );
+            } else {
+                first_alternate = Some(other);
             }
             let yh = execute(&xt.to_dtype(DType::F16).unwrap())
                 .to_dtype(DType::F32)
@@ -4966,6 +4983,79 @@ fn cuda_upstream_fp32_gemv4_matches_host_and_validates_geometry() {
         .narrow(0, layout.k, layout.k)
         .unwrap();
     assert!(run(&offset, layout, 2).is_none());
+}
+
+/// Independent CUDA streams must never share split counters or partials.
+#[cfg(all(test, feature = "gpu-cuda"))]
+#[test]
+fn cuda_upstream_fp32_gemv4_concurrent_streams_isolated() {
+    use crate::exl3::{codebook_lut_f32, Codebook};
+    use std::sync::{Arc, Barrier};
+    let layout = PackedLayout {
+        k: 1024,
+        n: 256,
+        tiles_k: 64,
+        tiles_n: 16,
+        words_per_tile: 64,
+        k_bits_int: 4,
+        k_half: false,
+    };
+    let mut seed = 0xbaf1_7482_a010_9191u64;
+    let words: Vec<u32> = (0..layout.tiles_k * layout.tiles_n * layout.words_per_tile / 2)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u32
+        })
+        .collect();
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for lane in 0..4usize {
+        let words = words.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let dev = candle_core::Device::new_cuda(0).expect("CUDA device required");
+            let x: Vec<f32> = (0..layout.k)
+                .map(|i| (((i * 7 + lane * 11) % 31) as f32 - 15.0) / 32.0)
+                .collect();
+            let scales = vec![1.0f32; layout.k];
+            let output_scales = vec![1.0f32; layout.n];
+            let lut = codebook_lut_f32(Codebook::Mul1);
+            let rotated = input_hadamard_f32(&x, &scales).unwrap();
+            let t = crate::exl3::packed_dot_host_impl(&words, layout, &lut, &rotated).unwrap();
+            let expected = output_hadamard_scale_f32(&t, &output_scales).unwrap();
+            let wt = Tensor::from_slice(&words, words.len(), &dev).unwrap();
+            let xt = Tensor::from_slice(&x, x.len(), &dev).unwrap();
+            let sf = Tensor::ones(layout.k, DType::F16, &dev).unwrap();
+            let vf = Tensor::ones(layout.n, DType::F16, &dev).unwrap();
+            let mut first: Option<Vec<f32>> = None;
+            barrier.wait();
+            for _ in 0..64 {
+                let got = crate::gpu::upstream_fp32_gemv::try_gemv_split(
+                    &wt, &xt, &sf, &vf, layout, 2, 4,
+                )
+                .unwrap()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+                for (a, b) in got.iter().zip(&expected) {
+                    assert!(
+                        (a - b).abs() < 0.01 + 0.002 * b.abs(),
+                        "lane {lane}: {a} vs {b}"
+                    );
+                }
+                if let Some(previous) = &first {
+                    assert_eq!(got, *previous, "lane {lane} changed");
+                } else {
+                    first = Some(got);
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("CUDA lane failed");
+    }
 }
 
 #[cfg(all(test, feature = "gpu-cuda"))]

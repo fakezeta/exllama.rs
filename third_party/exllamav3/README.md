@@ -164,8 +164,10 @@ CUDA 13.0/MSVC generated source SHA-256
 `0db02956277c07c1ed93f22c2440547485c3a76a2a99233b5cb3ba31579aa753` and PTX
 SHA-256 `6e4e7236019fbca2b37b9257a00188b67e7388816bf6c983dd5c457d097fbe02`.
 The serial real-CUDA `cuda_upstream_fp32_gemv4_matches_host_and_validates_geometry`
-test checks synthetic parity, repeated split workspaces, FP16 rounding and fail-closed geometry; the
-opt-in `cuda_real_qkv_projection_matches_upstream` checks the real 27B layer-0
+test checks synthetic parity, repeated split workspaces, FP16 rounding and
+fail-closed geometry; `cuda_upstream_fp32_gemv4_concurrent_streams_isolated`
+checks four independent CUDA streams with separate workspaces and input data.
+The opt-in `cuda_real_qkv_projection_matches_upstream` checks the real 27B layer-0
 QKV oracle. See `IMPROVEMENT_PLAN.md` for matched serving throughput, memory,
 and observed output drift. Do not promote the option on those short runs alone.
 

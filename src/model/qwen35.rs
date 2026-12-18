@@ -2673,7 +2673,13 @@ mod tests {
         let model = any
             .downcast::<Qwen35>()
             .unwrap_or_else(|_| panic!("expected Qwen3.5"));
+        let repeats: usize = std::env::var("MATCHED_PROJECTION_REPEATS")
+            .unwrap_or_else(|_| "1".into())
+            .parse()
+            .expect("MATCHED_PROJECTION_REPEATS must be an integer");
+        assert!((1..=1000).contains(&repeats));
         let mut outputs = Vec::new();
+        let mut repeat_stats = Vec::new();
         for dtype in [candle_core::DType::F16, candle_core::DType::F32] {
             let actual = model
                 .gpu
@@ -2711,12 +2717,44 @@ mod tests {
                 0.25
             };
             assert!(max < tolerance, "QKV projection max delta {max}");
+            let mut changed_runs = 0usize;
+            let mut changed_values = 0usize;
+            let mut repeat_max = 0.0f32;
+            for _ in 1..repeats {
+                let other = model
+                    .gpu
+                    .as_ref()
+                    .unwrap()
+                    .projection_for_test("layers.0.linear_attn.in_proj_qkv", &input, dtype)
+                    .unwrap();
+                assert_eq!(other.len(), actual.len());
+                let mut changed = 0;
+                for (&a, &b) in actual.iter().zip(&other) {
+                    assert!(
+                        a.is_finite() && b.is_finite(),
+                        "non-finite projection output"
+                    );
+                    if a.to_bits() != b.to_bits() {
+                        changed += 1;
+                        repeat_max = repeat_max.max((a - b).abs());
+                    }
+                }
+                if changed > 0 {
+                    changed_runs += 1;
+                    changed_values += changed;
+                }
+            }
+            eprintln!("PROJECTION_REPEAT dtype={dtype:?} repeats={repeats} changed_runs={changed_runs} changed_values={changed_values} max_delta={repeat_max}");
+            if std::env::var("MATCHED_REQUIRE_DETERMINISM").as_deref() == Ok("1") {
+                assert_eq!(changed_runs, 0, "projection is not bit-repeatable");
+            }
+            repeat_stats.push(serde_json::json!({"dtype":format!("{dtype:?}"), "repeats":repeats,"changed_runs":changed_runs,"changed_values":changed_values,"max_delta":repeat_max}));
             outputs.push(actual);
         }
         if let Some(output) = std::env::var_os("MATCHED_PROJECTION_OUTPUT") {
             std::fs::write(
                 output,
-                serde_json::to_vec(&serde_json::json!({"f16":outputs[0], "f32":outputs[1]}))
+                serde_json::to_vec(&serde_json::json!({"f16":outputs[0], "f32":outputs[1], "repeat_stats":repeat_stats}))
                     .unwrap(),
             )
             .unwrap();

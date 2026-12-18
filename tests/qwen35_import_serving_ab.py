@@ -35,8 +35,9 @@ prompts = ['List the integers from one to one hundred, spelled out in English, w
 selected = set(os.environ.get('MATCHED_MODELS', '2B,27B').split(','))
 prompt_indices = [int(i) for i in os.environ.get('MATCHED_PROMPTS', '0,1,2').split(',')]
 repeats = int(os.environ.get('MATCHED_REPEATS', '2'))
+request_repeats = int(os.environ.get('MATCHED_REQUEST_REPEATS', '1'))
 splits = [int(i) for i in os.environ.get('MATCHED_IMPORT_SPLITS', '1').split(',')]
-if selected - models.keys() or repeats < 1 or any(i < 0 or i >= len(prompts) for i in prompt_indices) or any(i < 1 or i > 16 for i in splits) or len(set(splits)) != len(splits):
+if selected - models.keys() or repeats < 1 or request_repeats < 1 or any(i < 0 or i >= len(prompts) for i in prompt_indices) or any(i < 1 or i > 16 for i in splits) or len(set(splits)) != len(splits):
     raise SystemExit('invalid MATCHED_MODELS, MATCHED_PROMPTS, or MATCHED_REPEATS')
 for model, path in models.items():
     if model not in selected:
@@ -84,7 +85,7 @@ for model, path in models.items():
                         else:
                             raise RuntimeError('server not ready')
                         warm = chat('Name twelve animals in a comma-separated list.',16)
-                        results = [chat(prompts[i],64) for i in prompt_indices]
+                        results = [chat(prompts[i],64) for _ in range(request_repeats) for i in prompt_indices]
                         (out / (name+'.json')).write_text(json.dumps({'model':path, 'warm':warm, 'results':results,'peak_mib':peak[0]}))
                     finally:
                         p.terminate()
