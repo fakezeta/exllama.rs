@@ -5,6 +5,7 @@ Usage: python qwen35_upstream_projection.py CHECKPOINT STAGE_JSON OUTPUT_JSON
 """
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import sys
 import torch
@@ -29,9 +30,15 @@ with ExitStack() as stack:
     x = x_cpu.cuda().reshape(1,-1)
     temp = torch.empty_like(x)
     y = torch.empty((1,svh.numel()),dtype=torch.float16,device='cuda')
+    yf = torch.empty((1,svh.numel()),dtype=torch.float32,device='cuda')
     shape = ext.exl3_gemm(x,tr,y,suh,temp,svh,0,cb=='mcg',cb=='mul1',0)
+    shape_f32 = ext.exl3_gemm(x,tr,yf,suh,temp,svh,0,cb=='mcg',cb=='mul1',0)
     torch.cuda.synchronize()
     data = {'prefix':prefix,'input':x_cpu.float().tolist(), 'output':y.float().cpu().reshape(-1).tolist(),
-            'trellis_shape':list(tr.shape),'codebook':cb,'kernel_shape':int(shape)}
+            'output_f32':yf.cpu().reshape(-1).tolist(), 'trellis_shape':list(tr.shape),
+            'codebook':cb,'kernel_shape':int(shape),'kernel_shape_f32':int(shape_f32),
+            'compute_capability':list(torch.cuda.get_device_capability()),
+            'EXL3_FP32_GEMV':os.environ.get('EXL3_FP32_GEMV'),
+            'EXL3_INT8_GEMV':os.environ.get('EXL3_INT8_GEMV')}
 output.write_text(json.dumps(data,allow_nan=False))
 print('FIXTURE_COMPLETE',output,'trellis',data['trellis_shape'],'codebook',cb,'kernel',shape,flush=True)

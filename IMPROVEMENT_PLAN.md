@@ -503,9 +503,21 @@ packed replay is not production-validated.
   delta 0.03125/0.001641, Rust F32 0.01880/0.001064 (10,240 outputs).
   Against an FP64 dot of Rust's **FP32-dequantized** weights, upstream F16
   max/RMS was 0.01585/0.000906, Rust F16 0.03870/0.001487, and Rust F32
-  0.00480/0.000581. This is a useful isolated precision reference, not a
-  full-FP64 dequantization or whole-model accuracy claim; output precision and
-  potentially selected kernels differ, and no timing comparison was made.
+  0.00480/0.000581. A follow-up using the same inputs and weights with upstream
+  FP32 output measured 0.00229/0.000247, closer to this reference than Rust
+  FP32. Upstream FP16 output was exactly FP16-rounded upstream FP32 for all
+  10,240 outputs; Rust FP16 differed from FP16-rounded Rust FP32 for 5,508
+  outputs (max delta 0.03125), showing that its output-dtype paths do more
+  than round the same intermediate. These are fixture-specific findings, not
+  evidence of general whole-model accuracy. Disabling upstream FP32 GEMV alone
+  also permits its default INT8 GEMV and produced a much larger RMS error
+  (0.00911 FP16); disabling **both** produced a shape-4 GEMM and RMS error
+  0.001286 FP16 / 0.000428 FP32. The upstream default dispatcher prefers its
+  FP32 GEMV on Blackwell for this 4-bpw shape, but return code 0 alone does not
+  prove kernel selection; confirm with trace/profiling before attributing the
+  difference. This is a useful isolated precision reference, not a full-FP64
+  dequantization or whole-model accuracy claim; output precision and selected
+  kernels differ, and no timing comparison was made.
   The opt-in oracle, CUDA test, CPU reference and analyzer are
   `tests/qwen35_upstream_projection.py`, `cuda_real_qkv_projection_matches_upstream`,
   `qwen35_real_qkv_f64_dot_reference`, and `tests/qwen35_compare_projection.py`.
