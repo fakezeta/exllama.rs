@@ -1388,6 +1388,8 @@ pub(crate) struct GpuRunner {
     layer_injection: Option<(usize, Tensor)>,
     #[cfg(all(test, feature = "gpu-cuda"))]
     trace_stage_layer: usize,
+    #[cfg(all(test, feature = "gpu-cuda"))]
+    decode_profile: Option<[(usize, Duration); 3]>,
     mtp_profile: Option<[(usize, Duration); MtpPhase::ALL.len()]>,
     /// Per-instance image prompt (multimodal requests). Forces the eager
     /// per-token path: batched prefill and CUDA graphs assume plain text.
@@ -1417,6 +1419,46 @@ pub(crate) struct GpuRunner {
 
 #[cfg(all(test, feature = "gpu-cuda"))]
 impl GpuRunner {
+    pub(crate) fn begin_decode_profile_for_test(&mut self) {
+        self.decode_profile = Some([(0, Duration::ZERO); 3]);
+    }
+
+    pub(crate) fn take_decode_profile_for_test(
+        &mut self,
+    ) -> Option<Vec<(&'static str, usize, f64)>> {
+        let stats = self.decode_profile.take()?;
+        Some(
+            ["gdn", "attention", "mlp"]
+                .into_iter()
+                .zip(stats)
+                .map(|(name, (count, time))| (name, count, time.as_secs_f64()))
+                .collect(),
+        )
+    }
+
+    fn decode_profile_start_for_test(&self) -> Result<Option<Instant>, String> {
+        if self.decode_profile.is_none() {
+            return Ok(None);
+        }
+        self.synchronize()?;
+        Ok(Some(Instant::now()))
+    }
+
+    fn decode_profile_end_for_test(
+        &mut self,
+        phase: usize,
+        start: Option<Instant>,
+    ) -> Result<(), String> {
+        if let Some(start) = start {
+            self.synchronize()?;
+            if let Some(stats) = &mut self.decode_profile {
+                stats[phase].0 += 1;
+                stats[phase].1 += start.elapsed();
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn begin_layer_trace_for_test(&mut self, stage_layer: usize) {
         self.trace_stage_layer = stage_layer;
         self.layer_trace = Some(Vec::new());
@@ -1664,6 +1706,8 @@ impl GpuRunner {
             layer_injection: None,
             #[cfg(all(test, feature = "gpu-cuda"))]
             trace_stage_layer: 0,
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            decode_profile: None,
             mtp_profile: None,
             visual_prompt: None,
             #[cfg(feature = "gpu-cuda")]
@@ -4119,6 +4163,8 @@ impl GpuRunner {
         let time = self.mtp_profile_start()?;
         let mut full_idx = 0usize;
         for i in 0..cfg.num_layers {
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            let profile_start = self.decode_profile_start_for_test()?;
             let (attn, next_full) = if w.is_full(i) {
                 (
                     self.forward_full_attn(
@@ -4133,6 +4179,10 @@ impl GpuRunner {
                 (self.forward_linear_attn(i, &x)?, full_idx)
             };
             full_idx = next_full;
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            self.decode_profile_end_for_test(usize::from(w.is_full(i)), profile_start)?;
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            let profile_start = self.decode_profile_start_for_test()?;
             #[cfg(all(test, feature = "gpu-cuda"))]
             if i == 0 {
                 trace_first_row(&mut self.layer_trace, "layer 0 attention output", &attn)?;
@@ -4163,6 +4213,8 @@ impl GpuRunner {
                 trace_first_row(&mut self.layer_trace, "selected mlp output", &mlp)?;
             }
             x = x.add(&mlp).ce()?;
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            self.decode_profile_end_for_test(2, profile_start)?;
             if let Some(tap) = taps.get(i) {
                 let tap = tap.to_dtype(x.dtype()).ce()?;
                 x = x.add(&tap).ce()?;

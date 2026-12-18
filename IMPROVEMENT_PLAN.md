@@ -371,6 +371,32 @@ known-good fallback until each replacement passes its gates.
   independent of GEMV implementation; do not assume either component explains
   the entire end-to-end gap. Prototype graph or attention replacements only
   after their own parity, lifetime and real-CUDA gates.
+  **Initial synchronized wall-time probe:** opt-in `MATCHED_DECODE_PROFILE=1`
+  profiles steps 9–64 of the direct teacher-forced harness, synchronizing around
+  each component. One fresh process per leg, FP16 recurrent state, FP32 Rust
+  activations, 1024-token cache and full-logit host transfer, produced:
+
+  | model / path | GDN ms/token | attention ms/token | MLP ms/token | instrumented total ms/token | uninstrumented total ms/token |
+  |---|---:|---:|---:|---:|---:|
+  | 2B upstream | 1.63 | 0.70 | 2.46 | 9.13 | 5.66 |
+  | 2B Rust eager | 6.60 | 3.56 | 4.05 | 28.30 | 27.11 |
+  | 27B upstream | 9.89 | 3.67 | 24.07 | 47.42 | 36.38 |
+  | 27B Rust eager | 19.49 | 10.12 | 30.48 | 63.20 | 51.72 |
+
+  The wrappers preserved teacher-forced argmax IDs against each uninstrumented
+  leg, but full-logit equality was not checked. Synchronization and Python/Rust
+  wrapper overhead substantially perturb timing (upstream +61%/+30%, Rust
+  +4%/+22% total for 2B/27B), and the boundaries differ: Rust attention/GDN
+  includes input normalization and Rust MLP includes its norm/residual adds;
+  upstream wrappers exclude those. These are host wall-time diagnostics, not
+  GPU kernel timings or additive per-component speedups. They make attention
+  and GDN worthwhile profiling candidates alongside MLP, not proof of a
+  particular kernel bottleneck. Next obtain matched GPU-event/kernel traces,
+  equivalent boundaries and repeated measurements; capture unprofiled logit
+  parity and memory/allocation timelines. Artifacts: host
+  `decode-stage-profile` and `decode-stage-unprofiled`; analyzer
+  `tests/qwen35_profile_summary.py`; Rust test executable SHA-256
+  `11268e0aeb3bc41b915308f4cd682529659335b818871b19c8ec8a57821d2b59`.
 - **Promotion decision:** require reproducible supported-shape numerical and
   state-isolation tests; characterized drift and repeatability across workloads;
   graph capture/recapture or an explicit acceptable fallback policy; and

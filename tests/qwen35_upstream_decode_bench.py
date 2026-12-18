@@ -38,6 +38,30 @@ if os.environ.get('MATCHED_UPSTREAM_LOGITS_F32') == '1':
         raise ValueError('head does not support diagnostic FP32 logits')
     head.inner.default_out_dtype = torch.float32
 prompt = [9419, 11, 1814, 0, 198, 64, 65, 66] * 4
+profile = os.environ.get('MATCHED_DECODE_PROFILE') == '1'
+if profile and (os.environ.get('MATCHED_LAYER_TRACE_INDEX') or os.environ.get('MATCHED_INJECT_MODE')):
+    raise ValueError('profile cannot be combined with tracing or injection')
+profile_active = [False]
+profile_stats = {'gdn':[0,0.0], 'attention':[0,0.0], 'mlp':[0,0.0]}
+profile_patched = []
+if profile:
+    for block in model.modules:
+        if not re.fullmatch(r'model\.language_model\.layers\.(\d+)', block.key or ''):
+            continue
+        for component, phase in ((block.attn, 'gdn' if type(block.attn).__name__ == 'GatedDeltaNet' else 'attention'), (block.mlp, 'mlp')):
+            original = component.forward
+            def profile_wrapper(x, *args, original=original, phase=phase, **kwargs):
+                if not profile_active[0]:
+                    return original(x, *args, **kwargs)
+                torch.cuda.synchronize()
+                t = time.perf_counter()
+                result = original(x, *args, **kwargs)
+                torch.cuda.synchronize()
+                profile_stats[phase][0] += 1
+                profile_stats[phase][1] += time.perf_counter() - t
+                return result
+            component.forward = profile_wrapper
+            profile_patched.append(component)
 params = {'attn_mode': 'flash_attn', 'cache': cache, 'past_len': 0, 'batch_shape': (1, 1024)}
 torch.cuda.synchronize()
 start = time.perf_counter()
@@ -277,6 +301,8 @@ with torch.inference_mode():
     ids=[]
     step_seconds=[]
     for i in range(64):
+        if profile and i == 8:
+            profile_active[0] = True
         step_start = time.perf_counter()
         ids.append(token)
         logits = step(prompt[i % 8],len(prompt)+i, trace=trace_index == i + 1,
@@ -286,9 +312,11 @@ with torch.inference_mode():
         token = int(logits.argmax())
         step_seconds.append(time.perf_counter() - step_start)
     elapsed = time.perf_counter() - start
+for component in profile_patched:
+    del component.forward
 if states:
     for state in states:
         state.free()
 with open(out,'w') as f:
-    json.dump({'prompt':prompt,'ids':ids,'prefill_s':prefill_s,'decode_s':elapsed,'decode_tokens':64,'step_seconds':step_seconds,'probe_index':probe_index,'probe_logits':probe_logits,'upstream_logits_dtypes':sorted(observed_dtypes),'recurrent_dtype':recurrent_dtype,'layer_trace_index':trace_index,'layer_trace':layer_trace if trace_index is not None else None,'stage_trace':stage_trace if trace_index is not None else None,'injection_mode':inject_mode,'injection_layer':inject_layer if inject_mode else None}, f)
+    json.dump({'prompt':prompt,'ids':ids,'prefill_s':prefill_s,'decode_s':elapsed,'decode_tokens':64,'step_seconds':step_seconds,'probe_index':probe_index,'probe_logits':probe_logits,'upstream_logits_dtypes':sorted(observed_dtypes),'recurrent_dtype':recurrent_dtype,'layer_trace_index':trace_index,'layer_trace':layer_trace if trace_index is not None else None,'stage_trace':stage_trace if trace_index is not None else None,'injection_mode':inject_mode,'injection_layer':inject_layer if inject_mode else None,'decode_profile':profile_stats if profile else None}, f)
 print(f'MATCHED_DECODE elapsed={elapsed:.6f} tok_per_s={64/elapsed:.3f}',flush=True)
