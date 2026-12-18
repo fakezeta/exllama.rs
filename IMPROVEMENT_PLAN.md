@@ -573,6 +573,24 @@ known-good fallback until each replacement passes its gates.
   ignored `cuda_pair_concurrent_memory_probe`. Longer contexts, grouped
   batching, asynchronous HTTP allocation lifetimes, mixed formats, and full
   decoder parity against upstream remain open before considering promotion.
+
+  **Paired decoder vs pinned upstream:** two fresh processes per leg on each
+  model, fixed teacher-forced prompt and 64 predictions, FP16 activations and
+  recurrent state, imported split 4, with full logits captured at index 6.
+  Paired and unpaired Rust matched all 64 prediction IDs and the captured
+  full logits exactly in each matched repeat. Against upstream, 2B matched
+  all IDs (index-6 max/RMS logit difference 0.0391/0.00634); 27B had one ID
+  mismatch at index 23 in both Rust modes (index-6 max/RMS 0.4551/0.0641).
+  Upstream repeats matched each other. Matching one full-logit snapshot does
+  not prove all-step logits or free-running output parity. Last-56 diagnostic
+  rates with full-logit readback were 27B upstream 27.46, Rust unpaired
+  21.23–21.27 and paired 21.60–21.64 tok/s; this is not serving throughput and
+  the pair-on/off legs were collected in separate groups, not interleaved.
+  Peak sampled device VRAM: upstream 13915 MiB, Rust 15239 MiB for both pair
+  modes. The upstream decoder gap and full-model drift remain open. Artifacts
+  host `pair-upstream-decoder` and `pair-unpaired-decoder`, analyzer
+  `tests/qwen35_pair_decoder_summary.py`; Rust test binary SHA-256
+  `db44cbe320182f2c92674a778f028692f47824c57bc20749ee8508b381b08a53`.
   - Map every Rust consumer and last use of projection output, including
     concurrent lanes/requests, asynchronous launches, graph capture/replay,
     snapshots, cancellation, fallback and error paths. Design scoped leases or

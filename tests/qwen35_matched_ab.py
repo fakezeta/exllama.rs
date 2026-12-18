@@ -24,7 +24,7 @@ test = max(tests, key=os.path.getmtime)
 print('RUST_TEST',test,'SHA256',hashlib.sha256(Path(test).read_bytes()).hexdigest(),flush=True)
 base = dict(os.environ)
 # Do not inherit a developer's graph override into the upstream default leg.
-for key in ('EXL3_BC_GDN', 'EXL3_BC_ATTN', 'EXLLAMA_UPSTREAM_FP32_GEMV'):
+for key in ('EXL3_BC_GDN', 'EXL3_BC_ATTN', 'EXLLAMA_UPSTREAM_FP32_GEMV', 'EXLLAMA_UPSTREAM_PAIR_GEMV'):
     base.pop(key, None)
 base['PYTHONPATH'] = base['UPSTREAM_SRC']
 base['EXL3_BC_ATTN_TRACE'] = '1'
@@ -51,6 +51,8 @@ for label, model in models.items():
             else:
                 if mode == 'rust-upstream4':
                     env['EXLLAMA_UPSTREAM_FP32_GEMV'] = '1'
+                    if base.get('MATCHED_PAIR_GEMV') == '1':
+                        env['EXLLAMA_UPSTREAM_PAIR_GEMV'] = '1'
                 env.update(EXLLAMA_BASELINE_MODEL=model, EXLLAMA_BASELINE_OUTPUT=str(result), EXLLAMA_CUDA_GRAPH='1' if mode=='rust-graph' else '0')
                 cmd=[test,'cuda_matched_decode_benchmark','--ignored','--test-threads=1','--nocapture']
             peak=[0]
