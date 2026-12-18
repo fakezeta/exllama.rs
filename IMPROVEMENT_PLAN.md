@@ -453,8 +453,32 @@ known-good fallback until each replacement passes its gates.
   `f63834dcf027ca144cd00a1c3999bf227ec61be70196aaa43cf968667f64b1b4`.
   The data prioritizes projection/fusion and GDN work for further shape-level
   attribution; it does not rule out attention or justify default promotion.
-  Next trace Rust kernels and match projection shapes, launch counts and graph
-  boundaries; retain opt-in status and measure allocation lifetimes.
+
+  A subsequent 27B real-weight, fixed-FP16-input shape diagnostic compared
+  four representative projections. Each leg ran five CUDA-event samples of
+  32 launches on one repeatedly reused weight; upstream reused output and
+  scratch while Rust allocated output (and split workspace) per call. Thus the
+  event spans can include different host-submission and allocation behavior and
+  cache residency; **they are not matched kernel-only timings**. All four
+  per-projection argmax IDs matched upstream. For layer-0 QKV (5120→10240,
+  4-bpw/mul1), upstream's median was 68.86 µs, Rust baseline 138.19 µs and
+  split 4 132.89 µs; max/RMS output differences vs upstream were
+  0.001465/0.000193 baseline and 0.000244/0.00000411 split 4. For the
+  17408→5120 down projection, the import is ineligible (`k > 8192`) and all
+  Rust variants produced the identical fallback output, yet measured medians
+  ranged from 135 to 239 µs across these separate processes. This large
+  same-path spread shows why the event timings cannot justify a kernel or
+  default-policy decision. Results and exact weights are in host
+  `qwen4-oracle/shape-{upstream,rust-*}.json`; drivers
+  `tests/qwen35_projection_shapes.py`,
+  `cuda_real_projection_shape_benchmark` and
+  `tests/qwen35_projection_shapes_summary.py`. Rust device test was run
+  serially; no full-model accuracy or serving claim is implied.
+
+  Next trace Rust kernels and match projection shapes, launch counts, buffer
+  reuse and graph boundaries; characterize clock/allocator effects and retain
+  opt-in status. Compare repeated, interleaved process runs with both sides'
+  workspace lifetimes matched before inferring an upstream kernel speed ratio.
 - **Promotion decision:** require reproducible supported-shape numerical and
   state-isolation tests; characterized drift and repeatability across workloads;
   graph capture/recapture or an explicit acceptable fallback policy; and

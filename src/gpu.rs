@@ -8138,6 +8138,95 @@ mod tests {
         }
     }
 
+    /// Same real weights and fixed FP16 inputs as qwen35_projection_shapes.py.
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    #[ignore = "requires EXLLAMA_TEST_PACKED_MTP_MODEL and MATCHED_SHAPE_OUTPUT"]
+    fn cuda_real_projection_shape_benchmark() {
+        use candle_core::cuda_backend::cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT;
+        let dir =
+            std::env::var("EXLLAMA_TEST_PACKED_MTP_MODEL").expect("EXLLAMA_TEST_PACKED_MTP_MODEL");
+        let output = std::env::var_os("MATCHED_SHAPE_OUTPUT").expect("MATCHED_SHAPE_OUTPUT");
+        assert_eq!(crate::compute::init("gpu", 4), crate::compute::Backend::Gpu);
+        let mut model = crate::model::load(
+            &dir,
+            128,
+            4,
+            "packed",
+            crate::model::GpuWeightMode::Packed,
+            None,
+            crate::vision::Mode::Off,
+        )
+        .unwrap();
+        let runner = (&mut *model.decoder as &mut dyn std::any::Any)
+            .downcast_mut::<crate::model::qwen35::Qwen35>()
+            .unwrap()
+            .cuda_runner_for_test();
+        let w = &runner.weights;
+        let Device::Cuda(device) = &w.device else {
+            panic!("CUDA model required")
+        };
+        let stream = device.cuda_stream();
+        let names = [
+            "layers.20.mlp.gate_proj",
+            "layers.0.linear_attn.in_proj_qkv",
+            "layers.0.linear_attn.out_proj",
+            "layers.10.mlp.down_proj",
+        ];
+        let mut results = Vec::new();
+        for name in names {
+            let QuantWeight::Packed {
+                layout, codebook, ..
+            } = w.q(name).expect("packed weight")
+            else {
+                panic!("expected packed projection")
+            };
+            let k = layout.k;
+            let x: Vec<f32> = (0..k)
+                .map(|i| (((i * 13) % 31) as f32 - 15.0) / 32.0)
+                .collect();
+            let x = Tensor::from_vec(x, (k,), &w.device)
+                .unwrap()
+                .to_dtype(DType::F16)
+                .unwrap();
+            for _ in 0..8 {
+                w.linear(name, &x).unwrap();
+            }
+            stream.synchronize().unwrap();
+            let mut timings = Vec::new();
+            for _ in 0..5 {
+                let begin = stream.record_event(Some(CU_EVENT_DEFAULT)).unwrap();
+                for _ in 0..32 {
+                    w.linear(name, &x).unwrap();
+                }
+                let end = stream.record_event(Some(CU_EVENT_DEFAULT)).unwrap();
+                timings.push(f64::from(begin.elapsed_ms(&end).unwrap()) * 1000.0 / 32.0);
+            }
+            timings.sort_by(f64::total_cmp);
+            let y = w
+                .linear(name, &x)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            eprintln!(
+                "SHAPE_BENCH {name} {}x{} words={} cb={} median_us={:.3}",
+                layout.k,
+                layout.n,
+                layout.words_per_tile,
+                codebook.id(),
+                timings[2]
+            );
+            results.push(serde_json::json!({"name":name,"k":layout.k,"n":layout.n,"words":layout.words_per_tile,"codebook":codebook.id(),"timings_us":timings,"output":y}));
+        }
+        std::fs::write(
+            output,
+            serde_json::to_vec(&serde_json::json!({"results":results})).unwrap(),
+        )
+        .unwrap();
+    }
+
     /// Same actual-weight, shape-weighted protocol as the upstream Python
     /// harness. CUDA events include work between launches, not checkpoint load.
     #[cfg(feature = "gpu-cuda")]
