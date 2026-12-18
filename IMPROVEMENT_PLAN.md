@@ -75,16 +75,15 @@ for the historical checklist, see the [archive](docs/archive/todo.md).
 
 ## Open priorities
 
-**Execution order:** First land the compact CUDA graph correctness fix from
-G5a as a standalone change. Revalidate repeated replay and recapture after
-prefill on CUDA with the unchanged parity fixture and a matched 2B eager/graph
-A/B. Keep replay opt-in. Once that gate passes, start the architecture roadmap
-below with the eager Qwen3.5 baseline. Full G5 completion is not a prerequisite.
-
-Defer G5b (higher batch ceilings) and G5c (AOT paged attention and quantized-KV
-MTP graphs) until the runtime boundary is in place. The remaining large-model
-graph performance and peak-VRAM work stays open under G5a but does not block the
-architecture roadmap.
+**Execution order:** The G5a compact correctness gate and the model-owned
+runtime boundary have landed; graphs remain opt-in. The matched upstream
+benchmark below now makes **upstream-aligned Qwen3.5 decode the next performance
+priority**, alongside the approved Qwen4 correctness pilot. Execute the staged
+import and attribution plan below before optimizing the current whole-forward
+graph further. G5b batch-scale work and G5c quantized-KV/MTP work remain open;
+the FP16 paged-attention portion of G5c is an explicit candidate in the staged
+comparison, not a prerequisite to the first attribution step. Do not treat
+this ordering as evidence that any particular divergence caused the gap.
 
 ### Upstream-aligned architecture and import roadmap
 
@@ -290,6 +289,118 @@ See [AGENTS.md](AGENTS.md) and the [porting guide](docs/architecture.md#porting-
 Owner decisions before scheduling: pilot family and support matrix, import
 cadence, acceptable benchmark regressions, and migration vs invalidation of
 incompatible SSD state.
+
+### Upstream-aligned Qwen3.5 decode: benchmark-driven port plan
+
+**Goal:** close the measured decode and VRAM gap against pinned ExLlamaV3 while
+preserving the native Rust server, CPU-default build, original EXL3 weights,
+`Decoder` ownership boundary, and fail-closed fallback. The matched direct
+benchmark in G5 shows a gap, not its cause: do not assume the row-major GDN
+ring, graph capture granularity, or any single kernel is responsible. Work in
+small independently reversible imports and retain the current eager path as a
+known-good fallback until each replacement passes its gates.
+
+1. **Make the comparison diagnostic and reproducible.**
+   - Pin source revisions, toolchain, generated artifacts, checkpoint/config/
+     tokenizer hashes and device/driver; retain the current reference and
+     `qwen35_matched_ab.py` results. Record the exact Rust test binary and
+     upstream extension hashes, build flags, graph configuration, actual kernel
+     dispatch and whether any layers or caches are offloaded. Record clock,
+     free VRAM and concurrent processes before each serial CUDA run.
+   - Extend the existing harness to separate model load, warmup, graph build,
+     prefill, first decode and steady replay; capture both host wall time and
+     synchronized GPU timing, and per-stage/per-layer costs for EXL3 linear,
+     GDN/conv, attention/KV, MLP and sampling/transfer. Attribute peak and
+     retained allocations by weights, KV, recurrent state, scratch, graph
+     buffers and allocator reserve; report a timeline, not only sampled peak.
+     Instrumentation must be opt-in and its overhead measured.
+   - Use matched 2B and 27B checkpoints, cache/context lengths and dtypes,
+     identical fixed teacher-forced IDs, and a separately measured greedy
+     serving workload. Include both short requests and long replay, repeated
+     fresh processes and request recapture. Alternate A/B order, report all
+     samples and peak VRAM, and distinguish full-logit host transfer from
+     device sampling. The upstream BC-attn/GDN-off switch does not disable all
+     graphs; label each ablation precisely and verify it actually dispatches.
+   - Diagnose the existing 27B argmax mismatch at teacher-forced position 6:
+     compare full logits and per-layer activations for upstream default,
+     upstream BC-attn/GDN-off and both Rust paths. Record top-logit margins,
+     max/RMS errors and the first diverging operation; also compare FP32 vs
+     FP16 recurrent storage. One differing argmax is not evidence that either
+     implementation is wrong. **Exit:** reproducible timings and memory
+     attribution, trace-confirmed paths and a documented numerical divergence
+     or a clearly bounded remaining uncertainty.
+
+2. **Rehearse the upstream import contract on the highest-impact measured
+   component.** Inspect the pinned reference and its license, dependencies,
+   call sites, launch configuration, ABI, dtypes, strides, alignment, scratch,
+   stream/synchronization and graph lifetime requirements. Record exact source
+   hashes, provenance, local adaptations and generated PTX/cubin flags and
+   hashes; preserve attribution and keep the previous artifact for rollback.
+   Prefer an upstream kernel or a faithful native port over a new algorithm.
+   Python/Triton may generate or test artifacts during development, but must
+   not be needed to build or run the server. Provide model-free CPU fixtures,
+   fail-closed shape/device checks and a serial real-CUDA operation comparison
+   against upstream. Assemble changed PTX with `ptxas -arch=sm_80` and also
+   validate launches on the actual device. **Exit:** one real upstream source
+   import with reviewable provenance, numerical tests, actual dispatch proof
+   and a matched performance/memory A/B; a local fix merely inspired by
+   upstream does not satisfy this rehearsal.
+
+3. **Port the measured bottlenecks in priority order, one path at a time.**
+   - **Packed projections and MLP:** compare upstream EXL3 GEMM/GEMV, weight
+     layout, activation precision, fused operations, scratch and launch shapes
+     against local packed paths. Import or adapt the winning eligible upstream
+     paths without requantizing; test supported bitrates/codebooks, tails,
+     batch sizes and CPU references. Preserve the existing fallback.
+   - **GDN and convolution:** compare recurrence precision, fused decode,
+     temporary per-layer pools, convolution layout and workspace lifetimes.
+     Only change the row-major circular ring if an attributable upstream port
+     wins; if changed, explicitly migrate or invalidate incompatible RAM/SSD
+     snapshots and validate rollback, lane isolation, recapture and continuation.
+     Never restore the unsafe persistent arena without independent slot
+     ownership, release, exhaustion and cross-layer isolation tests.
+   - **Attention and KV:** implement the FP16 direct paged decode/prefill AOT
+     paths from G5c where supported, with direct numerical and layout tests;
+     then extend to packed quantized-KV direct paths and graph-safe MTP target
+     state as specified in G5c. Confirm no FP16 staging allocation on quantized
+     direct paths and preserve eager fallback for unsupported configurations.
+   - For each candidate, first establish isolated per-operation upstream parity,
+     then end-to-end fixed-ID logits/greedy comparisons and matched on/off
+     throughput **and** peak-VRAM measurements. Keep only changes whose
+     correctness and measured tradeoffs justify them; document precision drift
+     and unsupported shapes. Do not infer a production win from a smoke test.
+
+4. **Align graph granularity and memory management after attribution.** Map
+   upstream's captured component/block graphs, preallocated workspaces,
+   stable addresses, update parameters, cache keys and invalidation/recapture
+   rules onto the Rust runtime. Prototype component-level replay with no
+   per-token graph allocation churn; measure capture separately from steady
+   replay and include the existing whole-forward graph and eager baselines.
+   Validate long positions (including the known position-1,403 failure),
+   repeated requests, changing positions and sequence lengths, compact and
+   FP32 recurrent state, reset, snapshot/restore, ragged lanes, errors and
+   fallback. Quantized-KV/MTP replay follows G5c's explicit gates. Keep both
+   strategies opt-in until real-CUDA parity, stable peak VRAM, and repeatable
+   2B/27B serving wins are demonstrated; remove or retire an inferior path
+   only after rollback coverage and a documented decision.
+
+5. **Raise scale only after the single-lane paths are sound.** Complete G5b's
+   VRAM-guarded admission and decode-batch ceilings with eager fallback, then
+   exercise singleton, mixed-length/ragged, slot exhaustion/reuse and
+   cancellation/rollback workloads. Compare upstream and Rust aggregate and
+   per-lane throughput, latency, parity and VRAM at matched batch/context
+   sizes. Finish the quantized-KV/MTP and AOT work under G5c rather than
+   claiming upstream parity from the FP16 single-lane results alone.
+
+**Program acceptance:** fixed-token per-operation and end-to-end parity on
+model-free fixtures and opt-in real CUDA, with any remaining drift and changed
+greedy IDs explicitly characterized; no correctness, snapshot or isolation
+regression; trace-confirmed upstream-aligned paths and licensed reproducible
+artifacts; matched 2B/27B direct and serving benchmarks reporting throughput,
+latency and peak VRAM. Compare against both pinned upstream and the frozen Rust
+baseline. Upstream throughput is a target, not a guarantee or a substitute
+for correctness; record remaining gaps and fallback decisions rather than
+claiming completion from a single workload.
 
 ### Deferred serving and product work
 
