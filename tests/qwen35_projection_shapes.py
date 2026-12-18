@@ -20,7 +20,7 @@ from exllamav3.ext import exllamav3_ext as ext
 if len(sys.argv) != 3:
     raise SystemExit('usage: qwen35_projection_shapes.py CHECKPOINT OUTPUT_JSON')
 root, output = map(Path, sys.argv[1:])
-names = ['layers.20.mlp.gate_proj','layers.0.linear_attn.in_proj_qkv',
+names = ['layers.20.mlp.gate_proj','layers.20.mlp.up_proj','layers.0.linear_attn.in_proj_qkv',
          'layers.0.linear_attn.out_proj','layers.10.mlp.down_proj']
 results = []
 with ExitStack() as stack, torch.inference_mode():

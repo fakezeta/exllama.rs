@@ -5129,6 +5129,23 @@ fn cuda_upstream_fp32_gemv4_matches_host_and_validates_geometry() {
             }
         }
     }
+    let pair = |t1: &Tensor, layout: PackedLayout, split| {
+        crate::gpu::upstream_fp32_gemv_pair::pair(&xt, &wt, t1, &sf, &sf2, &vf, &vf2, layout, split)
+            .unwrap()
+    };
+    assert!(pair(&wt2, layout, 0).is_none());
+    assert!(pair(&wt2, PackedLayout { n: 255, ..layout }, 4).is_none());
+    assert!(pair(
+        &wt2,
+        PackedLayout {
+            k_half: true,
+            ..layout
+        },
+        4
+    )
+    .is_none());
+    let short = wt2.narrow(0, 0, wt2.elem_count() - 1).unwrap();
+    assert!(pair(&short, layout, 4).is_none());
     let mut too_small = cuda.alloc_zeros::<u32>(8192).unwrap();
     assert!(crate::gpu::upstream_fp32_gemv::try_gemv_split_reusing(
         &wt,
@@ -5152,6 +5169,97 @@ fn cuda_upstream_fp32_gemv4_matches_host_and_validates_geometry() {
         .narrow(0, layout.k, layout.k)
         .unwrap();
     assert!(run(&offset, layout, 2).is_none());
+}
+
+/// Paired launches own independent workspaces even across concurrent streams.
+#[cfg(all(test, feature = "gpu-cuda"))]
+#[test]
+fn cuda_upstream_fp32_gemv4_pair_concurrent_streams() {
+    use std::sync::{Arc, Barrier};
+    let layout = PackedLayout {
+        k: 1024,
+        n: 256,
+        tiles_k: 64,
+        tiles_n: 16,
+        words_per_tile: 64,
+        k_bits_int: 4,
+        k_half: false,
+    };
+    let mut seed = 0x3abd_77f1_5831_1234u64;
+    let words: Vec<u32> = (0..layout.tiles_k * layout.tiles_n * layout.words_per_tile / 2)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u32
+        })
+        .collect();
+    let words2: Vec<u32> = words.iter().map(|w| w.rotate_left(11)).collect();
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for lane in 0..4 {
+        let (words, words2, barrier) = (words.clone(), words2.clone(), Arc::clone(&barrier));
+        handles.push(std::thread::spawn(move || {
+            let dev = candle_core::Device::new_cuda(0).expect("CUDA device required");
+            let x: Vec<f32> = (0..layout.k)
+                .map(|i| (((i * 13 + lane * 7) % 31) as f32 - 15.0) / 32.0)
+                .collect();
+            let xt = Tensor::from_vec(x, layout.k, &dev)
+                .unwrap()
+                .to_dtype(if lane % 2 == 0 {
+                    DType::F16
+                } else {
+                    DType::F32
+                })
+                .unwrap();
+            let t0 = Tensor::from_slice(&words, words.len(), &dev).unwrap();
+            let t1 = Tensor::from_slice(&words2, words2.len(), &dev).unwrap();
+            let su = Tensor::ones(layout.k, DType::F16, &dev).unwrap();
+            let sv = Tensor::ones(layout.n, DType::F16, &dev).unwrap();
+            let sv2 = sv.neg().unwrap();
+            let splits = [2, 3, 4, 8];
+            let values = |x: Tensor| x.to_dtype(DType::F32).unwrap().to_vec1::<f32>().unwrap();
+            let expected: Vec<_> = splits
+                .into_iter()
+                .map(|split| {
+                    let a = crate::gpu::upstream_fp32_gemv::try_gemv_split(
+                        &t0, &xt, &su, &sv, layout, 2, split,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    let b = crate::gpu::upstream_fp32_gemv::try_gemv_split(
+                        &t1, &xt, &su, &sv2, layout, 2, split,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    (values(a), values(b))
+                })
+                .collect();
+            barrier.wait();
+            let mut pending = Vec::new();
+            for i in 0..128 {
+                let split = splits[i % 4];
+                pending.push(
+                    crate::gpu::upstream_fp32_gemv_pair::pair(
+                        &xt, &t0, &t1, &su, &su, &sv, &sv2, layout, split,
+                    )
+                    .unwrap()
+                    .unwrap(),
+                );
+            }
+            for (i, (a, b)) in pending.into_iter().enumerate() {
+                assert_eq!(values(a), expected[i % 4].0, "lane {lane} first projection");
+                assert_eq!(
+                    values(b),
+                    expected[i % 4].1,
+                    "lane {lane} second projection"
+                );
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
 }
 
 /// Independent CUDA streams must never share split counters or partials.

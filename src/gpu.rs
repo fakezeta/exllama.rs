@@ -8202,6 +8202,7 @@ mod tests {
             .unwrap()
             .to_dtype(DType::F16)
             .unwrap();
+        let mut oracle_rows = Vec::new();
         for split in [1, 4, 8] {
             let single = || {
                 (
@@ -8224,6 +8225,14 @@ mod tests {
             }
             let (g, u) = single();
             let (gp, up) = pair();
+            if std::env::var_os("MATCHED_PAIR_OUTPUT").is_some() {
+                for (name, tensor) in [
+                    ("layers.20.mlp.gate_proj", &gp),
+                    ("layers.20.mlp.up_proj", &up),
+                ] {
+                    oracle_rows.push(serde_json::json!({"name":name,"split":split,"k":gl.k,"n":gl.n,"words":gl.words_per_tile,"output":tensor.to_dtype(DType::F32).unwrap().to_vec1::<f32>().unwrap()}));
+                }
+            }
             for (a, b) in [(g, gp), (u, up)] {
                 assert_eq!(
                     a.to_dtype(DType::F32).unwrap().to_vec1::<f32>().unwrap(),
@@ -8252,6 +8261,13 @@ mod tests {
                 "PAIR_BENCH {}x{} split={split} single_us={:?} pair_us={:?} outputs_equal=true",
                 gl.k, gl.n, timings[0], timings[1]
             );
+        }
+        if let Some(path) = std::env::var_os("MATCHED_PAIR_OUTPUT") {
+            std::fs::write(
+                path,
+                serde_json::to_vec(&serde_json::json!({"results":oracle_rows})).unwrap(),
+            )
+            .unwrap();
         }
     }
 

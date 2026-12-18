@@ -461,9 +461,21 @@ known-good fallback until each replacement passes its gates.
   checkpoint uses MCG, which this mul1-only experiment cannot handle. Serial
   CUDA suite: 48 passed, 12 ignored. Host logs `pair-bench-{0,1}.log` and
   `pair-cuda-suite.log`; opt-in `cuda_real_gate_up_pair_benchmark`.
-  Next validate concurrency, long runs, real-weight upstream parity and mixed
-  quantization/fallback before even an opt-in serving integration; match
-  allocation, graph and working-set behavior and test both models.
+  Follow-up: four CUDA streams each queued 128 paired synthetic launches
+  (splits 2/3/4/8, distinct lane inputs and FP16/FP32 outputs), holding outputs
+  until later readback; all matched separate-launch references bit-for-bit.
+  Against pinned upstream, real layer-20 gate/up FP16 outputs at split 1 were
+  bit-identical; splits 4/8 had maximum absolute error 0.0002442 and RMS
+  0.00000390–0.00000534. All projection argmax IDs matched. This is operation
+  parity for fixed inputs, not decoder or token parity. Artifacts host
+  `qwen4-oracle/pair-upstream.json`, `pair-rust.json`,
+  `src-tree/pair-oracle.log`, `pair-concurrent.log`; comparator
+  `tests/qwen35_pair_projection_parity.py` (0.02 absolute-error ceiling).
+  The updated serial CUDA suite passed 49 tests, with 12 ignored.
+  Next validate longer mixed-shape runs, production ownership, unsupported
+  quantization/fallback and graph safety before even an opt-in serving
+  integration; match allocation, graph and working-set behavior and test both
+  models.
   - Map every Rust consumer and last use of projection output, including
     concurrent lanes/requests, asynchronous launches, graph capture/replay,
     snapshots, cancellation, fallback and error paths. Design scoped leases or
