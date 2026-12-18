@@ -397,6 +397,34 @@ known-good fallback until each replacement passes its gates.
   `decode-stage-profile` and `decode-stage-unprofiled`; analyzer
   `tests/qwen35_profile_summary.py`; Rust test executable SHA-256
   `11268e0aeb3bc41b915308f4cd682529659335b818871b19c8ec8a57821d2b59`.
+
+  **CUDA-event follow-up:** `MATCHED_GPU_EVENT_PROFILE=1` records per-component
+  stream-event pairs and drains them after each existing logit transfer. Two
+  fresh runs per case and matching unprofiled controls used the same fixed
+  workload. Upstream attention/GDN and MLP spans now include their respective
+  norms to better align with Rust; residual adds can still be deferred/fused
+  differently. Ranges below are event-span ms/token, not exclusive kernel
+  timings: GPU idle time waiting for host launches can lie between events.
+
+  | model / path | GDN incl. norm | attention incl. norm | MLP incl. norm |
+  |---|---:|---:|---:|
+  | 2B upstream | 1.47–1.52 | 0.57–0.61 | 2.42–2.53 |
+  | 2B Rust eager | 5.23–5.92 | 2.91–3.21 | 3.71–3.89 |
+  | 27B upstream | 8.64–8.65 | 2.75–2.76 | 21.95–21.97 |
+  | 27B Rust eager | 15.01–15.07 | 6.22–6.23 | 27.90–27.92 |
+
+  Total wall overhead was 25–31% upstream on 2B and 2.3% on 27B; Rust's
+  measured change ranged from -3.9% to +0.4%, within run variation. All 64
+  argmax IDs matched their corresponding unprofiled controls. At position 6,
+  both 2B and upstream 27B full logits matched controls exactly; Rust 27B
+  differed in both pairs (max 0.01382–0.01436, RMS 0.00219–0.00258), despite
+  matching IDs. Event recording and process-level variability are possible
+  confounders; no causal claim or equivalence of intermediate computations is
+  made. This corroborates investigating GDN, attention and MLP but still needs
+  kernel-level traces, allocation timelines and more matched workloads.
+  Artifacts: host `decode-event-with-norms` and `decode-event-control`, analyzer
+  `tests/qwen35_event_profile_summary.py`; Rust test binary SHA-256
+  `d3f640c307532c8b4d81c99e338ce5e486fda94fddf002335ac8aeaf45e06d3f`.
 - **Promotion decision:** require reproducible supported-shape numerical and
   state-isolation tests; characterized drift and repeatability across workloads;
   graph capture/recapture or an explicit acceptable fallback policy; and

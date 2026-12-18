@@ -1390,6 +1390,8 @@ pub(crate) struct GpuRunner {
     trace_stage_layer: usize,
     #[cfg(all(test, feature = "gpu-cuda"))]
     decode_profile: Option<[(usize, Duration); 3]>,
+    #[cfg(all(test, feature = "gpu-cuda"))]
+    decode_event_profile: Option<GpuDecodeEvents>,
     mtp_profile: Option<[(usize, Duration); MtpPhase::ALL.len()]>,
     /// Per-instance image prompt (multimodal requests). Forces the eager
     /// per-token path: batched prefill and CUDA graphs assume plain text.
@@ -1418,7 +1420,89 @@ pub(crate) struct GpuRunner {
 }
 
 #[cfg(all(test, feature = "gpu-cuda"))]
+struct GpuDecodeEvents {
+    pending: Vec<(
+        usize,
+        candle_core::cuda_backend::cudarc::driver::CudaEvent,
+        candle_core::cuda_backend::cudarc::driver::CudaEvent,
+    )>,
+    totals: [(usize, f64); 3],
+}
+
+#[cfg(all(test, feature = "gpu-cuda"))]
 impl GpuRunner {
+    pub(crate) fn begin_decode_event_profile_for_test(&mut self) {
+        self.decode_event_profile = Some(GpuDecodeEvents {
+            pending: Vec::new(),
+            totals: [(0, 0.0); 3],
+        });
+    }
+
+    fn decode_event_start_for_test(
+        &self,
+    ) -> Result<Option<candle_core::cuda_backend::cudarc::driver::CudaEvent>, String> {
+        if self.decode_event_profile.is_none() {
+            return Ok(None);
+        }
+        use candle_core::cuda_backend::cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT;
+        let dev = self.weights.device.as_cuda_device().ce()?;
+        Ok(Some(
+            dev.cuda_stream()
+                .record_event(Some(CU_EVENT_DEFAULT))
+                .map_err(|e| e.to_string())?,
+        ))
+    }
+
+    fn decode_event_end_for_test(
+        &mut self,
+        phase: usize,
+        start: Option<candle_core::cuda_backend::cudarc::driver::CudaEvent>,
+    ) -> Result<(), String> {
+        if let Some(start) = start {
+            use candle_core::cuda_backend::cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT;
+            let dev = self.weights.device.as_cuda_device().ce()?;
+            let end = dev
+                .cuda_stream()
+                .record_event(Some(CU_EVENT_DEFAULT))
+                .map_err(|e| e.to_string())?;
+            self.decode_event_profile
+                .as_mut()
+                .expect("profile enabled")
+                .pending
+                .push((phase, start, end));
+        }
+        Ok(())
+    }
+
+    /// Drain after the token's existing full-logit read synchronizes the stream.
+    pub(crate) fn drain_decode_events_for_test(&mut self) -> Result<(), String> {
+        if let Some(profile) = &mut self.decode_event_profile {
+            for (phase, start, end) in profile.pending.drain(..) {
+                profile.totals[phase].0 += 1;
+                profile.totals[phase].1 +=
+                    f64::from(start.elapsed_ms(&end).map_err(|e| e.to_string())?);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_decode_event_profile_for_test(
+        &mut self,
+    ) -> Option<Vec<(&'static str, usize, f64)>> {
+        let stats = self.decode_event_profile.take()?;
+        assert!(
+            stats.pending.is_empty(),
+            "decode event profile was not drained"
+        );
+        Some(
+            ["gdn", "attention", "mlp"]
+                .into_iter()
+                .zip(stats.totals)
+                .map(|(name, (count, ms))| (name, count, ms))
+                .collect(),
+        )
+    }
+
     pub(crate) fn begin_decode_profile_for_test(&mut self) {
         self.decode_profile = Some([(0, Duration::ZERO); 3]);
     }
@@ -1708,6 +1792,8 @@ impl GpuRunner {
             trace_stage_layer: 0,
             #[cfg(all(test, feature = "gpu-cuda"))]
             decode_profile: None,
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            decode_event_profile: None,
             mtp_profile: None,
             visual_prompt: None,
             #[cfg(feature = "gpu-cuda")]
@@ -4165,6 +4251,8 @@ impl GpuRunner {
         for i in 0..cfg.num_layers {
             #[cfg(all(test, feature = "gpu-cuda"))]
             let profile_start = self.decode_profile_start_for_test()?;
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            let event_start = self.decode_event_start_for_test()?;
             let (attn, next_full) = if w.is_full(i) {
                 (
                     self.forward_full_attn(
@@ -4182,7 +4270,11 @@ impl GpuRunner {
             #[cfg(all(test, feature = "gpu-cuda"))]
             self.decode_profile_end_for_test(usize::from(w.is_full(i)), profile_start)?;
             #[cfg(all(test, feature = "gpu-cuda"))]
+            self.decode_event_end_for_test(usize::from(w.is_full(i)), event_start)?;
+            #[cfg(all(test, feature = "gpu-cuda"))]
             let profile_start = self.decode_profile_start_for_test()?;
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            let event_start = self.decode_event_start_for_test()?;
             #[cfg(all(test, feature = "gpu-cuda"))]
             if i == 0 {
                 trace_first_row(&mut self.layer_trace, "layer 0 attention output", &attn)?;
@@ -4215,6 +4307,8 @@ impl GpuRunner {
             x = x.add(&mlp).ce()?;
             #[cfg(all(test, feature = "gpu-cuda"))]
             self.decode_profile_end_for_test(2, profile_start)?;
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            self.decode_event_end_for_test(2, event_start)?;
             if let Some(tap) = taps.get(i) {
                 let tap = tap.to_dtype(x.dtype()).ce()?;
                 x = x.add(&tap).ce()?;

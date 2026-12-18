@@ -2870,8 +2870,10 @@ mod tests {
             .parse()
             .expect("MATCHED_STAGE_LAYER must be an integer");
         let profile = std::env::var("MATCHED_DECODE_PROFILE").as_deref() == Ok("1");
+        let event_profile = std::env::var("MATCHED_GPU_EVENT_PROFILE").as_deref() == Ok("1");
+        assert!(!(profile && event_profile), "choose one profiler");
         assert!(
-            !profile
+            !(profile || event_profile)
                 || (trace_index.is_none()
                     && inject.is_none()
                     && std::env::var("EXLLAMA_CUDA_GRAPH").as_deref() == Ok("0")),
@@ -2886,6 +2888,13 @@ mod tests {
         for i in 0..64 {
             if profile && i == 8 {
                 model.gpu.as_mut().unwrap().begin_decode_profile_for_test();
+            }
+            if event_profile && i == 8 {
+                model
+                    .gpu
+                    .as_mut()
+                    .unwrap()
+                    .begin_decode_event_profile_for_test();
             }
             let step_start = std::time::Instant::now();
             ids.push(token);
@@ -2920,6 +2929,14 @@ mod tests {
                 stage_trace = Some(stages);
             }
             let logits = model.gpu.as_ref().unwrap().read_logits().unwrap();
+            if event_profile && i >= 8 {
+                model
+                    .gpu
+                    .as_mut()
+                    .unwrap()
+                    .drain_decode_events_for_test()
+                    .unwrap();
+            }
             if probe_index == Some(i + 1) {
                 probe_logits = Some(logits.clone());
             }
@@ -2932,7 +2949,16 @@ mod tests {
         } else {
             None
         };
-        std::fs::write(output, serde_json::to_vec(&serde_json::json!({"prompt":prompt,"ids":ids,"prefill_s":prefill,"decode_s":elapsed,"decode_tokens":64,"step_seconds":step_seconds,"probe_index":probe_index,"probe_logits":probe_logits,"recurrent_dtype":recurrent,"layer_trace_index":trace_index,"layer_trace":layer_trace,"stage_trace":stage_trace,"stage_layer":stage_layer,"decode_profile":decode_profile})).unwrap()).unwrap();
+        let decode_event_profile = if event_profile {
+            model
+                .gpu
+                .as_mut()
+                .unwrap()
+                .take_decode_event_profile_for_test()
+        } else {
+            None
+        };
+        std::fs::write(output, serde_json::to_vec(&serde_json::json!({"prompt":prompt,"ids":ids,"prefill_s":prefill,"decode_s":elapsed,"decode_tokens":64,"step_seconds":step_seconds,"probe_index":probe_index,"probe_logits":probe_logits,"recurrent_dtype":recurrent,"layer_trace_index":trace_index,"layer_trace":layer_trace,"stage_trace":stage_trace,"stage_layer":stage_layer,"decode_profile":decode_profile,"decode_event_profile":decode_event_profile})).unwrap()).unwrap();
         eprintln!(
             "MATCHED_DECODE elapsed={elapsed:.6} tok_per_s={:.3}",
             64.0 / elapsed

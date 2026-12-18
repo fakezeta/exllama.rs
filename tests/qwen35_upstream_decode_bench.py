@@ -39,20 +39,43 @@ if os.environ.get('MATCHED_UPSTREAM_LOGITS_F32') == '1':
     head.inner.default_out_dtype = torch.float32
 prompt = [9419, 11, 1814, 0, 198, 64, 65, 66] * 4
 profile = os.environ.get('MATCHED_DECODE_PROFILE') == '1'
-if profile and (os.environ.get('MATCHED_LAYER_TRACE_INDEX') or os.environ.get('MATCHED_INJECT_MODE')):
+event_profile = os.environ.get('MATCHED_GPU_EVENT_PROFILE') == '1'
+if profile and event_profile:
+    raise ValueError('choose one profiler')
+if (profile or event_profile) and (os.environ.get('MATCHED_LAYER_TRACE_INDEX') or os.environ.get('MATCHED_INJECT_MODE')):
     raise ValueError('profile cannot be combined with tracing or injection')
 profile_active = [False]
 profile_stats = {'gdn':[0,0.0], 'attention':[0,0.0], 'mlp':[0,0.0]}
+event_stats = {'gdn':[0,0.0], 'attention':[0,0.0], 'mlp':[0,0.0]}
+pending_events = []
 profile_patched = []
-if profile:
+if profile or event_profile:
     for block in model.modules:
         if not re.fullmatch(r'model\.language_model\.layers\.(\d+)', block.key or ''):
             continue
-        for component, phase in ((block.attn, 'gdn' if type(block.attn).__name__ == 'GatedDeltaNet' else 'attention'), (block.mlp, 'mlp')):
+        attention_phase = 'gdn' if type(block.attn).__name__ == 'GatedDeltaNet' else 'attention'
+        components = [(block.attn, attention_phase), (block.mlp, 'mlp')]
+        if event_profile:
+            # Include the upstream pre-attention and post-attention norms so
+            # boundaries are closer to Rust's grouped spans. Residual adds
+            # may still be deferred/fused differently.
+            if block.attn_norm is not None:
+                components.append((block.attn_norm, attention_phase))
+            if block.mlp_norm is not None:
+                components.append((block.mlp_norm, 'mlp'))
+        for component, phase in components:
             original = component.forward
             def profile_wrapper(x, *args, original=original, phase=phase, **kwargs):
                 if not profile_active[0]:
                     return original(x, *args, **kwargs)
+                if event_profile:
+                    start = torch.cuda.Event(enable_timing=True)
+                    end = torch.cuda.Event(enable_timing=True)
+                    start.record()
+                    result = original(x, *args, **kwargs)
+                    end.record()
+                    pending_events.append((phase, start, end))
+                    return result
                 torch.cuda.synchronize()
                 t = time.perf_counter()
                 result = original(x, *args, **kwargs)
@@ -301,7 +324,7 @@ with torch.inference_mode():
     ids=[]
     step_seconds=[]
     for i in range(64):
-        if profile and i == 8:
+        if (profile or event_profile) and i == 8:
             profile_active[0] = True
         step_start = time.perf_counter()
         ids.append(token)
@@ -310,6 +333,12 @@ with torch.inference_mode():
         if probe_index == i + 1:
             probe_logits = logits.tolist()
         token = int(logits.argmax())
+        if event_profile:
+            # The full-logit .cpu() above has synchronized this token.
+            for phase, begin, end in pending_events:
+                event_stats[phase][0] += 1
+                event_stats[phase][1] += begin.elapsed_time(end)
+            pending_events.clear()
         step_seconds.append(time.perf_counter() - step_start)
     elapsed = time.perf_counter() - start
 for component in profile_patched:
@@ -318,5 +347,5 @@ if states:
     for state in states:
         state.free()
 with open(out,'w') as f:
-    json.dump({'prompt':prompt,'ids':ids,'prefill_s':prefill_s,'decode_s':elapsed,'decode_tokens':64,'step_seconds':step_seconds,'probe_index':probe_index,'probe_logits':probe_logits,'upstream_logits_dtypes':sorted(observed_dtypes),'recurrent_dtype':recurrent_dtype,'layer_trace_index':trace_index,'layer_trace':layer_trace if trace_index is not None else None,'stage_trace':stage_trace if trace_index is not None else None,'injection_mode':inject_mode,'injection_layer':inject_layer if inject_mode else None,'decode_profile':profile_stats if profile else None}, f)
+    json.dump({'prompt':prompt,'ids':ids,'prefill_s':prefill_s,'decode_s':elapsed,'decode_tokens':64,'step_seconds':step_seconds,'probe_index':probe_index,'probe_logits':probe_logits,'upstream_logits_dtypes':sorted(observed_dtypes),'recurrent_dtype':recurrent_dtype,'layer_trace_index':trace_index,'layer_trace':layer_trace if trace_index is not None else None,'stage_trace':stage_trace if trace_index is not None else None,'injection_mode':inject_mode,'injection_layer':inject_layer if inject_mode else None,'decode_profile':profile_stats if profile else None,'decode_event_profile':event_stats if event_profile else None}, f)
 print(f'MATCHED_DECODE elapsed={elapsed:.6f} tok_per_s={64/elapsed:.3f}',flush=True)
