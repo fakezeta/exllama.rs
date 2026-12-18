@@ -312,15 +312,17 @@ packed replay is not production-validated.
   median decode 38.82 → 47.25 tok/s packed and 64.31 → 71.34 tok/s dense
   FP16, with all 192 generated IDs matching per weight mode. Replay stays
   opt-in (D4). A further short packed FP16-state A/B on the RTX 5060 Ti
-  measured 2B eager/graph median decode 40.03/47.99 tok/s and sampled peak
-  2245/2349 MiB; 27B measured 19.51/16.56 tok/s and 15365/15859 MiB.
+  measured 2B eager/graph median decode 39.62/48.32 tok/s and sampled peak
+  2245/2349 MiB; 27B measured 19.67/16.58 tok/s and 15365/15891 MiB.
   Both 32-token prompts (and an 8-token warmup) matched greedy IDs, with a
   new graph capture on each request. Driver `tests/g5a_graph_ab.py`, raw logs
-  and IDs `C:\\Users\\fakez\\exllama-ab\\g5a-ab`; host executable SHA-256
-  `588d5934bc543d03c9b0af5cb3d498d73554decf2224e43d1315a965add8c59e`.
+  and IDs `C:\\Users\\fakez\\exllama-ab\\g5a-ab-6b88259`; executable built
+  with `build.bat` from git archive `6b88259` (archive SHA-256
+  `e221be59d635f1b9cb955c4386d4c2fd41b6218bea913c83bdce563b55a2108f`,
+  executable SHA-256
+  `adbce2ee07855061dec68430d0fc99f05948e6a07144b7fdfb210d07db260e2b`).
   These short runs do not establish long replay or recapture acceptance;
-  the scratch executable's exact source revision was not captured, so this is
-  diagnostic rather than a release benchmark. Graphs remain opt-in.
+  graphs remain opt-in.
   Continue packed graph work per the
   [graph entry](#cuda-graph-decode-path--implemented-2026-12-03): preallocated
   workspaces to avoid graph allocation churn (27B measured 0.10 tok/s) and
