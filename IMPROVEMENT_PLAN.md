@@ -525,9 +525,25 @@ known-good fallback until each replacement passes its gates.
   `55a85286cc5f0b8357293a82ef73ecf7270a13d853cb0d688ebb03a29275c291`.
   Synthetic dispatch/fallback passed with both flags enabled; the default
   serial CUDA suite passed 51 tests (12 ignored).
-  Continue longer prompts/concurrency, sampled
-  and retained VRAM, mixed formats, multi-run repeatability and full decoder
-  parity against upstream before considering promotion.
+  **Longer independent-concurrency A/B:** two simultaneous 128-token
+  requests, two independent instances (not grouped decode), same FP16/split-4
+  settings and two interleaved process runs. For 27B, initial aggregate
+  throughput was 21.13/21.08 tok/s unpaired vs 21.39/21.42 paired; a second
+  two-run measurement was 21.12/21.15 vs 21.40/21.41 (+1.21–1.60% across the
+  four runs). All corresponding 128-token outputs matched. In that second
+  measurement, sampled whole-device peak VRAM was 15527/15493 MiB unpaired
+  vs 15559/15527 paired; post-request, still-running device usage was
+  15527/15431 vs 15559/15527 MiB. The apparent 32–96 MiB retained increase
+  needs allocator/WDDM attribution: these are sampled whole-device values,
+  not allocator high-water marks or proof of a leak. For 2B, whose MCG weights
+  fall back, aggregate changes were +0.29%/-1.96% and all IDs matched; sampled
+  peaks were 2277 MiB in both legs. Aggregate rates include request/prefill
+  overhead and are not directly comparable to decode-only rates above.
+  Artifacts host `pair-concurrent-ab` and `pair-concurrent-retained`, drivers
+  `tests/qwen35_pair_concurrent_ab.py` and
+  `tests/qwen35_pair_concurrent_summary.py`. Longer contexts, grouped batching,
+  allocation lifetimes, mixed formats, and full decoder parity against
+  upstream remain open before considering promotion.
   - Map every Rust consumer and last use of projection output, including
     concurrent lanes/requests, asynchronous launches, graph capture/replay,
     snapshots, cancellation, fallback and error paths. Design scoped leases or
