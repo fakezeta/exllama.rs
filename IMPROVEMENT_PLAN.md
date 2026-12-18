@@ -591,6 +591,47 @@ known-good fallback until each replacement passes its gates.
   host `pair-upstream-decoder` and `pair-unpaired-decoder`, analyzer
   `tests/qwen35_pair_decoder_summary.py`; Rust test binary SHA-256
   `db44cbe320182f2c92674a778f028692f47824c57bc20749ee8508b381b08a53`.
+
+- **Prioritize upstream-style CPU embedding placement as a VRAM experiment.**
+  A fresh pinned-upstream device-placement inventory found the 27B checkpoint's
+  `model.language_model.embed_tokens` on **CPU** (BF16, 248320×5120,
+  2425 MiB), while Rust uploads its converted FP16 table to GPU as part of
+  2470 MiB of dense matrices. Upstream's 2B embedding is also CPU-resident
+  (FP16, 248320×2048, 970 MiB); Rust uploads its FP16 table. The other
+  top-level upstream modules in these runs were on CUDA. The same fixed-token
+  prediction IDs matched the earlier upstream benchmark. These table sizes
+  identify a concrete placement difference, but subtracting them from the
+  whole-model 1.3-GiB 27B sampled VRAM gap is **not** a matched allocation
+  accounting: CUDA contexts, cache, precision, allocator reserves and other
+  objects also differ. Torch's after-prefill counters on 27B were 13254 MiB
+  allocated and 13680 MiB reserved, excluding extension-owned raw CUDA
+  allocations. Artifacts host `qwen4-oracle/upstream-memory-{2b,27b}.json`,
+  driver `tests/qwen35_upstream_memory_inventory.py`.
+
+  A Rust test-only rehearsal read 64 real rows from the GPU table, compared
+  host-row uploads bit-for-bit with device row lookups, and alternated seven
+  samples of 128 operations. On 27B, median synchronized wall time per FP16
+  row was 0.43 µs for a GPU view vs 10.35 µs for host upload; on 2B it was
+  0.48 vs 10.72 µs. The small repeatedly used host subset is optimistic about
+  the full 1–2.4 GiB CPU table's cache behavior, and this is not serving,
+  prefill or concurrency performance. The initial 27B rehearsal timed out
+  because Candle `copy()` preserved a large backing-storage layout; the fixed
+  test uses `force_contiguous()` before row readback and completed. Host logs
+  `src-tree/host-embed-final-27b.log`, `host-embed-fixed-2b.log`;
+  ignored test `cuda_real_host_embedding_rehearsal`.
+
+  Next prototype **opt-in** host-resident embeddings without changing on-disk
+  weights or default placement. Preserve the existing FP16 conversion and
+  fail closed for tied output heads unless their output-projection path stays
+  valid. Cover single-token decode, multi-row prefill, grouped decode, image
+  embeddings, MTP and out-of-range IDs; keep graph/verification capture on a
+  proven-safe GPU path or explicitly disable it. Account for host RAM,
+  transfer synchronization and shared ownership across instances; avoid
+  duplicating the whole table per runner. Test synthetic fresh-clone fixtures,
+  exact real-row parity, long replay/fallback and mixed prompt behavior. Run
+  matched 2B/27B serving A/Bs for load time, peak/retained GPU **and host**
+  memory, prefill/decode throughput, tail latency and output parity before any
+  default change.
   - Map every Rust consumer and last use of projection output, including
     concurrent lanes/requests, asynchronous launches, graph capture/replay,
     snapshots, cancellation, fallback and error paths. Design scoped leases or

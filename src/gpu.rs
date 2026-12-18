@@ -8377,6 +8377,117 @@ mod tests {
         );
     }
 
+    /// Real embedding rows: compare existing device views with host-row upload.
+    /// A small repeatedly used host subset is optimistic about CPU cache behavior.
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    #[ignore = "requires EXLLAMA_TEST_PACKED_MTP_MODEL and CUDA"]
+    fn cuda_real_host_embedding_rehearsal() {
+        use candle_core::cuda_backend::cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT;
+        let dir =
+            std::env::var("EXLLAMA_TEST_PACKED_MTP_MODEL").expect("EXLLAMA_TEST_PACKED_MTP_MODEL");
+        assert_eq!(crate::compute::init("gpu", 4), crate::compute::Backend::Gpu);
+        let mut model = crate::model::load(
+            &dir,
+            128,
+            4,
+            "packed",
+            crate::model::GpuWeightMode::Packed,
+            None,
+            crate::vision::Mode::Off,
+        )
+        .unwrap();
+        let runner = (&mut *model.decoder as &mut dyn std::any::Any)
+            .downcast_mut::<crate::model::qwen35::Qwen35>()
+            .unwrap()
+            .cuda_runner_for_test();
+        let w = &runner.weights;
+        let table = w.embedding_table().expect("GPU embedding");
+        let vocab = table.dim(0).unwrap();
+        let hidden = table.dim(1).unwrap();
+        let ids: Vec<usize> = (0..64).map(|i| (i * 3571 + 9419) % vocab).collect();
+        let rows: Vec<Vec<f16>> = ids
+            .iter()
+            // Candle host readback copies the backing storage; materialize the
+            // selected row first so this does not download the full table.
+            .map(|&i| {
+                table
+                    .get(i)
+                    .unwrap()
+                    .force_contiguous()
+                    .unwrap()
+                    .to_vec1::<f16>()
+                    .unwrap()
+            })
+            .collect();
+        let Device::Cuda(device) = &w.device else {
+            panic!("CUDA model required")
+        };
+        let stream = device.cuda_stream();
+        for dtype in [DType::F16, DType::F32] {
+            let device_row = |i: usize| {
+                table
+                    .get(ids[i % ids.len()])
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap()
+            };
+            let host_row = |i: usize| {
+                Tensor::from_slice(&rows[i % rows.len()], hidden, &w.device)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap()
+            };
+            for i in 0..ids.len() {
+                assert_eq!(
+                    device_row(i)
+                        .force_contiguous()
+                        .unwrap()
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap(),
+                    host_row(i)
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap()
+                );
+            }
+            for i in 0..8 {
+                device_row(i);
+                host_row(i);
+            }
+            let mut wall = [Vec::new(), Vec::new()];
+            let mut events = [Vec::new(), Vec::new()];
+            for rep in 0..7 {
+                for leg in [rep % 2, 1 - rep % 2] {
+                    stream.synchronize().unwrap();
+                    let begin = stream.record_event(Some(CU_EVENT_DEFAULT)).unwrap();
+                    let now = Instant::now();
+                    for i in 0..128 {
+                        if leg == 0 {
+                            device_row(i);
+                        } else {
+                            host_row(i);
+                        }
+                    }
+                    let end = stream.record_event(Some(CU_EVENT_DEFAULT)).unwrap();
+                    let event = f64::from(begin.elapsed_ms(&end).unwrap()) * 1000.0 / 128.0;
+                    wall[leg].push(now.elapsed().as_secs_f64() * 1_000_000.0 / 128.0);
+                    events[leg].push(event);
+                }
+            }
+            for x in &mut wall {
+                x.sort_by(f64::total_cmp);
+            }
+            for x in &mut events {
+                x.sort_by(f64::total_cmp);
+            }
+            eprintln!("HOST_EMBED vocab={vocab} hidden={hidden} dtype={dtype:?} gpu_wall_us={:?} host_wall_us={:?} gpu_event_us={:?} host_event_us={:?} parity=true",wall[0],wall[1],events[0],events[1]);
+        }
+    }
+
     /// Matched one-launch vs two-launch real gate/up, not a serving benchmark.
     #[cfg(feature = "gpu-cuda")]
     #[test]
