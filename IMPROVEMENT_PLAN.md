@@ -439,11 +439,12 @@ known-good fallback until each replacement passes its gates.
   fused gate/up and matched Rust kernel/launch attribution before promoting or
   broadening the scratch prototype.
 
-  **Test-only paired gate/up rehearsal:** a narrowed adaptation of the pinned
-  upstream multi-matrix FP32 GEMV combines two same-shaped 4-bpw/mul1 GEMVs
-  into one launch, retaining separate outputs and a per-launch zeroed
-  workspace. It does not fuse activation/down projection and is not connected
-  to serving. Synthetic CUDA checks two distinct weights/sign vectors,
+  **Paired gate/up import:** a narrowed adaptation of the pinned upstream
+  multi-matrix FP32 GEMV combines two same-shaped 4-bpw/mul1 GEMVs into one
+  launch, retaining separate outputs and a per-launch zeroed workspace. It
+  does not fuse activation/down projection. Initially test-only, it is now
+  available for opt-in eager serving as described below. Synthetic CUDA checks
+  two distinct weights/sign vectors,
   FP16/FP32 output and splits 1, 2, 3, 7 and 8 against separate imported
   launches; outputs matched bitwise. PTX assembled with `ptxas -arch=sm_80`;
   provenance and regeneration are in `third_party/exllamav3/README.md`.
@@ -497,10 +498,36 @@ known-good fallback until each replacement passes its gates.
   graph keep-alive or failure-recovery contract. Captured pointers and scratch
   must remain valid across replay/recapture; ordinary stream-order retirement
   alone does not establish that. Do not enable pair graph replay based on the
-  eager tests. Before opt-in serving integration, implement and test the
-  dispatch/fallback contract and keep all graph, batch and MTP paths on their
-  existing implementations. Match allocation/working-set behavior and run
-  real serving parity, throughput and VRAM gates for both models.
+  eager tests.
+
+  **Opt-in eager integration:** `EXLLAMA_UPSTREAM_PAIR_GEMV=1` additionally
+  requires `EXLLAMA_UPSTREAM_FP32_GEMV=1`; only `forward_token` gate/up is
+  affected, with the same explicit split. The adapter checks both weights and
+  uses independent allocations. Dense aliases, unsupported/mixed shapes or
+  codebooks, exact/INT8 overrides and missing weights retain the existing
+  independent dispatch/error behavior. Grouped decode, batch prefill and MTP
+  paths are unchanged. Whole-forward graph replay remains disabled by the FP32
+  import; an explicit 2B graph-request check confirmed eager fallback. The
+  experimental pairing is **not default**.
+
+  A matched single-lane serving A/B on the pinned 2B/27B checkpoints compared
+  opt-in split-4 individual GEMVs vs the same import plus pairing, FP16
+  activations/recurrent state, three 64-token prompts, two interleaved process
+  runs. On 27B mean decode rates were 21.46/21.44 vs 21.81/21.75 tok/s
+  (+1.62%/+1.46%); all paired prompt IDs matched their corresponding control.
+  The 2B gate/up weights are MCG and fall back; its observed differences
+  (-0.07%/+2.40%) illustrate run noise, not a pairing improvement. Sampled
+  peak VRAM was unchanged at 15367 MiB (27B) and 2245 MiB (2B); sampling is
+  not an allocator high-water mark. This compares against the **experimental
+  imported split-4 path**, not default serving or upstream. Artifacts host
+  `pair-serving-ab`, summary `tests/qwen35_pair_serving_summary.py`; graph
+  guard `pair-graph-guard.log`; serving binary SHA-256
+  `55a85286cc5f0b8357293a82ef73ecf7270a13d853cb0d688ebb03a29275c291`.
+  Synthetic dispatch/fallback passed with both flags enabled; the default
+  serial CUDA suite passed 51 tests (12 ignored).
+  Continue longer prompts/concurrency, sampled
+  and retained VRAM, mixed formats, multi-run repeatability and full decoder
+  parity against upstream before considering promotion.
   - Map every Rust consumer and last use of projection output, including
     concurrent lanes/requests, asynchronous launches, graph capture/replay,
     snapshots, cancellation, fallback and error paths. Design scoped leases or

@@ -1,4 +1,4 @@
-//! Test-only two-matrix upstream FP32 GEMV experiment. Never used by serving.
+//! Opt-in two-matrix upstream FP32 GEMV experiment for eager gate/up only.
 use crate::exl3::PackedLayout;
 use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
 use candle_core::op::BackpropOp;

@@ -17,6 +17,11 @@ pub(crate) fn try_gemv(
     layout: PackedLayout,
     codebook: usize,
 ) -> Result<Option<Tensor>> {
+    let requested = requested_split()?;
+    try_gemv_split(trellis, input, suh, svh, layout, codebook, requested)
+}
+
+pub(crate) fn requested_split() -> Result<usize> {
     let requested = match std::env::var("EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT") {
         Ok(value) => value
             .parse::<usize>()
@@ -28,7 +33,12 @@ pub(crate) fn try_gemv(
             ))
         }
     };
-    try_gemv_split(trellis, input, suh, svh, layout, codebook, requested)
+    if !(1..=16).contains(&requested) {
+        return Err(Error::Msg(
+            "EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT must be 1..=16".into(),
+        ));
+    }
+    Ok(requested)
 }
 
 #[allow(clippy::too_many_arguments)]

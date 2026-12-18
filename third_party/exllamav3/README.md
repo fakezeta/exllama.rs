@@ -168,13 +168,20 @@ test checks synthetic parity, repeated split workspaces, FP16 rounding and
 fail-closed geometry; `cuda_upstream_fp32_gemv4_concurrent_streams_isolated`
 checks four independent CUDA streams with separate workspaces and input data.
 
-`exl3_fp32_gemv4_pair.cu` is a **test-only** narrowed adaptation of the same
+`exl3_fp32_gemv4_pair.cu` is an experimental narrowed adaptation of the same
 revision's `exl3_mgemm_fp32_kernel`: two equal-shaped 4-bpw/mul1 matrices,
 FP16 input, FP16/FP32 outputs and explicit split count. It includes the checked
 helper extraction above and replaces upstream's device pointer lists with direct
 arguments; it does not fuse SiLU or the down projection. It allocates separate
-outputs and a per-launch zeroed split workspace. No server path calls the
-adapter (`src/gpu/upstream_fp32_gemv_pair.rs`). Generate and validate with:
+outputs and a per-launch zeroed split workspace. The adapter
+(`src/gpu/upstream_fp32_gemv_pair.rs`) is opt-in only: set both
+`EXLLAMA_UPSTREAM_FP32_GEMV=1` and `EXLLAMA_UPSTREAM_PAIR_GEMV=1` to try it on
+eligible eager single-token gate/up projections. The existing split setting
+applies. Unsupported or mixed layouts/codebooks, dense weights, and exact or
+INT8 mode retain the existing independent projection path. Whole-forward graph
+replay remains disabled by the FP32 GEMV opt-in; grouped decode, batched
+prefill and MTP verification keep their existing paths. This is not a default
+or a complete upstream dispatch. Generate and validate with:
 
 ```sh
 nvcc -ptx -O3 -std=c++17 -arch=sm_80 -diag-suppress 177 -I third_party/exllamav3 third_party/exllamav3/exl3_fp32_gemv4_pair.cu -o src/exl3_fp32_gemv4_pair.ptx
@@ -183,7 +190,7 @@ ptxas -arch=sm_80 src/exl3_fp32_gemv4_pair.ptx -o /tmp/exl3_fp32_gemv4_pair.cubi
 ```
 
 CUDA 13.0/MSVC source SHA-256
-`749cf1f6fe54b6ee36b78e483c6dbdc0e62d50ae2c5f955cf19003b86a8f1cd8`
+`8cd22f6d268c85bd5a90e2a258754bacf121b4ec417515d08f1abbab99dbb7ea`
 and normalized PTX SHA-256
 `4974fabb189204efe77510c77b8942eec84edad0efdf4a9847963d69fa74dc9c`.
 Synthetic real-CUDA comparisons cover two distinct weights/sign vectors,

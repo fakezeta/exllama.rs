@@ -39,7 +39,7 @@ mod kv_ssd;
 mod topk;
 #[cfg(feature = "gpu-cuda")]
 pub(crate) mod upstream_fp32_gemv;
-#[cfg(all(test, feature = "gpu-cuda"))]
+#[cfg(feature = "gpu-cuda")]
 pub(crate) mod upstream_fp32_gemv_pair;
 
 trait CandleExt<T> {
@@ -520,6 +520,13 @@ impl GpuWeights {
         ENABLED.is_set()
     }
 
+    #[cfg(feature = "gpu-cuda")]
+    fn upstream_pair_gemv_enabled() -> bool {
+        static ENABLED: crate::fused::EnvBool =
+            crate::fused::EnvBool::new("EXLLAMA_UPSTREAM_PAIR_GEMV");
+        ENABLED.is_set()
+    }
+
     /// `EXLLAMA_PACKED_EXACT=1` selects the hand-written exact kernel instead
     /// of the vendored ExLlamaV3 GEMV (useful for A/B and bit-exact checks).
     fn exact_packed() -> bool {
@@ -759,6 +766,64 @@ impl GpuWeights {
             }
         }
         Err(format!("missing linear weight `{}`", name))
+    }
+
+    /// Pair only eligible eager gate/up projections. Any unsupported weights
+    /// retain the exact same independent dispatch and error behavior as before.
+    fn linear_gate_up(
+        &self,
+        gate_name: &str,
+        up_name: &str,
+        x: &Tensor,
+    ) -> Result<(Tensor, Tensor), String> {
+        #[cfg(feature = "gpu-cuda")]
+        if Self::upstream_fp32_gemv_enabled()
+            && Self::upstream_pair_gemv_enabled()
+            && !Self::exact_packed()
+            && !Self::int8_packed()
+        {
+            if let Some(pair) = self.try_paired_linears(gate_name, up_name, x)? {
+                return Ok(pair);
+            }
+        }
+        Ok((self.linear(gate_name, x)?, self.linear(up_name, x)?))
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    fn try_paired_linears(
+        &self,
+        gate_name: &str,
+        up_name: &str,
+        x: &Tensor,
+    ) -> Result<Option<(Tensor, Tensor)>, String> {
+        // linear() prioritizes dense weights over qhat, including aliases.
+        if self.mat(gate_name).is_some() || self.mat(up_name).is_some() {
+            return Ok(None);
+        }
+        let (
+            Some(QuantWeight::Packed {
+                trellis: gt,
+                suh_f16: gs,
+                svh_f16: gv,
+                layout: gl,
+                codebook: gc,
+                ..
+            }),
+            Some(QuantWeight::Packed {
+                trellis: ut,
+                suh_f16: us,
+                svh_f16: uv,
+                layout: ul,
+                codebook: uc,
+                ..
+            }),
+        ) = (self.q(gate_name), self.q(up_name))
+        else {
+            return Ok(None);
+        };
+        let split = upstream_fp32_gemv::requested_split().ce()?;
+        upstream_fp32_gemv_pair::pair(x, gt, ut, gs, us, gv, uv, *gl, *ul, gc.id(), uc.id(), split)
+            .ce()
     }
 
     fn embedding(&self, token: u32, dtype: DType) -> Result<Tensor, String> {
@@ -1738,6 +1803,9 @@ impl GpuRunner {
         #[cfg(feature = "gpu-cuda")]
         if weights.device.is_cuda() && GpuWeights::upstream_fp32_gemv_enabled() {
             eprintln!("[gpu] experimental upstream FP32 4-bpw mul1 GEMV enabled for eligible single-row projections");
+            if GpuWeights::upstream_pair_gemv_enabled() {
+                eprintln!("[gpu] experimental paired gate/up GEMV enabled for eligible eager decode layers");
+            }
         }
         let (batched_verify, _allow_packed_verify) = mtp_verification_policy(
             std::env::var("EXLLAMA_MTP_BATCHED_VERIFY").as_deref().ok(),
@@ -4332,8 +4400,11 @@ impl GpuRunner {
             }
             #[cfg(all(test, feature = "gpu-cuda"))]
             let event = self.decode_event_start_for_test()?;
-            let gate = w.linear(&format!("layers.{}.mlp.gate_proj", i), &xn)?;
-            let up = w.linear(&format!("layers.{}.mlp.up_proj", i), &xn)?;
+            let (gate, up) = w.linear_gate_up(
+                &format!("layers.{}.mlp.gate_proj", i),
+                &format!("layers.{}.mlp.up_proj", i),
+                &xn,
+            )?;
             #[cfg(all(test, feature = "gpu-cuda"))]
             self.decode_event_end_for_test(9, event)?;
             let act = gate.silu().ce()?.mul(&up).ce()?;
@@ -8138,6 +8209,117 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_paired_gate_up_dispatch_and_fallback() {
+        let dev = Device::new_cuda(0).unwrap();
+        let mut weights = tiny_packed_weights(&dev, 32);
+        let w = Arc::get_mut(&mut weights).unwrap();
+        let gate = "layers.0.mlp.gate_proj";
+        let up = "layers.0.mlp.up_proj";
+        let x = Tensor::ones(128, DType::F16, &dev).unwrap();
+        // Mixed packed/dense and the original 3-bpw weight cannot pair.
+        assert!(w.try_paired_linears(gate, up, &x).unwrap().is_none());
+        let layout = PackedLayout {
+            k: 128,
+            n: 128,
+            tiles_k: 8,
+            tiles_n: 8,
+            words_per_tile: 64,
+            k_bits_int: 4,
+            k_half: false,
+        };
+        let make_weight = |seed: u32| {
+            let count = layout.tiles_k * layout.tiles_n * 32;
+            let words: Vec<u32> = (0..count)
+                .map(|i| (i as u32).wrapping_mul(0x9e37_79b9).wrapping_add(seed))
+                .collect();
+            let lut = crate::exl3::codebook_lut_f32(Codebook::Mul1);
+            let (lut_i8, w_scale) = crate::exl3::codebook_lut_i8(Codebook::Mul1);
+            let suh = Tensor::ones(128, DType::F32, &dev).unwrap();
+            let svh = if seed == 1 {
+                suh.clone()
+            } else {
+                suh.neg().unwrap()
+            };
+            QuantWeight::Packed {
+                trellis: Tensor::from_vec(words, count, &dev).unwrap(),
+                lut: Tensor::from_vec(lut, 65536, &dev).unwrap(),
+                lut_i8: Tensor::from_vec(lut_i8.clone(), lut_i8.len(), &dev).unwrap(),
+                w_scale,
+                suh_f16: suh.to_dtype(DType::F16).unwrap(),
+                svh_f16: svh.to_dtype(DType::F16).unwrap(),
+                suh,
+                svh,
+                codebook: Codebook::Mul1,
+                layout,
+            }
+        };
+        w.mats.remove(up);
+        w.qhat.insert(gate.into(), make_weight(1));
+        w.qhat.insert(up.into(), make_weight(2));
+        let (g, u) = w
+            .try_paired_linears(gate, up, &x)
+            .unwrap()
+            .expect("eligible");
+        if GpuWeights::upstream_fp32_gemv_enabled() && GpuWeights::upstream_pair_gemv_enabled() {
+            let (r0, r1) = w.linear_gate_up(gate, up, &x).unwrap();
+            for (a, b) in [(&g, r0), (&u, r1)] {
+                assert_eq!(
+                    a.to_dtype(DType::F32).unwrap().to_vec1::<f32>().unwrap(),
+                    b.to_dtype(DType::F32).unwrap().to_vec1::<f32>().unwrap()
+                );
+            }
+        }
+        for (name, result) in [(gate, g), (up, u)] {
+            let separate = w.linear(name, &x).unwrap();
+            // Imported single and pair take identical math when flags are enabled.
+            if GpuWeights::upstream_fp32_gemv_enabled() {
+                assert_eq!(
+                    result
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap(),
+                    separate
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap()
+                );
+            }
+        }
+        let QuantWeight::Packed { codebook, .. } = w.qhat.get_mut(up).unwrap() else {
+            unreachable!()
+        };
+        *codebook = Codebook::Mcg;
+        assert!(w.try_paired_linears(gate, up, &x).unwrap().is_none());
+        // An existing dense alias wins, as in linear(); neither packed weight
+        // may shadow it. Also preserve missing-weight error behavior.
+        w.mats.insert(gate.into(), tiny_mat(&dev, 128, 128));
+        assert!(w.try_paired_linears(gate, up, &x).unwrap().is_none());
+        assert!(w.linear_gate_up(gate, "missing", &x).is_err());
+        let (g, u) = w.linear_gate_up(gate, up, &x).unwrap();
+        assert_eq!(
+            g.to_dtype(DType::F32).unwrap().to_vec1::<f32>().unwrap(),
+            w.linear(gate, &x)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+        );
+        assert_eq!(
+            u.to_dtype(DType::F32).unwrap().to_vec1::<f32>().unwrap(),
+            w.linear(up, &x)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+        );
     }
 
     /// Matched one-launch vs two-launch real gate/up, not a serving benchmark.

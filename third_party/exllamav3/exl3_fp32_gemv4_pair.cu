@@ -1,4 +1,4 @@
-// Test-only adapter of exl3_mgemm_fp32_kernel<bits=4,c_fp32,FUSE_CONV=false>
+// Experimental adapter of exl3_mgemm_fp32_kernel<bits=4,c_fp32,FUSE_CONV=false>
 // from MIT-licensed ExLlamaV3 revision 01194eba7a506a160ec9e05c8e172f2361a0b519,
 // exl3_gemv_fp32.cu SHA256 69af015e7e6fb0e30d1659ac5f9464096e57c4238ae62781d932a661d1d55797.
 // This narrows the upstream pointer-list interface to exactly two same-shaped

@@ -42,7 +42,9 @@ if selected - models.keys() or repeats < 1 or request_repeats < 1 or any(i < 0 o
 for model, path in models.items():
     if model not in selected:
         continue
-    modes = ['baseline'] + ['import' if split == 1 else f'import-s{split}' for split in splits]
+    pair_ab = os.environ.get('MATCHED_PAIR_AB') == '1'
+    modes = (sum(([f'import-s{split}', f'pair-s{split}'] for split in splits), [])
+             if pair_ab else ['baseline'] + ['import' if split == 1 else f'import-s{split}' for split in splits])
     for repeat in range(repeats):
         for mode in (modes if repeat % 2 == 0 else list(reversed(modes))):
             name = f'{model}-{mode}-{repeat}'
@@ -51,9 +53,12 @@ for model, path in models.items():
                        EXLLAMA_BATCHED_PREFILL='1')
             env.pop('EXLLAMA_UPSTREAM_FP32_GEMV', None)
             env.pop('EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT', None)
+            env.pop('EXLLAMA_UPSTREAM_PAIR_GEMV', None)
             if mode != 'baseline':
                 env['EXLLAMA_UPSTREAM_FP32_GEMV'] = '1'
-                env['EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT'] = '1' if mode == 'import' else mode.removeprefix('import-s')
+                env['EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT'] = '1' if mode == 'import' else mode.split('-s', 1)[1]
+                if mode.startswith('pair-'):
+                    env['EXLLAMA_UPSTREAM_PAIR_GEMV'] = '1'
             peak = [0]
             stop = threading.Event()
             def monitor():
