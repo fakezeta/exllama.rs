@@ -2288,6 +2288,46 @@ impl Checkpoint {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires EXLLAMA_BASELINE_MODEL, MATCHED_PROJECTION_ORACLE and MATCHED_PROJECTION_REFERENCE"]
+    fn qwen35_real_qkv_f64_dot_reference() {
+        let path = std::path::PathBuf::from(
+            std::env::var_os("EXLLAMA_BASELINE_MODEL").expect("EXLLAMA_BASELINE_MODEL"),
+        );
+        let oracle =
+            std::env::var_os("MATCHED_PROJECTION_ORACLE").expect("MATCHED_PROJECTION_ORACLE");
+        let output =
+            std::env::var_os("MATCHED_PROJECTION_REFERENCE").expect("MATCHED_PROJECTION_REFERENCE");
+        let fixture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(oracle).unwrap()).unwrap();
+        let input: Vec<f64> = fixture["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_f64().unwrap())
+            .collect();
+        let shards = super::index_shards(&path).unwrap();
+        let (weights, bias) =
+            super::dequant_linear(&shards, fixture["prefix"].as_str().unwrap()).unwrap();
+        assert!(bias.is_none());
+        assert_eq!(weights.cols, input.len());
+        let output_values: Vec<f64> = weights
+            .data
+            .chunks_exact(weights.cols)
+            .map(|row| {
+                row.iter()
+                    .zip(&input)
+                    .map(|(&w, &x)| f64::from(w) * x)
+                    .sum()
+            })
+            .collect();
+        std::fs::write(output, serde_json::to_vec(&serde_json::json!({"output":output_values,"weight_precision":"Rust f32 dequantized weights, f64 dot"})).unwrap()).unwrap();
+        eprintln!(
+            "QKV_F64_DOT_REFERENCE rows={} cols={}",
+            weights.rows, weights.cols
+        );
+    }
+
     fn synthetic_ngram_file() -> super::SafeFile {
         let mut bytes = Vec::new();
         let mut tensors = std::collections::HashMap::new();

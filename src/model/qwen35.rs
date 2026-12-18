@@ -2556,6 +2556,78 @@ mod tests {
 
     #[cfg(feature = "gpu-cuda")]
     #[test]
+    #[ignore = "requires EXLLAMA_BASELINE_MODEL and MATCHED_PROJECTION_ORACLE; exclusive CUDA device"]
+    fn cuda_real_qkv_projection_matches_upstream() {
+        let path = std::env::var("EXLLAMA_BASELINE_MODEL").expect("EXLLAMA_BASELINE_MODEL");
+        let oracle = std::env::var("MATCHED_PROJECTION_ORACLE").expect("MATCHED_PROJECTION_ORACLE");
+        let fixture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(oracle).unwrap()).unwrap();
+        let vector = |key: &str| -> Vec<f32> {
+            fixture[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap() as f32)
+                .collect()
+        };
+        let input = vector("input");
+        let expected = vector("output");
+        assert_eq!(crate::compute::init("gpu", 4), crate::compute::Backend::Gpu);
+        let loaded = crate::model::load_with_kv(
+            &path,
+            1024,
+            4,
+            "f32",
+            crate::model::GpuWeightMode::Packed,
+            crate::kv_cache_quant::Mode::Fp16,
+            None,
+            false,
+            None,
+            crate::vision::Mode::Off,
+            None,
+            true,
+        )
+        .unwrap();
+        let any: Box<dyn std::any::Any + Send> = loaded.decoder;
+        let model = any
+            .downcast::<Qwen35>()
+            .unwrap_or_else(|_| panic!("expected Qwen3.5"));
+        let mut outputs = Vec::new();
+        for dtype in [candle_core::DType::F16, candle_core::DType::F32] {
+            let actual = model
+                .gpu
+                .as_ref()
+                .unwrap()
+                .projection_for_test("layers.0.linear_attn.in_proj_qkv", &input, dtype)
+                .unwrap();
+            assert_eq!(actual.len(), expected.len());
+            let mut max = 0f64;
+            let mut sum = 0f64;
+            for (a, b) in actual.iter().zip(&expected) {
+                let d = f64::from(*a - *b);
+                max = max.max(d.abs());
+                sum += d * d;
+            }
+            eprintln!(
+                "MATCHED_QKV dtype={dtype:?} n={} max={max:.9} rms={:.9}",
+                actual.len(),
+                (sum / actual.len() as f64).sqrt()
+            );
+            assert!(max < 0.25, "QKV projection max delta {max}");
+            outputs.push(actual);
+        }
+        if let Some(output) = std::env::var_os("MATCHED_PROJECTION_OUTPUT") {
+            std::fs::write(
+                output,
+                serde_json::to_vec(&serde_json::json!({"f16":outputs[0], "f32":outputs[1]}))
+                    .unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
     #[ignore = "requires EXLLAMA_BASELINE_MODEL and EXLLAMA_BASELINE_OUTPUT; exclusive CUDA device"]
     fn cuda_matched_decode_benchmark() {
         let path = std::env::var("EXLLAMA_BASELINE_MODEL").expect("EXLLAMA_BASELINE_MODEL");

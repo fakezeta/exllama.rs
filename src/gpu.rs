@@ -1400,6 +1400,24 @@ impl GpuRunner {
         self.layer_trace = Some(Vec::new());
     }
 
+    pub(crate) fn projection_for_test(
+        &self,
+        name: &str,
+        values: &[f32],
+        dtype: DType,
+    ) -> Result<Vec<f32>, String> {
+        let x = Tensor::from_slice(values, values.len(), &self.weights.device)
+            .ce()?
+            .to_dtype(dtype)
+            .ce()?;
+        self.weights
+            .linear(name, &x)?
+            .to_dtype(DType::F32)
+            .ce()?
+            .to_vec1::<f32>()
+            .ce()
+    }
+
     pub(crate) fn take_layer_trace_for_test(
         &mut self,
     ) -> Result<Vec<(&'static str, Vec<f32>)>, String> {

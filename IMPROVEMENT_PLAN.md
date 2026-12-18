@@ -495,9 +495,22 @@ packed replay is not production-validated.
   0.125/0.002268 and recurrence output 0.015625/0.000360. The beta gate
   matched exactly after rounding Rust's captured FP32 beta to BF16, as the
   compact scan does. This identifies a pre-convolution projection difference
-  under these traced inputs, but cannot attribute it to a kernel: the inputs
-  and projection modes are not yet controlled bit-for-bit, and the upstream
-  BC-on fused path was not inspected. These are diagnostic, not benchmarks.
+  under these traced inputs, but cannot attribute it to a kernel: projection
+  modes differ and the upstream BC-on fused path was not inspected. A separate
+  controlled QKV projection now feeds both implementations the exact same
+  traced FP16 input and real 27B layer-0 packed 4-bpw/mul1 weights. Upstream
+  `exl3_gemm` with FP16 output vs Rust packed projection: Rust F16 max/RMS
+  delta 0.03125/0.001641, Rust F32 0.01880/0.001064 (10,240 outputs).
+  Against an FP64 dot of Rust's **FP32-dequantized** weights, upstream F16
+  max/RMS was 0.01585/0.000906, Rust F16 0.03870/0.001487, and Rust F32
+  0.00480/0.000581. This is a useful isolated precision reference, not a
+  full-FP64 dequantization or whole-model accuracy claim; output precision and
+  potentially selected kernels differ, and no timing comparison was made.
+  The opt-in oracle, CUDA test, CPU reference and analyzer are
+  `tests/qwen35_upstream_projection.py`, `cuda_real_qkv_projection_matches_upstream`,
+  `qwen35_real_qkv_f64_dot_reference`, and `tests/qwen35_compare_projection.py`.
+  Host outputs are in `C:\\Users\\fakez\\exllama-ab\\qwen4-oracle\\qwen35-qkv*.json`.
+  These are diagnostic, not benchmarks.
   Artifacts: host `C:\\Users\\fakez\\exllama-ab\\matched-layers-27b`,
   `matched-stages-27b`, and `matched-gdn-27b`; compare with
   `tests/qwen35_compare_layers.py` or `tests/qwen35_compare_gdn.py`. Enable
