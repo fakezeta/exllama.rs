@@ -4860,6 +4860,84 @@ fn exllama_gemv_fallback(
 /// implementation (same math as the existing packed-linear oracle).
 #[cfg(all(test, feature = "gpu-cuda"))]
 #[test]
+fn cuda_upstream_fp32_gemv4_matches_host_and_validates_geometry() {
+    use crate::exl3::{codebook_lut_f32, Codebook};
+    let dev = candle_core::Device::new_cuda(0).expect("CUDA device required");
+    let layout = PackedLayout {
+        k: 1024,
+        n: 256,
+        tiles_k: 64,
+        tiles_n: 16,
+        words_per_tile: 64,
+        k_bits_int: 4,
+        k_half: false,
+    };
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    let words: Vec<u32> = (0..layout.tiles_k * layout.tiles_n * layout.words_per_tile / 2)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u32
+        })
+        .collect();
+    let x: Vec<f32> = (0..layout.k)
+        .map(|i| ((i % 31) as f32 - 15.0) / 32.0)
+        .collect();
+    let suh: Vec<f32> = (0..layout.k)
+        .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+        .collect();
+    let svh: Vec<f32> = (0..layout.n)
+        .map(|i| if i % 3 == 0 { -1.0 } else { 1.0 })
+        .collect();
+    let lut = codebook_lut_f32(Codebook::Mul1);
+    let xr = input_hadamard_f32(&x, &suh).unwrap();
+    let t = crate::exl3::packed_dot_host_impl(&words, layout, &lut, &xr).unwrap();
+    let expected = output_hadamard_scale_f32(&t, &svh).unwrap();
+    let wt = Tensor::from_slice(&words, words.len(), &dev).unwrap();
+    let xt = Tensor::from_slice(&x, x.len(), &dev).unwrap();
+    let sf = Tensor::from_slice(&suh, suh.len(), &dev)
+        .unwrap()
+        .to_dtype(DType::F16)
+        .unwrap();
+    let vf = Tensor::from_slice(&svh, svh.len(), &dev)
+        .unwrap()
+        .to_dtype(DType::F16)
+        .unwrap();
+    let run = |input: &Tensor, layout: PackedLayout, cb| {
+        crate::gpu::upstream_fp32_gemv::try_gemv(&wt, input, &sf, &vf, layout, cb).unwrap()
+    };
+    let got = run(&xt, layout, 2)
+        .expect("eligible layout")
+        .to_vec1::<f32>()
+        .unwrap();
+    for (a, b) in got.iter().zip(&expected) {
+        assert!(
+            (a - b).abs() < 0.01 + 0.002 * b.abs(),
+            "got {a} expected {b}"
+        );
+    }
+    let half = run(&xt.to_dtype(DType::F16).unwrap(), layout, 2)
+        .unwrap()
+        .to_dtype(DType::F32)
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
+    for (a, b) in half.iter().zip(&got) {
+        assert_eq!(*a, crate::exl3::half_to_f32(crate::exl3::f32_to_half(*b)));
+    }
+    assert!(run(&xt, layout, 1).is_none());
+    assert!(run(&xt, PackedLayout { n: 255, ..layout }, 2).is_none());
+    let xh = xt.to_dtype(DType::F16).unwrap();
+    let offset = Tensor::cat(&[xh.zeros_like().unwrap(), xh], 0)
+        .unwrap()
+        .narrow(0, layout.k, layout.k)
+        .unwrap();
+    assert!(run(&offset, layout, 2).is_none());
+}
+
+#[cfg(all(test, feature = "gpu-cuda"))]
+#[test]
 fn cuda_exllamav3_gemv_matches_host_reference() {
     use crate::exl3::{codebook_lut_f32, Codebook};
     if !candle_core::utils::cuda_is_available() {

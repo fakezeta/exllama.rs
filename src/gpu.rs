@@ -37,6 +37,8 @@ mod kv_ram;
 #[cfg(feature = "gpu-cuda")]
 mod kv_ssd;
 mod topk;
+#[cfg(feature = "gpu-cuda")]
+pub(crate) mod upstream_fp32_gemv;
 
 trait CandleExt<T> {
     fn ce(self) -> Result<T, String>;
@@ -509,6 +511,13 @@ impl GpuWeights {
         Self::matmul_w(w, x)
     }
 
+    #[cfg(feature = "gpu-cuda")]
+    fn upstream_fp32_gemv_enabled() -> bool {
+        static ENABLED: crate::fused::EnvBool =
+            crate::fused::EnvBool::new("EXLLAMA_UPSTREAM_FP32_GEMV");
+        ENABLED.is_set()
+    }
+
     /// `EXLLAMA_PACKED_EXACT=1` selects the hand-written exact kernel instead
     /// of the vendored ExLlamaV3 GEMV (useful for A/B and bit-exact checks).
     fn exact_packed() -> bool {
@@ -570,6 +579,14 @@ impl GpuWeights {
         }
         let x = x.reshape((layout.k,)).ce()?;
         let cb = codebook.id();
+        #[cfg(feature = "gpu-cuda")]
+        if Self::upstream_fp32_gemv_enabled() && !Self::exact_packed() && !Self::int8_packed() {
+            if let Some(y) =
+                upstream_fp32_gemv::try_gemv(trellis, &x, suh_f16, svh_f16, layout, cb).ce()?
+            {
+                return Ok(y);
+            }
+        }
         // Upstream's fused INT8-activation GEMV only supports the mul1
         // codebook. Opt in with EXLLAMA_PACKED_INT8=1 for A/B; the residual
         // instance keeps accuracy close to the fp16 path.
@@ -1578,6 +1595,10 @@ impl GpuRunner {
         if activation_dtype == DType::F16 {
             eprintln!("[gpu] packed fp16 activations enabled (eager per-token forward)");
         }
+        #[cfg(feature = "gpu-cuda")]
+        if weights.device.is_cuda() && GpuWeights::upstream_fp32_gemv_enabled() {
+            eprintln!("[gpu] experimental upstream FP32 4-bpw mul1 GEMV enabled for eligible single-row projections");
+        }
         let (batched_verify, _allow_packed_verify) = mtp_verification_policy(
             std::env::var("EXLLAMA_MTP_BATCHED_VERIFY").as_deref().ok(),
             std::env::var("EXLLAMA_MTP_PACKED_VERIFY").as_deref().ok(),
@@ -1601,6 +1622,7 @@ impl GpuRunner {
         );
         #[cfg(feature = "gpu-cuda")]
         let _graph_eligible = !quantized
+            && !GpuWeights::upstream_fp32_gemv_enabled()
             && !state.is_paged()
             && (!weights.cfg.recurrent_fp16
                 || (_graph_decode
@@ -1613,7 +1635,7 @@ impl GpuRunner {
                     )));
         #[cfg(feature = "gpu-cuda")]
         if _graph_decode && !_graph_eligible {
-            eprintln!("[gpu] CUDA graph replay unavailable for this KV or recurrent layout; using eager decode");
+            eprintln!("[gpu] CUDA graph replay unavailable for this KV/recurrent layout or experimental GEMV; using eager decode");
         }
         let runner = Self {
             weights,

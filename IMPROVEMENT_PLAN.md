@@ -160,6 +160,13 @@ See [AGENTS.md](AGENTS.md) and the [porting guide](docs/architecture.md#porting-
    assemble changed PTX with `ptxas -arch=sm_80`, and confirm actual dispatch
    with serial CUDA parity and matched A/B. Version or invalidate incompatible
    persisted state. Then review upstream periodically and on urgent fixes.
+   **Separate kernel import rehearsal:** the upstream FP32 mul1 GEMV extraction
+   at `01194eba7a506a160ec9e05c8e172f2361a0b519` is now staged behind
+   `EXLLAMA_UPSTREAM_FP32_GEMV=1`; provenance, local ksplit=1 divergence,
+   guards and PTX regeneration are in `third_party/exllamav3/README.md`.
+   It is a real source import, distinct from the lifecycle fix above. Synthetic
+   CUDA and real 27B QKV parity tests pass; the serial CUDA suite passed
+   47 tests, 8 ignored. It is not a full upstream GEMV port or a default.
 4. **Pilot one approved text family.** Pinned-source reconnaissance at
    upstream `01194eba7a506a160ec9e05c8e172f2361a0b519` (2026-12-17;
    source audit only, not a component import):
@@ -570,7 +577,29 @@ packed replay is not production-validated.
   `tests/qwen35_upstream_projection.py`, `cuda_real_qkv_projection_matches_upstream`,
   `qwen35_real_qkv_f64_dot_reference`, and `tests/qwen35_compare_projection.py`.
   Host outputs are in `C:\\Users\\fakez\\exllama-ab\\qwen4-oracle\\qwen35-qkv*.json`.
-  These are diagnostic, not benchmarks.
+  The staged ksplit=1 import improves that real QKV comparison: max/RMS
+  vs upstream is 0.001953/0.000029 for F16 output and 0.0000191/0.0000020
+  for F32 output; split-order differences prevent an exact-match claim.
+  An alternating matched serving A/B (two fresh processes per leg, three
+  64-token prompts each, eager, FP16 recurrent state, peak sampled with
+  `nvidia-smi`) found:
+
+  | activations | model | baseline/import median tok/s | baseline/import peak MiB | output parity |
+  |---|---|---:|---:|---|
+  | FP32 | 2B | 39.08 / 39.73 | 2245 / 2245 | all 6 completions match |
+  | FP32 | 27B | 19.52 / 19.25 | 15333–15365 / 15365 | all 6 match |
+  | FP16 | 2B | 42.98 / 43.77 | 2245 / 2245 | all 6 match |
+  | FP16 | 27B | 20.81 / 20.56 | 15367 / 15367 | 2 of 6 differ, both at token 37 |
+
+  These are short, one-lane comparisons, not sufficient for promotion; the
+  27B regression and reproducible greedy drift keep the import experimental.
+  `EXLLAMA_UPSTREAM_FP32_GEMV=1` disables unvalidated whole-forward graph
+  replay and falls back to existing kernels on unsupported shapes. Driver
+  `tests/qwen35_import_serving_ab.py`; host artifacts `upstream-gemv4-serving`
+  and `upstream-gemv4-serving-f16`. Rust server SHA-256
+  `a7264c1756acab08201b5634d3a94e5d7e513c26de9a619a885cd4a3e958eff7`.
+  The direct-decoder teacher-forced A/B also found one differing 27B argmax in
+  64 positions, while 2B matched. These are diagnostic, not promotion gates.
   Artifacts: host `C:\\Users\\fakez\\exllama-ab\\matched-layers-27b`,
   `matched-stages-27b`, and `matched-gdn-27b`; compare with
   `tests/qwen35_compare_layers.py` or `tests/qwen35_compare_gdn.py`. Enable

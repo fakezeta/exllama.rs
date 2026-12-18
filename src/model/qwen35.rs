@@ -2571,7 +2571,8 @@ mod tests {
                 .collect()
         };
         let input = vector("input");
-        let expected = vector("output");
+        let expected_f16 = vector("output");
+        let expected_f32 = fixture.get("output_f32").map(|_| vector("output_f32"));
         assert_eq!(crate::compute::init("gpu", 4), crate::compute::Backend::Gpu);
         let loaded = crate::model::load_with_kv(
             &path,
@@ -2600,10 +2601,15 @@ mod tests {
                 .unwrap()
                 .projection_for_test("layers.0.linear_attn.in_proj_qkv", &input, dtype)
                 .unwrap();
+            let expected = if dtype == candle_core::DType::F32 {
+                expected_f32.as_ref().unwrap_or(&expected_f16)
+            } else {
+                &expected_f16
+            };
             assert_eq!(actual.len(), expected.len());
             let mut max = 0f64;
             let mut sum = 0f64;
-            for (a, b) in actual.iter().zip(&expected) {
+            for (a, b) in actual.iter().zip(expected) {
                 let d = f64::from(*a - *b);
                 max = max.max(d.abs());
                 sum += d * d;
@@ -2613,7 +2619,14 @@ mod tests {
                 actual.len(),
                 (sum / actual.len() as f64).sqrt()
             );
-            assert!(max < 0.25, "QKV projection max delta {max}");
+            let tolerance = if std::env::var("EXLLAMA_UPSTREAM_FP32_GEMV").as_deref() == Ok("1")
+                && expected_f32.is_some()
+            {
+                0.003
+            } else {
+                0.25
+            };
+            assert!(max < tolerance, "QKV projection max delta {max}");
             outputs.push(actual);
         }
         if let Some(output) = std::env::var_os("MATCHED_PROJECTION_OUTPUT") {

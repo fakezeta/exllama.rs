@@ -24,7 +24,7 @@ test = max(tests, key=os.path.getmtime)
 print('RUST_TEST',test,'SHA256',hashlib.sha256(Path(test).read_bytes()).hexdigest(),flush=True)
 base = dict(os.environ)
 # Do not inherit a developer's graph override into the upstream default leg.
-for key in ('EXL3_BC_GDN', 'EXL3_BC_ATTN'):
+for key in ('EXL3_BC_GDN', 'EXL3_BC_ATTN', 'EXLLAMA_UPSTREAM_FP32_GEMV'):
     base.pop(key, None)
 base['PYTHONPATH'] = base['UPSTREAM_SRC']
 base['EXL3_BC_ATTN_TRACE'] = '1'
@@ -34,13 +34,13 @@ models = {'2B': base['G5A_MODEL_2B'], '27B': base['G5A_MODEL_27B']}
 selected_models = set(base.get('MATCHED_MODELS', '2B,27B').split(','))
 modes = base.get('MATCHED_MODES', 'upstream,upstream-no-bc,rust-eager,rust-graph').split(',')
 repeats = int(base.get('MATCHED_REPEATS', '2'))
-if selected_models - models.keys() or set(modes) - {'upstream', 'upstream-no-bc', 'rust-eager', 'rust-graph'} or repeats < 1:
+if selected_models - models.keys() or set(modes) - {'upstream', 'upstream-no-bc', 'rust-eager', 'rust-graph', 'rust-upstream4'} or repeats < 1:
     raise SystemExit('invalid MATCHED_MODELS, MATCHED_MODES, or MATCHED_REPEATS')
 for label, model in models.items():
     if label not in selected_models:
         continue
-    for mode in modes:
-        for repeat in range(repeats):
+    for repeat in range(repeats):
+        for mode in (modes if repeat % 2 == 0 else list(reversed(modes))):
             name=f'{label}-{mode}-{repeat}'
             env=dict(base)
             result=(out/(name+'.json')).resolve()
@@ -49,6 +49,8 @@ for label, model in models.items():
                     env.update(EXL3_BC_GDN='0', EXL3_BC_ATTN='0')
                 cmd=[sys.executable, 'tests/qwen35_upstream_decode_bench.py',model,str(result)]
             else:
+                if mode == 'rust-upstream4':
+                    env['EXLLAMA_UPSTREAM_FP32_GEMV'] = '1'
                 env.update(EXLLAMA_BASELINE_MODEL=model, EXLLAMA_BASELINE_OUTPUT=str(result), EXLLAMA_CUDA_GRAPH='1' if mode=='rust-graph' else '0')
                 cmd=[test,'cuda_matched_decode_benchmark','--ignored','--test-threads=1','--nocapture']
             peak=[0]
