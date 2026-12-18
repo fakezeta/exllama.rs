@@ -363,6 +363,38 @@ known-good fallback until each replacement passes its gates.
   output parity and peak/transient VRAM. Keep unsupported devices, shapes and
   memory conditions on the existing path. Do not silently make a fixed split
   or the current experimental kernel the default.
+- **Investigate output and scratch reuse as a separate port.** The upstream
+  projection microbenchmark reuses its output and temporary tensors; the Rust
+  experiment allocates output per call and, for split > 1, a fresh zeroed
+  workspace. That comparison does not by itself prove the same lifetime or
+  reuse policy in every upstream serving path. Audit the pinned upstream
+  runtime's actual per-device/per-stream workspace and output ownership, graph
+  and non-graph behavior, sizing/growth, zeroing and teardown; record source
+  and artifact provenance before designing the Rust adapter.
+  - Map every Rust consumer and last use of projection output, including
+    concurrent lanes/requests, asynchronous launches, graph capture/replay,
+    snapshots, cancellation, fallback and error paths. Design scoped leases or
+    another ownership mechanism that prevents reuse while any kernel or tensor
+    still references the storage; do not make a single global mutable output
+    buffer or revive the unsafe recurrent arena.
+  - Prototype reusable scratch and output **independently**, behind opt-in
+    switches, with bounded allocation/growth and a safe fallback when capacity
+    is unavailable. Reset counters correctly and guard cross-stream lifetime
+    using stream ordering/events; do not assume resetting counters after a
+    successful launch covers failure or cancellation. Account for retained
+    capacity in VRAM admission and graph invalidation/recapture.
+  - Test repeated and interleaved calls with changing shapes, values, splits,
+    streams and instances; include exhaustion, growth, cancellation/error,
+    stale-output detection, and CUDA graph replay/recapture where supported.
+    Compare against fresh-allocation and upstream numerical references. Run
+    serial real-CUDA tests and any required `ptxas` checks.
+  - Benchmark allocation-only and compute paths separately with **matched
+    buffer lifetimes and working sets** on both sides. Report cold/warm
+    latency, decode throughput, output parity and peak **and retained** VRAM
+    across 2B/27B, short/long requests and concurrency. Measure profiler
+    overhead and clock/allocator effects. Do not claim a kernel speedup from
+    the existing unmatched-buffer microbenchmark, or promote reuse until the
+    ownership and serving gates pass.
 - **Profile attention and graph costs without waiting for GEMV completion.**
   Attribute matched upstream vs Rust attention/KV, GDN, projection and
   sampling/transfer time, plus graph capture/replay and allocation costs on
