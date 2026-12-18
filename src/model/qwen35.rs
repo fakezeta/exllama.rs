@@ -2557,6 +2557,64 @@ mod tests {
     #[cfg(feature = "gpu-cuda")]
     #[test]
     #[ignore = "requires EXLLAMA_BASELINE_MODEL and EXLLAMA_BASELINE_OUTPUT; exclusive CUDA device"]
+    fn cuda_matched_decode_benchmark() {
+        let path = std::env::var("EXLLAMA_BASELINE_MODEL").expect("EXLLAMA_BASELINE_MODEL");
+        let output = std::env::var("EXLLAMA_BASELINE_OUTPUT").expect("EXLLAMA_BASELINE_OUTPUT");
+        assert_eq!(crate::compute::init("gpu", 4), crate::compute::Backend::Gpu);
+        let loaded = crate::model::load_with_kv(
+            &path,
+            1024,
+            4,
+            "f32",
+            crate::model::GpuWeightMode::Packed,
+            crate::kv_cache_quant::Mode::Fp16,
+            None,
+            false,
+            None,
+            crate::vision::Mode::Off,
+            None,
+            true,
+        )
+        .unwrap();
+        let any: Box<dyn std::any::Any + Send> = loaded.decoder;
+        let mut model = any
+            .downcast::<Qwen35>()
+            .unwrap_or_else(|_| panic!("expected Qwen3.5"));
+        let prompt: Vec<u32> = [9419, 11, 1814, 0, 198, 64, 65, 66].repeat(4);
+        let argmax = |x: &[f32]| -> u32 {
+            x.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0 as u32
+        };
+        let prefill_start = std::time::Instant::now();
+        model.forward_device(&prompt, true).unwrap();
+        let logits = model.gpu.as_ref().unwrap().read_logits().unwrap();
+        let prefill = prefill_start.elapsed().as_secs_f64();
+        let mut token = argmax(&logits);
+        let mut ids = Vec::new();
+        let mut step_seconds = Vec::new();
+        let start = std::time::Instant::now();
+        for i in 0..64 {
+            let step_start = std::time::Instant::now();
+            ids.push(token);
+            model.forward_device(&[prompt[i % 8]], true).unwrap();
+            let logits = model.gpu.as_ref().unwrap().read_logits().unwrap();
+            token = argmax(&logits);
+            step_seconds.push(step_start.elapsed().as_secs_f64());
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        std::fs::write(output, serde_json::to_vec(&serde_json::json!({"prompt":prompt,"ids":ids,"prefill_s":prefill,"decode_s":elapsed,"decode_tokens":64,"step_seconds":step_seconds})).unwrap()).unwrap();
+        eprintln!(
+            "MATCHED_DECODE elapsed={elapsed:.6} tok_per_s={:.3}",
+            64.0 / elapsed
+        );
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    #[ignore = "requires EXLLAMA_BASELINE_MODEL and EXLLAMA_BASELINE_OUTPUT; exclusive CUDA device"]
     fn cuda_real_eager_decoder_baseline() {
         let path = std::env::var("EXLLAMA_BASELINE_MODEL").expect("EXLLAMA_BASELINE_MODEL");
         let output = std::env::var("EXLLAMA_BASELINE_OUTPUT").expect("EXLLAMA_BASELINE_OUTPUT");

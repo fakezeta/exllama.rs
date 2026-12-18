@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Opt-in Windows host harness; run from the CUDA scratch source tree.
+
+Set G5A_MODEL_2B, G5A_MODEL_27B, UPSTREAM_SRC, TORCH_EXTENSIONS_DIR,
+CUDA_HOME; compile the ignored cuda_matched_decode_benchmark test first.
+The parent samples total GPU memory and preserves logs and token IDs per run.
+"""
+import glob
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+
+out = Path(os.environ.get('MATCHED_OUTPUT', '../matched-upstream'))
+out.mkdir(parents=True, exist_ok=True)
+tests = (glob.glob('target/release/build/exllama-server-*/out/exllama_server-*.exe')
+         + glob.glob('target/release/build/exllama-server/*/out/exllama_server-*.exe'))
+if not tests:
+    raise SystemExit('compile the gpu-cuda test executable first')
+test = max(tests, key=os.path.getmtime)
+print('RUST_TEST',test,'SHA256',hashlib.sha256(Path(test).read_bytes()).hexdigest(),flush=True)
+base = dict(os.environ)
+# Do not inherit a developer's graph override into the upstream default leg.
+for key in ('EXL3_BC_GDN', 'EXL3_BC_ATTN'):
+    base.pop(key, None)
+base['PYTHONPATH'] = base['UPSTREAM_SRC']
+base['EXL3_BC_ATTN_TRACE'] = '1'
+base['EXLLAMA_BATCHED_PREFILL'] = '1'
+base['EXLLAMA_PACKED_FP16_ACTIVATIONS'] = '0'
+models = {'2B': base['G5A_MODEL_2B'], '27B': base['G5A_MODEL_27B']}
+for label, model in models.items():
+    for mode in ('upstream', 'upstream-no-bc', 'rust-eager', 'rust-graph'):
+        for repeat in range(2):
+            name=f'{label}-{mode}-{repeat}'
+            env=dict(base)
+            result=(out/(name+'.json')).resolve()
+            if mode.startswith('upstream'):
+                if mode == 'upstream-no-bc':
+                    env.update(EXL3_BC_GDN='0', EXL3_BC_ATTN='0')
+                cmd=[sys.executable, 'tests/qwen35_upstream_decode_bench.py',model,str(result)]
+            else:
+                env.update(EXLLAMA_BASELINE_MODEL=model, EXLLAMA_BASELINE_OUTPUT=str(result), EXLLAMA_CUDA_GRAPH='1' if mode=='rust-graph' else '0')
+                cmd=[test,'cuda_matched_decode_benchmark','--ignored','--test-threads=1','--nocapture']
+            peak=[0]
+            stop=threading.Event()
+            def monitor():
+                while not stop.is_set():
+                    try:
+                        val=subprocess.check_output(['nvidia-smi','--query-gpu=memory.used','--format=csv,noheader,nounits'],text=True,timeout=5)
+                        peak[0]=max(peak[0],int(val.strip().splitlines()[0]))
+                    except Exception:
+                        pass
+                    stop.wait(.25)
+            t=threading.Thread(target=monitor);t.start()
+            print('START',name,flush=True)
+            try:
+                with (out/(name+'.log')).open('wb') as log:
+                    p=subprocess.run(cmd,env=env,stdout=log,stderr=subprocess.STDOUT,timeout=900)
+            finally:
+                stop.set();t.join()
+            info={'status':p.returncode,'sampled_peak_mib':peak[0]}
+            (out/(name+'.meta.json')).write_text(json.dumps(info))
+            print('FINISH',name,info,flush=True)
+print('DONE',flush=True)

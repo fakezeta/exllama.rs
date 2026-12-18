@@ -323,6 +323,37 @@ packed replay is not production-validated.
   `adbce2ee07855061dec68430d0fc99f05948e6a07144b7fdfb210d07db260e2b`).
   These short runs do not establish long replay or recapture acceptance;
   graphs remain opt-in.
+
+  A separate matched direct-decoder comparison against upstream 1.7.4 at
+  `01194eba7a506a160ec9e05c8e172f2361a0b519` used identical checkpoint paths,
+  32 fixed prompt IDs and 64 teacher-forced continuation IDs, FP16 recurrent
+  state and KV, 1024-token cache, one lane, and a full-logit device-to-host
+  transfer plus host argmax on each step. Two fresh processes per case on the
+  RTX 5060 Ti; throughput below is the mean of per-run rates over the final
+  56 steps (first eight excluded), and VRAM is sampled total GPU peak range:
+
+  | Model | upstream default | upstream BC-attn/GDN off | Rust eager | Rust graph |
+  |---|---:|---:|---:|---:|
+  | 2B tok/s | 184.82 | 94.74 | 38.21 | 47.83 |
+  | 2B peak MiB | 1491 | 1395 | 2213 | 2349 |
+  | 27B tok/s | 27.51 | 26.08 | 19.30 | 17.25 |
+  | 27B peak MiB | 13915–14053 | 13989–13999 | 15237 | 15859 |
+
+  Upstream traced BC-attention builds; the no-BC leg disables only BC-attn
+  and BC-GDN, **not all upstream graphs**. Rust graph capture occurs in its
+  first timed decode; 27B first decode took 2.73s eager / 3.11–3.13s graph,
+  motivating exclusion of early steps above. Upstream loads with a 256-token
+  autosplit warmup, so prefill/first-step timing is not directly matched. This
+  measures direct decoder plus full-logit transfers, not serving throughput;
+  output parity was exact for all 64 2B argmax predictions but the 27B default
+  upstream differed at one of 64 positions (index 6: upstream ID 9419, all
+  other legs ID 198). Inputs remain identical after that difference. These
+  results motivate importing upstream component kernels/graph strategy, but do
+  not prove which individual divergence causes the remaining gap. Harness:
+  `tests/qwen35_matched_ab.py`, `tests/qwen35_upstream_decode_bench.py`, and
+  ignored `cuda_matched_decode_benchmark`. Artifacts and logs:
+  `C:\\Users\\fakez\\exllama-ab\\matched-upstream-timing`; Rust test binary
+  SHA-256 `3450e558b7fd8adf55ccd8186aa5c62f2ec506aec31f1f6af1ac257e95a05898`.
   Continue packed graph work per the
   [graph entry](#cuda-graph-decode-path--implemented-2026-12-03): preallocated
   workspaces to avoid graph allocation churn (27B measured 0.10 tok/s) and
