@@ -1367,6 +1367,10 @@ pub(crate) struct GpuRunner {
     verification_oracle_prefix: Option<usize>,
     #[cfg(all(test, feature = "gpu-cuda"))]
     layer_trace: Option<Vec<(&'static str, Tensor)>>,
+    #[cfg(all(test, feature = "gpu-cuda"))]
+    layer_injection: Option<(usize, Tensor)>,
+    #[cfg(all(test, feature = "gpu-cuda"))]
+    trace_stage_layer: usize,
     mtp_profile: Option<[(usize, Duration); MtpPhase::ALL.len()]>,
     /// Per-instance image prompt (multimodal requests). Forces the eager
     /// per-token path: batched prefill and CUDA graphs assume plain text.
@@ -1396,8 +1400,22 @@ pub(crate) struct GpuRunner {
 
 #[cfg(all(test, feature = "gpu-cuda"))]
 impl GpuRunner {
-    pub(crate) fn begin_layer_trace_for_test(&mut self) {
+    pub(crate) fn begin_layer_trace_for_test(&mut self, stage_layer: usize) {
+        self.trace_stage_layer = stage_layer;
         self.layer_trace = Some(Vec::new());
+    }
+
+    pub(crate) fn inject_layer_output_for_test(
+        &mut self,
+        layer: usize,
+        values: &[f32],
+    ) -> Result<(), String> {
+        if values.len() != self.weights.cfg.hidden_size || layer >= self.weights.cfg.num_layers {
+            return Err("invalid layer injection geometry".into());
+        }
+        let tensor = Tensor::from_slice(values, values.len(), &self.weights.device).ce()?;
+        self.layer_injection = Some((layer, tensor));
+        Ok(())
     }
 
     pub(crate) fn projection_for_test(
@@ -1620,6 +1638,10 @@ impl GpuRunner {
             verification_oracle_prefix: None,
             #[cfg(all(test, feature = "gpu-cuda"))]
             layer_trace: None,
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            layer_injection: None,
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            trace_stage_layer: 0,
             mtp_profile: None,
             visual_prompt: None,
             #[cfg(feature = "gpu-cuda")]
@@ -4093,6 +4115,10 @@ impl GpuRunner {
             if i == 0 {
                 trace_first_row(&mut self.layer_trace, "layer 0 attention output", &attn)?;
             }
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            if i != 0 && i == self.trace_stage_layer {
+                trace_first_row(&mut self.layer_trace, "selected attention output", &attn)?;
+            }
             x = x.add(&attn).ce()?;
             let xn = w.rms_norm_with(
                 &x,
@@ -4110,10 +4136,23 @@ impl GpuRunner {
             if i == 0 {
                 trace_first_row(&mut self.layer_trace, "layer 0 mlp output", &mlp)?;
             }
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            if i != 0 && i == self.trace_stage_layer {
+                trace_first_row(&mut self.layer_trace, "selected mlp output", &mlp)?;
+            }
             x = x.add(&mlp).ce()?;
             if let Some(tap) = taps.get(i) {
                 let tap = tap.to_dtype(x.dtype()).ce()?;
                 x = x.add(&tap).ce()?;
+            }
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            if self
+                .layer_injection
+                .as_ref()
+                .is_some_and(|(layer, _)| *layer == i)
+            {
+                let (_, replacement) = self.layer_injection.take().expect("checked injection");
+                x = replacement.to_dtype(x.dtype()).ce()?;
             }
             #[cfg(all(test, feature = "gpu-cuda"))]
             trace_first_row(&mut self.layer_trace, "block output", &x)?;

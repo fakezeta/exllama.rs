@@ -8,6 +8,7 @@ IDs and host argmax, synchronizing and transferring full logits every step.
 """
 import json
 import os
+from pathlib import Path
 import re
 import sys
 import time
@@ -31,6 +32,11 @@ if recurrent_dtype not in ('f16', 'f32'):
 cache = Cache(model, max_num_tokens=1024, max_batch_size=1,
               recurrent_dtype=torch.float16 if recurrent_dtype == 'f16' else torch.float32)
 model.load(progressbar=False, max_chunk_size=256)
+if os.environ.get('MATCHED_UPSTREAM_LOGITS_F32') == '1':
+    head = model.modules[model.logit_layer_idx]
+    if not hasattr(head.inner, 'default_out_dtype'):
+        raise ValueError('head does not support diagnostic FP32 logits')
+    head.inner.default_out_dtype = torch.float32
 prompt = [9419, 11, 1814, 0, 198, 64, 65, 66] * 4
 params = {'attn_mode': 'flash_attn', 'cache': cache, 'past_len': 0, 'batch_shape': (1, 1024)}
 torch.cuda.synchronize()
@@ -44,12 +50,49 @@ with torch.inference_mode():
         raise ValueError('MATCHED_LAYER_TRACE_INDEX must be 1..=64')
     layer_trace = []
     stage_trace = []
-    def step(token, pos, trace=False):
+    inject_mode = os.environ.get('MATCHED_INJECT_MODE')
+    inject_layer = int(os.environ.get('MATCHED_INJECT_LAYER', '0'))
+    inject_index = int(os.environ.get('MATCHED_INJECT_INDEX', '6'))
+    injection = None
+    if inject_mode:
+        valid_modes = ('identity', 'rust', 'rust-attn', 'rust-mlp', 'rust-both',
+                       'rust-next-attn', 'rust-next-mlp', 'rust-next-both',
+                       'gdn-control', 'gdn-bc-control', 'gdn-multi-control', 'gdn-qkv', 'gdn-conv', 'gdn-recurrence')
+        if inject_mode not in valid_modes:
+            raise ValueError('unsupported MATCHED_INJECT_MODE')
+        if inject_mode not in ('identity', 'gdn-control', 'gdn-bc-control', 'gdn-multi-control'):
+            recorded = json.loads(Path(os.environ['MATCHED_INJECT_SOURCE']).read_text())
+            if recorded['layer_trace_index'] != inject_index or recorded['prompt'] != prompt or recorded['recurrent_dtype'] != recurrent_dtype:
+                raise ValueError('injection trace workload or precision mismatch')
+            if inject_mode == 'rust' or inject_mode.startswith('rust-next-'):
+                trace_rows = recorded['layer_trace']
+                if trace_rows[inject_layer + 1][0] != 'block output':
+                    raise ValueError('injection source is not a block output')
+                if inject_mode.startswith('rust-next-'):
+                    if recorded['stage_layer'] != inject_layer + 1:
+                        raise ValueError('next-stage trace layer mismatch')
+                    stages = dict(recorded['stage_trace'])
+                    injection = {'block': trace_rows[inject_layer + 1][1],
+                                 'attn': stages['selected attention output'],
+                                 'mlp': stages['selected mlp output']}
+                else:
+                    injection = trace_rows[inject_layer + 1][1]
+            else:
+                if inject_layer != 0:
+                    raise ValueError('component injection is implemented only for layer 0')
+                stages = dict(recorded['stage_trace'])
+                if inject_mode.startswith('gdn-'):
+                    injection = stages
+                else:
+                    injection = {'attn': stages['layer 0 attention output'], 'mlp': stages['layer 0 mlp output']}
+    def step(token, pos, trace=False, inject=False):
         p = {'attn_mode':'flash_attn', 'cache':cache, 'past_len':pos,
              'batch_shape':(1,1024), 'recurrent_states':states}
         patched = []
         restore_multi = None
         restore_gdn = None
+        restore_inject_gdn = None
+        restore_inject_functions = None
         if trace:
             # Upstream sees per-instance forward patches and disables deferred
             # residual fusion for these blocks; compare traced logits as well.
@@ -124,6 +167,91 @@ with torch.inference_mode():
                             return result
                         upstream_gdn.causal_conv1d_update = conv_wrapper
                         upstream_gdn.gated_delta_rule_fn = scan_wrapper
+        if inject:
+            selected = [m for m in model.modules if m.key == f'model.language_model.layers.{inject_layer}']
+            if len(selected) != 1:
+                raise ValueError('injection block not found or duplicated')
+            component = selected[0]
+            original = component.forward
+            def injection_wrapper(x, params):
+                result = original(x, params)
+                if inject_mode != 'rust' and not inject_mode.startswith('rust-next-'):
+                    return result
+                values = injection['block'] if inject_mode.startswith('rust-next-') else injection
+                replacement = torch.tensor(values, dtype=result.dtype, device=result.device)
+                if replacement.numel() != result.numel():
+                    raise ValueError('injection shape mismatch')
+                return replacement.reshape(result.shape)
+            component.forward = injection_wrapper
+            patched.append(component)
+            if inject_mode in ('rust-attn', 'rust-mlp', 'rust-both'):
+                for key in ('attn', 'mlp'):
+                    if inject_mode != 'rust-both' and inject_mode != 'rust-' + key:
+                        continue
+                    submodule = getattr(component, key)
+                    original_submodule = submodule.forward
+                    def replacement_wrapper(x, *args, original=original_submodule, key=key, **kwargs):
+                        result = original(x, *args, **kwargs)
+                        replacement = torch.tensor(injection[key], dtype=result.dtype, device=result.device)
+                        if replacement.numel() != result.numel():
+                            raise ValueError('component injection shape mismatch')
+                        return replacement.reshape(result.shape)
+                    submodule.forward = replacement_wrapper
+                    patched.append(submodule)
+            if inject_mode.startswith('rust-next-'):
+                next_blocks = [m for m in model.modules if m.key == f'model.language_model.layers.{inject_layer + 1}']
+                if len(next_blocks) != 1:
+                    raise ValueError('next block not found or duplicated')
+                for key in ('attn', 'mlp'):
+                    if inject_mode != 'rust-next-both' and inject_mode != 'rust-next-' + key:
+                        continue
+                    submodule = getattr(next_blocks[0], key)
+                    original_submodule = submodule.forward
+                    def next_wrapper(x, *args, original=original_submodule, key=key, **kwargs):
+                        result = original(x, *args, **kwargs)
+                        replacement = torch.tensor(injection[key], dtype=result.dtype, device=result.device)
+                        if replacement.numel() != result.numel():
+                            raise ValueError('next-component injection shape mismatch')
+                        return replacement.reshape(result.shape)
+                    submodule.forward = next_wrapper
+                    patched.append(submodule)
+            if inject_mode.startswith('gdn-'):
+                if inject_layer != 0:
+                    raise ValueError('GDN injection is implemented only for layer 0')
+                gdn = component.attn
+                restore_inject_gdn = (gdn, gdn.bc_split, getattr(gdn, 'multi_qkvz', None))
+                if inject_mode != 'gdn-multi-control':
+                    gdn.bc_split = False
+                if inject_mode != 'gdn-bc-control':
+                    gdn.multi_qkvz = None
+                if inject_mode == 'gdn-qkv':
+                    submodule = gdn.qkv_proj
+                    original_submodule = submodule.forward
+                    def qkv_wrapper(x, *args, **kwargs):
+                        result = original_submodule(x, *args, **kwargs)
+                        replacement = torch.tensor(injection['layer 0 qkv output'], dtype=result.dtype, device=result.device)
+                        return replacement.reshape(result.shape)
+                    submodule.forward = qkv_wrapper
+                    patched.append(submodule)
+                if inject_mode in ('gdn-conv', 'gdn-recurrence'):
+                    old_conv = upstream_gdn.causal_conv1d_update
+                    old_scan = upstream_gdn.gated_delta_rule_fn
+                    restore_inject_functions = (old_conv, old_scan)
+                    injected = [False]
+                    def conv_inject(*args, **kwargs):
+                        result = old_conv(*args, **kwargs)
+                        if inject_mode == 'gdn-conv' and not injected[0]:
+                            injected[0] = True
+                            return torch.tensor(injection['layer 0 conv output'], dtype=result.dtype, device=result.device).reshape(result.shape)
+                        return result
+                    def scan_inject(*args, **kwargs):
+                        result = old_scan(*args, **kwargs)
+                        if inject_mode == 'gdn-recurrence' and not injected[0]:
+                            injected[0] = True
+                            return torch.tensor(injection['layer 0 recurrence output'], dtype=result.dtype, device=result.device).reshape(result.shape)
+                        return result
+                    upstream_gdn.causal_conv1d_update = conv_inject
+                    upstream_gdn.gated_delta_rule_fn = scan_inject
         try:
             logits = model.forward(input_ids=torch.tensor([[token]],dtype=torch.long),params=p)
         finally:
@@ -133,6 +261,11 @@ with torch.inference_mode():
                 restore_multi[0].multi_qkvz = restore_multi[1]
             if restore_gdn is not None:
                 upstream_gdn.causal_conv1d_update, upstream_gdn.gated_delta_rule_fn = restore_gdn
+            if restore_inject_functions is not None:
+                upstream_gdn.causal_conv1d_update, upstream_gdn.gated_delta_rule_fn = restore_inject_functions
+            if restore_inject_gdn is not None:
+                restore_inject_gdn[0].bc_split = restore_inject_gdn[1]
+                restore_inject_gdn[0].multi_qkvz = restore_inject_gdn[2]
         observed_dtypes.add(str(logits.dtype))
         return logits.float().cpu().reshape(-1)
     logits = step(prompt[-1],len(prompt)-1)
@@ -146,7 +279,8 @@ with torch.inference_mode():
     for i in range(64):
         step_start = time.perf_counter()
         ids.append(token)
-        logits = step(prompt[i % 8],len(prompt)+i, trace=trace_index == i + 1)
+        logits = step(prompt[i % 8],len(prompt)+i, trace=trace_index == i + 1,
+                      inject=inject_mode is not None and inject_index == i + 1)
         if probe_index == i + 1:
             probe_logits = logits.tolist()
         token = int(logits.argmax())
@@ -156,5 +290,5 @@ if states:
     for state in states:
         state.free()
 with open(out,'w') as f:
-    json.dump({'prompt':prompt,'ids':ids,'prefill_s':prefill_s,'decode_s':elapsed,'decode_tokens':64,'step_seconds':step_seconds,'probe_index':probe_index,'probe_logits':probe_logits,'upstream_logits_dtypes':sorted(observed_dtypes),'recurrent_dtype':recurrent_dtype,'layer_trace_index':trace_index,'layer_trace':layer_trace if trace_index is not None else None,'stage_trace':stage_trace if trace_index is not None else None}, f)
+    json.dump({'prompt':prompt,'ids':ids,'prefill_s':prefill_s,'decode_s':elapsed,'decode_tokens':64,'step_seconds':step_seconds,'probe_index':probe_index,'probe_logits':probe_logits,'upstream_logits_dtypes':sorted(observed_dtypes),'recurrent_dtype':recurrent_dtype,'layer_trace_index':trace_index,'layer_trace':layer_trace if trace_index is not None else None,'stage_trace':stage_trace if trace_index is not None else None,'injection_mode':inject_mode,'injection_layer':inject_layer if inject_mode else None}, f)
 print(f'MATCHED_DECODE elapsed={elapsed:.6f} tok_per_s={64/elapsed:.3f}',flush=True)

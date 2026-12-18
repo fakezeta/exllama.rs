@@ -29,7 +29,7 @@ for key in ('EXL3_BC_GDN', 'EXL3_BC_ATTN'):
 base['PYTHONPATH'] = base['UPSTREAM_SRC']
 base['EXL3_BC_ATTN_TRACE'] = '1'
 base['EXLLAMA_BATCHED_PREFILL'] = '1'
-base['EXLLAMA_PACKED_FP16_ACTIVATIONS'] = '0'
+base['EXLLAMA_PACKED_FP16_ACTIVATIONS'] = base.get('MATCHED_RUST_ACTIVATIONS', '0')
 models = {'2B': base['G5A_MODEL_2B'], '27B': base['G5A_MODEL_27B']}
 selected_models = set(base.get('MATCHED_MODELS', '2B,27B').split(','))
 modes = base.get('MATCHED_MODES', 'upstream,upstream-no-bc,rust-eager,rust-graph').split(',')

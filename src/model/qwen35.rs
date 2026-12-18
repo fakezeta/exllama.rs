@@ -2695,6 +2695,45 @@ mod tests {
             trace_index.is_none() || std::env::var("EXLLAMA_CUDA_GRAPH").as_deref() == Ok("0"),
             "layer trace requires eager mode"
         );
+        let inject = if std::env::var("MATCHED_INJECT_MODE").as_deref() == Ok("upstream") {
+            assert_eq!(
+                std::env::var("EXLLAMA_CUDA_GRAPH").as_deref(),
+                Ok("0"),
+                "injection requires eager mode"
+            );
+            let source = std::env::var_os("MATCHED_INJECT_SOURCE").expect("MATCHED_INJECT_SOURCE");
+            let fixture: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(source).unwrap()).unwrap();
+            let layer: usize = std::env::var("MATCHED_INJECT_LAYER")
+                .unwrap_or_else(|_| "0".into())
+                .parse()
+                .unwrap();
+            let step: usize = std::env::var("MATCHED_INJECT_INDEX")
+                .unwrap_or_else(|_| "6".into())
+                .parse()
+                .unwrap();
+            assert_eq!(fixture["layer_trace_index"].as_u64(), Some(step as u64));
+            assert_eq!(
+                fixture["recurrent_dtype"].as_str(),
+                Some(recurrent.as_str())
+            );
+            assert_eq!(fixture["prompt"], serde_json::json!(prompt));
+            let row = &fixture["layer_trace"][layer + 1];
+            assert_eq!(row[0].as_str(), Some("block output"));
+            let values: Vec<f32> = row[1]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap() as f32)
+                .collect();
+            Some((layer, step, values))
+        } else {
+            None
+        };
+        let stage_layer: usize = std::env::var("MATCHED_STAGE_LAYER")
+            .unwrap_or_else(|_| "0".into())
+            .parse()
+            .expect("MATCHED_STAGE_LAYER must be an integer");
         let mut layer_trace = None;
         let mut stage_trace = None;
         let mut token = argmax(&logits);
@@ -2705,7 +2744,20 @@ mod tests {
             let step_start = std::time::Instant::now();
             ids.push(token);
             if trace_index == Some(i + 1) {
-                model.gpu.as_mut().unwrap().begin_layer_trace_for_test();
+                model
+                    .gpu
+                    .as_mut()
+                    .unwrap()
+                    .begin_layer_trace_for_test(stage_layer);
+            }
+            if let Some((layer, _, values)) = inject.as_ref().filter(|(_, step, _)| *step == i + 1)
+            {
+                model
+                    .gpu
+                    .as_mut()
+                    .unwrap()
+                    .inject_layer_output_for_test(*layer, values)
+                    .unwrap();
             }
             model.forward_device(&[prompt[i % 8]], true).unwrap();
             if trace_index == Some(i + 1) {
@@ -2729,7 +2781,7 @@ mod tests {
             step_seconds.push(step_start.elapsed().as_secs_f64());
         }
         let elapsed = start.elapsed().as_secs_f64();
-        std::fs::write(output, serde_json::to_vec(&serde_json::json!({"prompt":prompt,"ids":ids,"prefill_s":prefill,"decode_s":elapsed,"decode_tokens":64,"step_seconds":step_seconds,"probe_index":probe_index,"probe_logits":probe_logits,"recurrent_dtype":recurrent,"layer_trace_index":trace_index,"layer_trace":layer_trace,"stage_trace":stage_trace})).unwrap()).unwrap();
+        std::fs::write(output, serde_json::to_vec(&serde_json::json!({"prompt":prompt,"ids":ids,"prefill_s":prefill,"decode_s":elapsed,"decode_tokens":64,"step_seconds":step_seconds,"probe_index":probe_index,"probe_logits":probe_logits,"recurrent_dtype":recurrent,"layer_trace_index":trace_index,"layer_trace":layer_trace,"stage_trace":stage_trace,"stage_layer":stage_layer})).unwrap()).unwrap();
         eprintln!(
             "MATCHED_DECODE elapsed={elapsed:.6} tok_per_s={:.3}",
             64.0 / elapsed

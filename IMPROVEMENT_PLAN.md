@@ -527,8 +527,39 @@ packed replay is not production-validated.
   `f20f24f846879d4706a49a3030288920f80f86d5f25fdb59c689091692af8893`;
   pinned upstream FP32 GEMV source SHA-256
   `69af015e7e6fb0e30d1659ac5f9464096e57c4238ae62781d932a661d1d55797`.
-  Profiling is opt-in via `MATCHED_PROFILE=1`. This isolates the projection
-  discrepancy, not the cause of the 27B end-to-end token divergence. This is a
+  Profiling is opt-in via `MATCHED_PROFILE=1`.
+
+  **Causal near-tie investigation:** on the 27B fixed teacher-forced sequence,
+  replacing only upstream layer 0's output for the discrepant token with the
+  recorded Rust output changed the upstream default FP16 logits from
+  198/9419 = 14.3828125/14.390625 to an FP16 tie at 14.390625, so argmax
+  selected 198. Identity wrapping and injecting upstream's own recorded output
+  retained 9419; each intervention was repeated twice. Replacing only the
+  layer-0 GDN output was also sufficient for the tie; replacing only its MLP
+  output was not. Conversely, injecting the upstream layer-0 output into Rust
+  did not change its 198 selection. These single-step interventions keep each
+  runtime's earlier recurrent/KV history, so they establish sufficiency in
+  this hybrid execution, not a unique source operation.
+
+  The tie is not the whole story. With a diagnostic FP32 upstream LM head,
+  upstream identity selected 9419 by 0.003796; substituting the Rust block-0
+  output narrowed the margin to 0.000227 but still selected 9419. Replacing
+  upstream's output after Rust block 26 also retained 9419, while additionally
+  replacing attention output at block 27 with the recorded Rust value selected
+  198 by 0.000716; replacing only block-27 MLP did not. Each was repeated
+  twice. A sweep of recorded Rust block outputs showed the FP32-head selection
+  changed between block 26 and block 27 for this input. The attention output
+  includes each runtime's different previous KV history, so this does not
+  isolate attention projections, cache contents or an individual kernel.
+  The evidence supports a distributed precision-sensitive near-tie, with
+  upstream FP16 output rounding/tie-breaking sufficient to flip a hybrid
+  block-0 intervention and block-27 attention sufficient under a separate
+  FP32-head intervention. It does **not** prove a single uniquely necessary
+  operation or which full-model answer is more accurate. Artifacts are host
+  `C:\\Users\\fakez\\exllama-ab\\causal2-*`, `causal-f32head-*`,
+  `causal-f32-layer*`, and `causal-layer27-*`; summarize selected runs with
+  `tests/qwen35_causal_summary.py`. Injections are test-only, require eager
+  Rust, identical prompt/state dtype, and do not validate production replay. This is a
   useful isolated precision reference, not a full-FP64
   dequantization or whole-model accuracy claim; output precision and selected
   kernels differ, and no timing comparison was made.
