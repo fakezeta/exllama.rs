@@ -5,6 +5,8 @@ pub(crate) mod qwen35;
 mod qwen4_fixture;
 // Staged primitives; Qwen4 dispatch stays disabled until the decoder is complete.
 #[allow(dead_code)]
+mod qwen4_hyper;
+#[allow(dead_code)]
 pub(crate) mod qwen4_ngram;
 
 use std::any::Any;
