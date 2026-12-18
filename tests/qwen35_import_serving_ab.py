@@ -23,23 +23,36 @@ def req(path, body=None):
 
 def chat(prompt, n):
     response = req('/v1/chat/completions', {'messages':[{'role':'user','content':prompt}], 'max_tokens':n,
-                   'temperature':0, 'seed':42, 'enable_thinking':False, 'logprobs':True, 'top_logprobs':1})
+                   'temperature':0, 'seed':42, 'enable_thinking':False, 'logprobs':True,
+                   'top_logprobs':int(os.environ.get('MATCHED_TOP_LOGPROBS', '1'))})
+    entries = response['choices'][0]['logprobs']['content']
     return {'usage':response['usage'], 'reason':response['choices'][0]['finish_reason'],
-            'ids':[v['token_id'] for v in response['choices'][0]['logprobs']['content']]}
+            'ids':[v['token_id'] for v in entries], 'logprobs':entries}
 
 prompts = ['List the integers from one to one hundred, spelled out in English, with a comma between them.',
            'Explain how a bicycle works, describing the roles of its components.',
            'Describe the history of lighthouses and how their design changed.']
+selected = set(os.environ.get('MATCHED_MODELS', '2B,27B').split(','))
+prompt_indices = [int(i) for i in os.environ.get('MATCHED_PROMPTS', '0,1,2').split(',')]
+repeats = int(os.environ.get('MATCHED_REPEATS', '2'))
+splits = [int(i) for i in os.environ.get('MATCHED_IMPORT_SPLITS', '1').split(',')]
+if selected - models.keys() or repeats < 1 or any(i < 0 or i >= len(prompts) for i in prompt_indices) or any(i < 1 or i > 16 for i in splits) or len(set(splits)) != len(splits):
+    raise SystemExit('invalid MATCHED_MODELS, MATCHED_PROMPTS, or MATCHED_REPEATS')
 for model, path in models.items():
-    for repeat in range(2):
-        for mode in (('baseline','import') if repeat == 0 else ('import','baseline')):
+    if model not in selected:
+        continue
+    modes = ['baseline'] + ['import' if split == 1 else f'import-s{split}' for split in splits]
+    for repeat in range(repeats):
+        for mode in (modes if repeat % 2 == 0 else list(reversed(modes))):
             name = f'{model}-{mode}-{repeat}'
             env = dict(os.environ, EXLLAMA_CUDA_GRAPH='0',
                        EXLLAMA_PACKED_FP16_ACTIVATIONS=os.environ.get('MATCHED_RUST_ACTIVATIONS', '0'),
                        EXLLAMA_BATCHED_PREFILL='1')
             env.pop('EXLLAMA_UPSTREAM_FP32_GEMV', None)
-            if mode == 'import':
+            env.pop('EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT', None)
+            if mode != 'baseline':
                 env['EXLLAMA_UPSTREAM_FP32_GEMV'] = '1'
+                env['EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT'] = '1' if mode == 'import' else mode.removeprefix('import-s')
             peak = [0]
             stop = threading.Event()
             def monitor():
@@ -71,7 +84,7 @@ for model, path in models.items():
                         else:
                             raise RuntimeError('server not ready')
                         warm = chat('Name twelve animals in a comma-separated list.',16)
-                        results = [chat(prompt,64) for prompt in prompts]
+                        results = [chat(prompts[i],64) for i in prompt_indices]
                         (out / (name+'.json')).write_text(json.dumps({'model':path, 'warm':warm, 'results':results,'peak_mib':peak[0]}))
                     finally:
                         p.terminate()

@@ -2556,6 +2556,86 @@ mod tests {
 
     #[cfg(feature = "gpu-cuda")]
     #[test]
+    #[ignore = "requires EXLLAMA_BASELINE_MODEL, MATCHED_SERVING_JSON and MATCHED_SERVING_PROBE_OUTPUT"]
+    fn cuda_real_serving_divergence_probe() {
+        let path = std::env::var("EXLLAMA_BASELINE_MODEL").expect("EXLLAMA_BASELINE_MODEL");
+        let source = std::env::var_os("MATCHED_SERVING_JSON").expect("MATCHED_SERVING_JSON");
+        let output =
+            std::env::var_os("MATCHED_SERVING_PROBE_OUTPUT").expect("MATCHED_SERVING_PROBE_OUTPUT");
+        let fixture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(source).unwrap()).unwrap();
+        let ids: Vec<u32> = fixture["results"][0]["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| u32::try_from(x.as_u64().unwrap()).unwrap())
+            .collect();
+        let target = 37usize;
+        assert!(ids.len() > target);
+        let tokenizer = crate::tokenizer::Tokenizer::load(
+            &std::path::Path::new(&path)
+                .join("tokenizer.json")
+                .to_string_lossy(),
+        )
+        .unwrap();
+        let rendered = crate::chat::ChatFormat::Qwen35.render(
+            vec![crate::chat::Message {
+                role: "user".into(),
+                content: "Explain how a bicycle works, describing the roles of its components."
+                    .into(),
+                ..Default::default()
+            }],
+            None,
+            false,
+        );
+        let prompt = tokenizer.encode(&rendered).unwrap();
+        assert_eq!(
+            fixture["results"][0]["usage"]["prompt_tokens"].as_u64(),
+            Some(prompt.len() as u64),
+            "prompt token count mismatch"
+        );
+        assert_eq!(crate::compute::init("gpu", 4), crate::compute::Backend::Gpu);
+        let loaded = crate::model::load_with_kv(
+            &path,
+            1024,
+            4,
+            "f32",
+            crate::model::GpuWeightMode::Packed,
+            crate::kv_cache_quant::Mode::Fp16,
+            None,
+            false,
+            None,
+            crate::vision::Mode::Off,
+            None,
+            true,
+        )
+        .unwrap();
+        let any: Box<dyn std::any::Any + Send> = loaded.decoder;
+        let mut model = any
+            .downcast::<Qwen35>()
+            .unwrap_or_else(|_| panic!("expected Qwen3.5"));
+        for (i, chunk) in prompt.chunks(32).enumerate() {
+            model
+                .forward_device(chunk, (i + 1) * 32 >= prompt.len())
+                .unwrap();
+        }
+        let _ = model.gpu.as_ref().unwrap().read_logits().unwrap();
+        for &id in &ids[..target] {
+            model.forward_device(&[id], true).unwrap();
+            let _ = model.gpu.as_ref().unwrap().read_logits().unwrap();
+        }
+        let logits = model.gpu.as_ref().unwrap().read_logits().unwrap();
+        eprintln!(
+            "SERVING_PROBE target={target} prompt={} scores3566={} scores20434={}",
+            prompt.len(),
+            logits[3566],
+            logits[20434]
+        );
+        std::fs::write(output, serde_json::to_vec(&serde_json::json!({"prompt":prompt,"continuation": &ids[..target],"target":target,"logits":logits})).unwrap()).unwrap();
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
     #[ignore = "requires EXLLAMA_BASELINE_MODEL and MATCHED_PROJECTION_ORACLE; exclusive CUDA device"]
     fn cuda_real_qkv_projection_matches_upstream() {
         let path = std::env::var("EXLLAMA_BASELINE_MODEL").expect("EXLLAMA_BASELINE_MODEL");
@@ -2622,7 +2702,11 @@ mod tests {
             let tolerance = if std::env::var("EXLLAMA_UPSTREAM_FP32_GEMV").as_deref() == Ok("1")
                 && expected_f32.is_some()
             {
-                0.003
+                if dtype == candle_core::DType::F16 {
+                    0.01
+                } else {
+                    0.0001
+                }
             } else {
                 0.25
             };

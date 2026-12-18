@@ -4926,6 +4926,38 @@ fn cuda_upstream_fp32_gemv4_matches_host_and_validates_geometry() {
     for (a, b) in half.iter().zip(&got) {
         assert_eq!(*a, crate::exl3::half_to_f32(crate::exl3::f32_to_half(*b)));
     }
+    for split in [2, 3, 7, 16] {
+        let execute = |input: &Tensor| {
+            crate::gpu::upstream_fp32_gemv::try_gemv_split(&wt, input, &sf, &vf, layout, 2, split)
+                .unwrap()
+                .unwrap()
+        };
+        // Repeated fresh workspaces exercise counter initialization and retirement.
+        for _ in 0..3 {
+            let y = execute(&xt).to_vec1::<f32>().unwrap();
+            for (a, b) in y.iter().zip(&expected) {
+                assert!(
+                    (a - b).abs() < 0.01 + 0.002 * b.abs(),
+                    "split {split}: {a} vs {b}"
+                );
+            }
+            let yh = execute(&xt.to_dtype(DType::F16).unwrap())
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            for (a, b) in yh.iter().zip(&y) {
+                assert_eq!(
+                    *a,
+                    crate::exl3::half_to_f32(crate::exl3::f32_to_half(*b)),
+                    "split {split}"
+                );
+            }
+        }
+    }
+    assert!(
+        crate::gpu::upstream_fp32_gemv::try_gemv_split(&wt, &xt, &sf, &vf, layout, 2, 0).is_err()
+    );
     assert!(run(&xt, layout, 1).is_none());
     assert!(run(&xt, PackedLayout { n: 255, ..layout }, 2).is_none());
     let xh = xt.to_dtype(DType::F16).unwrap();

@@ -17,6 +17,35 @@ pub(crate) fn try_gemv(
     layout: PackedLayout,
     codebook: usize,
 ) -> Result<Option<Tensor>> {
+    let requested = match std::env::var("EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT") {
+        Ok(value) => value
+            .parse::<usize>()
+            .map_err(|_| Error::Msg("invalid EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT".into()))?,
+        Err(std::env::VarError::NotPresent) => 1,
+        Err(_) => {
+            return Err(Error::Msg(
+                "invalid EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT".into(),
+            ))
+        }
+    };
+    try_gemv_split(trellis, input, suh, svh, layout, codebook, requested)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_gemv_split(
+    trellis: &Tensor,
+    input: &Tensor,
+    suh: &Tensor,
+    svh: &Tensor,
+    layout: PackedLayout,
+    codebook: usize,
+    requested: usize,
+) -> Result<Option<Tensor>> {
+    if !(1..=16).contains(&requested) {
+        return Err(Error::Msg(
+            "EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT must be 1..=16".into(),
+        ));
+    }
     let Device::Cuda(dev) = input.device() else {
         return Ok(None);
     };
@@ -28,7 +57,7 @@ pub(crate) fn try_gemv(
         || !layout.k.is_multiple_of(128)
         || layout.n < 128
         || !layout.n.is_multiple_of(128)
-        || layout.n > i32::MAX as usize
+        || layout.n > 128 * 8192
         || layout.tiles_k != layout.k / 16
         || layout.tiles_n != layout.n / 16
         || !matches!(input.dtype(), DType::F16 | DType::F32)
@@ -82,30 +111,41 @@ pub(crate) fn try_gemv(
     let s = s.as_cuda_slice::<f16>()?;
     let v = v.as_cuda_slice::<f16>()?;
     let half_output = input.dtype() == DType::F16;
-    let entry = if half_output {
-        "exllama_upstream_fp32_gemv4_f16"
-    } else {
-        "exllama_upstream_fp32_gemv4_f32"
+    let splits = requested.min(layout.k / 128);
+    let entry = match (half_output, splits > 1) {
+        (true, false) => "exllama_upstream_fp32_gemv4_f16",
+        (false, false) => "exllama_upstream_fp32_gemv4_f32",
+        (true, true) => "exllama_upstream_fp32_gemv4_split_f16",
+        (false, true) => "exllama_upstream_fp32_gemv4_split_f32",
     };
     let kernel = dev.get_or_load_custom_func(entry, "exllama_upstream_fp32_gemv4", PTX)?;
-    let (k, n) = (layout.k as i32, layout.n as i32);
+    let (k, n, split_arg) = (layout.k as i32, layout.n as i32, splits as i32);
+    let chunks = (layout.k / 128).div_ceil(splits);
     let config = LaunchConfig {
-        grid_dim: ((layout.n / 128) as u32, 1, 1),
+        grid_dim: ((layout.n / 128 * splits) as u32, 1, 1),
         block_dim: (128, 1, 1),
-        shared_mem_bytes: (layout.k * 4 + 1024) as u32,
+        shared_mem_bytes: (chunks * 512 + 1024) as u32,
+    };
+    // Each launch owns a zeroed counter/partial buffer. It remains alive until
+    // its stream-ordered free after the kernel; there is no cross-call sharing.
+    let mut workspace = if splits > 1 {
+        Some(dev.alloc_zeros::<u32>(8192 + splits * layout.n)?)
+    } else {
+        None
     };
     if half_output {
         // SAFETY: the kernel writes all n output elements and all input sizes
         // and launch dimensions were checked above.
         let mut output = unsafe { dev.alloc::<f16>(layout.n)? };
         let mut args = kernel.builder();
-        args.arg(x)
-            .arg(t)
-            .arg(&mut output)
-            .arg(s)
-            .arg(v)
-            .arg(&k)
-            .arg(&n);
+        args.arg(x).arg(t).arg(&mut output).arg(s).arg(v);
+        if let Some(ws) = &mut workspace {
+            args.arg(ws);
+        }
+        args.arg(&k).arg(&n);
+        if splits > 1 {
+            args.arg(&split_arg);
+        }
         unsafe {
             args.launch(config).map_err(|e| Error::Cuda(Box::new(e)))?;
         }
@@ -119,13 +159,14 @@ pub(crate) fn try_gemv(
         // SAFETY: same checked geometry as the FP16-output branch.
         let mut output = unsafe { dev.alloc::<f32>(layout.n)? };
         let mut args = kernel.builder();
-        args.arg(x)
-            .arg(t)
-            .arg(&mut output)
-            .arg(s)
-            .arg(v)
-            .arg(&k)
-            .arg(&n);
+        args.arg(x).arg(t).arg(&mut output).arg(s).arg(v);
+        if let Some(ws) = &mut workspace {
+            args.arg(ws);
+        }
+        args.arg(&k).arg(&n);
+        if splits > 1 {
+            args.arg(&split_arg);
+        }
         unsafe {
             args.launch(config).map_err(|e| Error::Cuda(Box::new(e)))?;
         }

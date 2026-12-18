@@ -136,9 +136,12 @@ with the same nvcc/ptxas commands above.
 `exllamav3_ext/quant/exl3_gemv_fp32.cu` at revision
 `01194eba7a506a160ec9e05c8e172f2361a0b519` (source SHA-256
 `69af015e7e6fb0e30d1659ac5f9464096e57c4238ae62781d932a661d1d55797`).
-The local wrapper instantiates **only** M=1, integer 4-bpw/mul1, and fixes
-`ksplit=1` (unlike upstream's occupancy-based split and shared workspace).
-It uses a regular launch, one block per 128 output columns, with FP16 input and
+The local wrapper instantiates **only** M=1, integer 4-bpw/mul1. It defaults
+to `ksplit=1`; `EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT=1..16` explicitly tests
+other splits, capped at the number of input chunks. Unlike upstream's
+occupancy-based split and shared workspace, split launches allocate a fresh
+zeroed counter/partial workspace per call. It uses a regular launch, one block
+per 128 output columns per split, with FP16 input and
 FP16 or FP32 output; no Python, PyTorch or nvcc is needed at build or runtime.
 The Candle adapter is `src/gpu/upstream_fp32_gemv.rs`. It rejects unsupported
 layouts, devices, shapes and storage offsets before launch, falling back to the
@@ -152,14 +155,16 @@ The extraction script is development-only and checks the upstream source hash:
 ```sh
 python third_party/exllamav3/exl3_fp32_gemv4_extract.py UPSTREAM/exllamav3_ext/quant/exl3_gemv_fp32.cu third_party/exllamav3/exl3_fp32_gemv4.cu
 nvcc -ptx -O3 -std=c++17 -arch=sm_80 -diag-suppress 177 -I third_party/exllamav3 third_party/exllamav3/exl3_fp32_gemv4.cu -o src/exl3_fp32_gemv4.ptx
+# Normalize Windows-generated CRLF to LF before recording the PTX hash.
+python -c "from pathlib import Path; p=Path('src/exl3_fp32_gemv4.ptx'); p.write_bytes(p.read_bytes().replace(b'\\r\\n', b'\\n'))"
 ptxas -arch=sm_80 src/exl3_fp32_gemv4.ptx -o /tmp/exl3_fp32_gemv4.cubin
 ```
 
 CUDA 13.0/MSVC generated source SHA-256
-`da79d0e954964dc1a6cbe967c1b95428cfe1e7b230e51e244ae0fa9ddbee095d` and PTX
-SHA-256 `6e1c0bc2af5c99533b440dee47ac145e8b51d922438a1c810faa01a78d4c3dc9`.
+`0db02956277c07c1ed93f22c2440547485c3a76a2a99233b5cb3ba31579aa753` and PTX
+SHA-256 `6e4e7236019fbca2b37b9257a00188b67e7388816bf6c983dd5c457d097fbe02`.
 The serial real-CUDA `cuda_upstream_fp32_gemv4_matches_host_and_validates_geometry`
-test checks synthetic parity, FP16 rounding and fail-closed geometry; the
+test checks synthetic parity, repeated split workspaces, FP16 rounding and fail-closed geometry; the
 opt-in `cuda_real_qkv_projection_matches_upstream` checks the real 27B layer-0
 QKV oracle. See `IMPROVEMENT_PLAN.md` for matched serving throughput, memory,
 and observed output drift. Do not promote the option on those short runs alone.

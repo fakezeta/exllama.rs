@@ -162,8 +162,8 @@ See [AGENTS.md](AGENTS.md) and the [porting guide](docs/architecture.md#porting-
    persisted state. Then review upstream periodically and on urgent fixes.
    **Separate kernel import rehearsal:** the upstream FP32 mul1 GEMV extraction
    at `01194eba7a506a160ec9e05c8e172f2361a0b519` is now staged behind
-   `EXLLAMA_UPSTREAM_FP32_GEMV=1`; provenance, local ksplit=1 divergence,
-   guards and PTX regeneration are in `third_party/exllamav3/README.md`.
+   `EXLLAMA_UPSTREAM_FP32_GEMV=1`; provenance, local launch/workspace
+   divergences, guards and PTX regeneration are in `third_party/exllamav3/README.md`.
    It is a real source import, distinct from the lifecycle fix above. Synthetic
    CUDA and real 27B QKV parity tests pass; the serial CUDA suite passed
    47 tests, 8 ignored. It is not a full upstream GEMV port or a default.
@@ -599,7 +599,40 @@ packed replay is not production-validated.
   and `upstream-gemv4-serving-f16`. Rust server SHA-256
   `a7264c1756acab08201b5634d3a94e5d7e513c26de9a619a885cd4a3e958eff7`.
   The direct-decoder teacher-forced A/B also found one differing 27B argmax in
-  64 positions, while 2B matched. These are diagnostic, not promotion gates.
+  64 positions, while 2B matched.
+
+  A teacher-forced full-vocabulary replay of the actual 27B serving divergence
+  (same 26 prompt IDs and first 37 baseline output IDs) found baseline top
+  logits ID 3566/20434 = 20.59375/20.578125, while the import produced a tie at
+  20.578125; full-logit max/RMS difference was 0.05469/0.004658. Separately,
+  live top-logprob runs saw the import favor 20434 by 0.015625 or tie it with
+  3566; the token difference persisted in both runs. This demonstrates a
+  precision-sensitive near tie but not whether either output is more accurate.
+  Probe test `cuda_real_serving_divergence_probe`, analyzer
+  `tests/qwen35_compare_serving_probe.py`, host artifacts `gemv4-divergence-logprobs`
+  and `qwen4-oracle/serving-probe-{base,import}.json`.
+
+  An explicit multi-split experiment now supports `ksplit=1..16` (clamped to
+  input chunks) with per-call zeroed workspace; this is **not** upstream's
+  occupancy-based automatic policy. Synthetic CUDA checked splits 1, 2, 3, 7
+  and 16 repeatedly; real 27B QKV projections passed for 1, 2, 4, 8 and 16
+  with documented FP16 rounding tolerance. Alternating, eager, FP16-activation
+  serving A/Bs (two processes/leg, three 64-token prompts) measured:
+
+  | model | baseline | split 1 | split 2 | split 4 | split 8 | sampled peak |
+  |---|---:|---:|---:|---:|---:|---:|
+  | 2B median tok/s | 43.21 | 42.84 | 42.65 | 42.70 | 42.29 | 2245 MiB all |
+  | 27B median tok/s | 20.83 | 20.60 | 20.94 | 21.39 | 21.53 | 15367 MiB all |
+
+  All six 2B completions matched baseline at each split. On 27B, split 1 and
+  split 8 each differed in two of six completions, split 2 in three, and split
+  4 in two; split 4 also differed between its two runs. Thus 27B throughput
+  improved at larger splits on this workload, but numerical drift and
+  repeatability still block default promotion. These are short, sampled-peak
+  runs, not proof of no transient memory cost or a dynamic-dispatch policy.
+  Host artifacts `upstream-gemv4-splits-serving[-2b]`; server SHA-256
+  `142a4e541d04c4687a8ef9559e2c35691c5d6d573c964b25d129a9ae45cf1cf7`.
+  These are diagnostic, not promotion gates.
   Artifacts: host `C:\\Users\\fakez\\exllama-ab\\matched-layers-27b`,
   `matched-stages-27b`, and `matched-gdn-27b`; compare with
   `tests/qwen35_compare_layers.py` or `tests/qwen35_compare_gdn.py`. Enable
