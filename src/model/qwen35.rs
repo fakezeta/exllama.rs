@@ -2649,10 +2649,10 @@ mod tests {
                 .forward_device(chunk, (i + 1) * 32 >= prompt.len())
                 .unwrap();
         }
-        let _ = model.gpu.as_ref().unwrap().read_logits().unwrap();
+        // Match the serving device-sampling path: do not force a host
+        // readback/synchronization after intermediate tokens.
         for &id in &ids[..target] {
             model.forward_device(&[id], true).unwrap();
-            let _ = model.gpu.as_ref().unwrap().read_logits().unwrap();
         }
         let logits = model.gpu.as_ref().unwrap().read_logits().unwrap();
         let mut top: Vec<(usize, f32)> = logits
