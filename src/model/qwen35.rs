@@ -2644,17 +2644,14 @@ mod tests {
         let mut model = any
             .downcast::<Qwen35>()
             .unwrap_or_else(|_| panic!("expected Qwen3.5"));
-        for (i, chunk) in prompt.chunks(32).enumerate() {
-            model
-                .forward_device(chunk, (i + 1) * 32 >= prompt.len())
-                .unwrap();
-        }
         // Match the serving device-sampling path. In particular, do not force
         // a host logits readback after intermediate tokens: the server samples
         // on device and performs its own small logprob transfer each step.
-        let device_sampling = std::env::var("MATCHED_PROBE_DEVICE_SAMPLING")
-            .map(|value| value != "0")
-            .unwrap_or(true);
+        let replay_history = std::env::var("MATCHED_PROBE_REPLAY").as_deref() == Ok("1");
+        let device_sampling = replay_history
+            || std::env::var("MATCHED_PROBE_DEVICE_SAMPLING")
+                .map(|value| value != "0")
+                .unwrap_or(true);
         let spec = SampleSpec {
             temperature: 0.0,
             top_p: 1.0,
@@ -2666,13 +2663,63 @@ mod tests {
             top_n: 5,
         };
         let mut sampled = None;
-        if device_sampling {
-            sampled = Some(model.sample_device(&spec, &ids[..0], 0.0).unwrap());
-        }
-        for (index, &id) in ids[..target].iter().enumerate() {
-            model.forward_device(&[id], true).unwrap();
+        if replay_history {
+            // The serving repeats use one process for a warm-up and prompts
+            // 0,1,2. Recreate that request history with the fixture's exact
+            // IDs so the target prompt starts from the same prior-request
+            // state, including the effect of any earlier token divergence.
+            let replay_request = |model: &mut Qwen35,
+                                  request_prompt: &[u32],
+                                  request_ids: &[u32],
+                                  samples: usize| {
+                model.reset();
+                for (i, chunk) in request_prompt.chunks(32).enumerate() {
+                    model
+                        .forward_device(chunk, (i + 1) * 32 >= request_prompt.len())
+                        .unwrap();
+                }
+                let mut last = model.sample_device(&spec, &request_ids[..0], 0.0).unwrap();
+                for index in 0..samples - 1 {
+                    model.forward_device(&[request_ids[index]], true).unwrap();
+                    last = model
+                        .sample_device(&spec, &request_ids[..=index], 0.0)
+                        .unwrap();
+                }
+                last
+            };
+            let request_ids = |value: &serde_json::Value| {
+                value["ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| u32::try_from(x.as_u64().unwrap()).unwrap())
+                    .collect::<Vec<_>>()
+            };
+            let warm_ids = request_ids(&fixture["warm"]);
+            let warm_prompt = tokenizer
+                .encode("Name twelve animals in a comma-separated list.")
+                .unwrap();
+            replay_request(&mut model, &warm_prompt, &warm_ids, warm_ids.len());
+            for prior in 0..prompt_index {
+                let prior_prompt = tokenizer.encode(prompts[prior]).unwrap();
+                let prior_ids = request_ids(&fixture["results"][prior]);
+                replay_request(&mut model, &prior_prompt, &prior_ids, prior_ids.len());
+            }
+            sampled = Some(replay_request(&mut model, &prompt, &ids, target + 1));
+        } else {
+            for (i, chunk) in prompt.chunks(32).enumerate() {
+                model
+                    .forward_device(chunk, (i + 1) * 32 >= prompt.len())
+                    .unwrap();
+            }
             if device_sampling {
-                sampled = Some(model.sample_device(&spec, &ids[..=index], 0.0).unwrap());
+                sampled = Some(model.sample_device(&spec, &ids[..0], 0.0).unwrap());
+            }
+            for (index, &id) in ids[..target].iter().enumerate() {
+                model.forward_device(&[id], true).unwrap();
+                if device_sampling {
+                    sampled = Some(model.sample_device(&spec, &ids[..=index], 0.0).unwrap());
+                }
             }
         }
         let logits = model.gpu.as_ref().unwrap().read_logits().unwrap();
