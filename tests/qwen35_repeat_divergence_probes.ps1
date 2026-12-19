@@ -23,6 +23,7 @@ try {
     $env:RUSTC = Join-Path $rust 'rustc.exe'
     $env:G5A_MODEL_2B = 'D:\Apps\AI\llama-swap\exllama.rs\qwen3.5_2_4bpw'
     $env:G5A_MODEL_27B = 'D:\Apps\AI\llama-swap\exllama.rs\qwen3.8_27B_3bpw'
+    $env:EXLLAMA_BASELINE_MODEL = $env:G5A_MODEL_27B
     $env:EXLLAMA_BATCHED_PREFILL = '1'
     $env:EXLLAMA_CUDA_GRAPH = '0'
     $env:EXLLAMA_PACKED_FP16_ACTIVATIONS = '1'
@@ -37,8 +38,11 @@ try {
             $env:MATCHED_PROBE_TARGET = [string]$target
             $env:MATCHED_SERVING_PROBE_OUTPUT = Join-Path $Artifacts "probe-p$promptIndex-r$repeat.json"
             Write-Output "START prompt=$promptIndex target=$target repeat=$repeat"
-            & cmd /c run_cuda_one.bat cuda_real_serving_divergence_probe
+            & cargo test --release --features gpu-cuda cuda_real_serving_divergence_probe -- --ignored --test-threads=1 --no-capture
             if ($LASTEXITCODE -ne 0) { throw "Probe failed with exit code $LASTEXITCODE" }
+            if (-not (Test-Path $env:MATCHED_SERVING_PROBE_OUTPUT)) {
+                throw "Probe exited successfully but did not produce $($env:MATCHED_SERVING_PROBE_OUTPUT)"
+            }
             Write-Output "FINISH prompt=$promptIndex target=$target repeat=$repeat"
         }
     }
