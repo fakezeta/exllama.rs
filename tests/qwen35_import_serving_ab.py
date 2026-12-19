@@ -62,8 +62,10 @@ for model, path in models.items():
     embedding_ab = os.environ.get('MATCHED_EMBEDDING_AB') == '1'
     four_way = os.environ.get('MATCHED_FOUR_WAY') == '1'
     ptx_arch_ab = os.environ.get('MATCHED_PTX_ARCH_AB') == '1'
-    if sum((pair_ab,embedding_ab,four_way,ptx_arch_ab)) > 1: raise SystemExit('choose one A/B')
-    modes = (['ptx-sm80','ptx-sm120'] if ptx_arch_ab else
+    baseline_only = os.environ.get('MATCHED_BASELINE_ONLY') == '1'
+    if sum((pair_ab,embedding_ab,four_way,ptx_arch_ab,baseline_only)) > 1: raise SystemExit('choose one A/B')
+    modes = (['baseline'] if baseline_only else
+             ['ptx-sm80','ptx-sm120'] if ptx_arch_ab else
              ['baseline','cpu-embed','pair','combined'] if four_way else
              ['baseline','cpu-embed'] if embedding_ab else
              sum(([f'import-s{split}', f'pair-s{split}'] for split in splits), [])
@@ -78,7 +80,7 @@ for model, path in models.items():
             env.pop('EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT', None)
             env.pop('EXLLAMA_UPSTREAM_PAIR_GEMV', None)
             env.pop('EXLLAMA_GPU_EMBEDDING_CPU', None)
-            if four_way or ptx_arch_ab:
+            if four_way or ptx_arch_ab or baseline_only:
                 for key in ('EXLLAMA_PACKED_EXACT','EXLLAMA_PACKED_INT8','EXLLAMA_PACKED_F16',
                             'EXLLAMA_PACKED_DP4A','EXLLAMA_DISABLE_FUSED'):
                     env.pop(key,None)
