@@ -1244,6 +1244,24 @@ packed replay is not production-validated.
   `tests/qwen35_compare_serving_probe.py`, host artifacts `gemv4-divergence-logprobs`
   and `qwen4-oracle/serving-probe-{base,import}.json`.
 
+  **Verified-baseline repeatability follow-up (2026-12-19):** eight fresh
+  processes of the hash-verified restored sm_80 server reproduced the run-4
+  divergences at prompt 1/token 70 and prompt 2/token 29. A fresh direct probe
+  did not reproduce prompt 2, because it omitted the serving harness's
+  warm-up and earlier requests. Optional `MATCHED_PROBE_REPLAY=1` replay of the
+  fixture's warm-up and prior-request IDs, with per-token device sampling and
+  engine-style resets, reproduced both serving outcomes exactly: prompt 1
+  replay runs 3/7 and prompt 2 replay runs 2/10/11 matched the serving run-4
+  token, chosen logprob, and all five top-logprob entries. Both cases had tied
+  top logits; device argmax selected the higher ID on the tie while host raw
+  sorting selected the lower ID. This establishes the near-tie/device-argmax
+  mechanism and the importance of request history, but does not identify the
+  first numerically divergent kernel or establish which output is more
+  accurate. Artifacts: host `baseline-repeatability-sm80/replay-history-p1`
+  and `baseline-repeatability-sm80/replay-history-p2-more`; driver
+  `tests/qwen35_repeat_divergence_probes.ps1`; analyzer
+  `tests/qwen35_compare_repeat_probes.py`. No serving default changed.
+
   An explicit multi-split experiment now supports `ksplit=1..16` (clamped to
   input chunks) with per-call zeroed workspace; this is **not** upstream's
   occupancy-based automatic policy. Synthetic CUDA checked splits 1, 2, 3, 7
