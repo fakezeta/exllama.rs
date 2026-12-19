@@ -727,6 +727,49 @@ known-good fallback until each replacement passes its gates.
   Neither experiment is approved for default promotion: extend real MTP,
   image, grouped batch and long-context coverage; explain output variability
   and the remaining upstream throughput gap.
+
+  **Native-architecture hypothesis, initial GEMV-only test:** the pinned
+  upstream extension's actual `build.ninja` contains both
+  `compute_120,code=sm_120` and `compute_120,code=compute_120`. Rust's two
+  standard GEMV PTX modules target sm_80 and the driver JITs them to the
+  5060 Ti. Generated sm_80 and sm_120 variants of those **same two** FP16/FP32
+  output modules using CUDA 13.0 and otherwise identical sources/flags; the
+  regenerated sm_80 matched the checked-in PTX after normalizing line endings
+  and final whitespace. Each variant assembled for its own target and passed
+  the same synthetic CUDA GEMV host-reference test and Compute Sanitizer
+  memcheck (zero errors). Built isolated binaries,
+  restored the scratch tree's original PTX, and ran two interleaved processes
+  per model/mode with three 128-token single-lane serving prompts and FP16
+  activations/recurrent state. Mean 2B decode was 42.88 vs 43.06 tok/s
+  (+0.43%); 27B was 20.80 vs 20.75 tok/s (-0.20%). Sampled GPU peaks were
+  unchanged at 2245 MiB (2B) and 15367 MiB (27B). All 2B outputs matched.
+  On 27B, one matched repeat differed on prompts 1/2 at token indices 70/29;
+  the two sm_120 processes also differed at those indices, while the two
+  sm_80 processes matched. Prior runs have shown the same baseline
+  nondeterminism, so these results neither establish exact parity nor isolate
+  the cause of the variation.
+
+  Identical real-weight projection shapes were timed separately (two runs,
+  repeated fixed weights). All tested projection outputs matched bitwise.
+  Most event spans differed little; e.g. 27B 5120→10240 QKV was 138.27/138.35
+  µs (sm_80 PTX) vs 138.35/138.27 µs (sm_120). One down-projection span
+  varied 135–238 µs across processes, so these event spans include enough
+  scheduling/cache noise to rule out fine-grained speed claims. Offline
+  `ptxas -arch=sm_120` on both PTX variants reported 4-bpw MCG/mul1 CFG0
+  63–64 registers and no spills, CFG1 94–95 and no spills; one 3-bpw MCG
+  CFG0 entry had 4-byte spill stores/loads for sm_80 PTX but none for sm_120.
+  These offline reports are a proxy, not a capture of the driver's exact JIT.
+  Artifacts host `ptx-target-ab`, `ptx-target-serving`; reproducible drivers
+  `tests/qwen35_ptx_target_prepare.py`, `tests/qwen35_ptx_target_build.py`,
+  `tests/qwen35_ptx_target_summary.py` and
+  `tests/qwen35_ptx_resource_summary.py`. Server SHA-256 sm_80
+  `047cd7c91fb0dedf8ccb79150f1165d12ad4e866fe04c1d280fbbd71199dda4a`,
+  sm_120 `6dd7929701c601d263b658ad2112aecbe2f305b22f773e9e9112cc090895813e`.
+  **Conclusion:** changing only the standard GEMV PTX target did not close the
+  throughput gap in this small A/B. GEMM, GDN, attention, the FP32/paired
+  import, Candle kernels and graph policy were unchanged; broader architecture
+  effects and longer/context/batch cases remain open. No target-specific PTX
+  or default dispatch was promoted.
   - Map every Rust consumer and last use of projection output, including
     concurrent lanes/requests, asynchronous launches, graph capture/replay,
     snapshots, cancellation, fallback and error paths. Design scoped leases or
