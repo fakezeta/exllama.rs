@@ -51,16 +51,19 @@ selected = set(os.environ.get('MATCHED_MODELS', '2B,27B').split(','))
 prompt_indices = [int(i) for i in os.environ.get('MATCHED_PROMPTS', '0,1,2').split(',')]
 repeats = int(os.environ.get('MATCHED_REPEATS', '2'))
 request_repeats = int(os.environ.get('MATCHED_REQUEST_REPEATS', '1'))
+tokens = int(os.environ.get('MATCHED_TOKENS', '64'))
 splits = [int(i) for i in os.environ.get('MATCHED_IMPORT_SPLITS', '1').split(',')]
-if selected - models.keys() or repeats < 1 or request_repeats < 1 or any(i < 0 or i >= len(prompts) for i in prompt_indices) or any(i < 1 or i > 16 for i in splits) or len(set(splits)) != len(splits):
+if selected - models.keys() or repeats < 1 or request_repeats < 1 or not 1 <= tokens <= 512 or any(i < 0 or i >= len(prompts) for i in prompt_indices) or any(i < 1 or i > 16 for i in splits) or len(set(splits)) != len(splits):
     raise SystemExit('invalid MATCHED_MODELS, MATCHED_PROMPTS, or MATCHED_REPEATS')
 for model, path in models.items():
     if model not in selected:
         continue
     pair_ab = os.environ.get('MATCHED_PAIR_AB') == '1'
     embedding_ab = os.environ.get('MATCHED_EMBEDDING_AB') == '1'
-    if pair_ab and embedding_ab: raise SystemExit('choose one A/B')
-    modes = (['baseline','cpu-embed'] if embedding_ab else
+    four_way = os.environ.get('MATCHED_FOUR_WAY') == '1'
+    if sum((pair_ab,embedding_ab,four_way)) > 1: raise SystemExit('choose one A/B')
+    modes = (['baseline','cpu-embed','pair','combined'] if four_way else
+             ['baseline','cpu-embed'] if embedding_ab else
              sum(([f'import-s{split}', f'pair-s{split}'] for split in splits), [])
              if pair_ab else ['baseline'] + ['import' if split == 1 else f'import-s{split}' for split in splits])
     for repeat in range(repeats):
@@ -73,12 +76,17 @@ for model, path in models.items():
             env.pop('EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT', None)
             env.pop('EXLLAMA_UPSTREAM_PAIR_GEMV', None)
             env.pop('EXLLAMA_GPU_EMBEDDING_CPU', None)
-            if mode == 'cpu-embed':
+            if four_way:
+                for key in ('EXLLAMA_PACKED_EXACT','EXLLAMA_PACKED_INT8','EXLLAMA_PACKED_F16',
+                            'EXLLAMA_PACKED_DP4A','EXLLAMA_DISABLE_FUSED'):
+                    env.pop(key,None)
+            if mode in ('cpu-embed','combined'):
                 env['EXLLAMA_GPU_EMBEDDING_CPU'] = '1'
             if mode not in ('baseline','cpu-embed'):
                 env['EXLLAMA_UPSTREAM_FP32_GEMV'] = '1'
-                env['EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT'] = '1' if mode == 'import' else mode.split('-s', 1)[1]
-                if mode.startswith('pair-'):
+                env['EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT'] = ('4' if mode in ('pair','combined') else
+                    '1' if mode == 'import' else mode.split('-s', 1)[1])
+                if mode.startswith('pair') or mode == 'combined':
                     env['EXLLAMA_UPSTREAM_PAIR_GEMV'] = '1'
             peak = [0]
             host_peak = {'working_set':0,'private':0}
@@ -91,7 +99,7 @@ for model, path in models.items():
                         peak[0] = max(peak[0], int(value.strip().splitlines()[0]))
                     except Exception:
                         pass
-                    if embedding_ab:
+                    if embedding_ab or four_way:
                         info=host_memory(p)
                         if info:
                             for key in host_peak: host_peak[key]=max(host_peak[key],info[key])
@@ -103,7 +111,7 @@ for model, path in models.items():
                 with (out / (name+'.log')).open('wb') as log:
                     p = subprocess.Popen([r'target\release\exllama-server.exe','--host','127.0.0.1','--port','18092',
                                           '--model',path,'--gpu-weight-mode','packed','--recurrent-state-dtype','fp16',
-                                          '--instances','1','--context-size','1024','--prefill-batch-size','32','--max-tokens','64'],
+                                          '--instances','1','--context-size','1024','--prefill-batch-size','32','--max-tokens',str(tokens)],
                                          stdout=log,stderr=log,env=env)
                     try:
                         for _ in range(300):
@@ -117,10 +125,10 @@ for model, path in models.items():
                         else:
                             raise RuntimeError('server not ready')
                         warm = chat('Name twelve animals in a comma-separated list.',16)
-                        results = [chat(prompts[i],64) for _ in range(request_repeats) for i in prompt_indices]
-                        current_host = host_memory(p) if embedding_ab else None
+                        results = [chat(prompts[i],tokens) for _ in range(request_repeats) for i in prompt_indices]
+                        current_host = host_memory(p) if embedding_ab or four_way else None
                         (out / (name+'.json')).write_text(json.dumps({'model':path, 'warm':warm, 'results':results,'peak_mib':peak[0],
-                            'host_sampled_peak':host_peak if embedding_ab else None,'host_after_requests':current_host}))
+                            'host_sampled_peak':host_peak if embedding_ab or four_way else None,'host_after_requests':current_host}))
                     finally:
                         p.terminate()
                         p.wait(timeout=30)

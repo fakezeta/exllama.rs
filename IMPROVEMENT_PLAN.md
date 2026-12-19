@@ -672,6 +672,56 @@ known-good fallback until each replacement passes its gates.
   Before default promotion, extend real-model MTP, image, grouped-batch and
   long-context parity/performance coverage and characterize near-tie drift,
   cold/random host-page faults, load latency and host-memory pressure.
+
+  **Four-way combined A/B:** standard GPU embeddings/GEMV, CPU embeddings
+  only, GPU embeddings with paired split-4 GEMV, and both opt-ins together.
+  Two interleaved processes per mode/model, three 128-token single-lane
+  requests after warmup, FP16 activations and recurrent state, graphs off.
+  Mean 27B decode was respectively 20.71, 20.72, 21.72 and 21.70 tok/s;
+  combined was +4.8% vs default in this sample. Sampled GPU peaks were
+  15367, 12935–12967, 15367 and 12935 MiB. Sampled peak process working set
+  was approximately 2735, 3569, 2735 and 3571 MiB (private bytes were
+  ~16.6 GiB in all legs and are not physical resident memory). Prompt prefill
+  rates were noisy: respective ranges 89.0–218.5, 85.7–221.7, 91.8–216.1 and
+  89.6–219.8 tok/s; this workload is too short to establish a prefill change.
+  The first baseline load was cold (159.2 s); subsequent baseline load was
+  35.8 s, versus 42.9–43.2 s combined, so cold-load comparisons are not
+  matched. For 2B means were 42.81/43.40/43.35/42.57 tok/s and peaks
+  2245/1253/2245/1253 MiB; MCG weights cannot use the paired kernel, so those
+  rate differences are run noise, not evidence of a pair benefit.
+
+  On 27B, free-running 128-token outputs differed on prompts 1 and 2 at
+  indices 37 and 29 in some cross-leg comparisons. The two **baseline**
+  processes differed at exactly those same first indices; per-run output
+  equality is not established, and the differences cannot be attributed to
+  either optimization by this experiment. All 2B outputs matched. In two
+  simultaneous independent 128-token requests per run, all matched output
+  IDs; 27B aggregate request-wall rates for the four modes were
+  20.44–20.48 / 20.40–20.43 / 21.42–21.47 / 21.40–21.41 tok/s, with
+  sampled peaks 15493–15623 / 13095 / 15623 / 13063–13127 MiB. 2B aggregate
+  rates ranged 41.91–43.19 across modes, and all IDs matched. These are
+  independent instances, not grouped decode, and device-memory samples are
+  not allocator high-water marks.
+
+  A separate single-process-per-leg, 64-step fixed-token comparison against
+  pinned upstream gave 27B upstream/default/CPU-only/pair/combined diagnostic
+  rates of 27.45/20.68/20.62/21.66/21.60 tok/s (full-logit readback in every
+  step). Sampled GPU peaks were 14063/15239/12781/15239/12781 MiB. Relative
+  to upstream, default and CPU-only differed at predicted indices [6, 23],
+  pair and combined at [23]; index-6 full-logit max/RMS errors were
+  0.332/0.0468 for default and CPU-only, 0.393/0.0561 for pair, and
+  0.455/0.0641 combined. This is one captured logit vector, not complete
+  decoder-logit parity, and upstream vs Rust precision/near-tie differences
+  remain unresolved. For 2B all 64 predictions matched upstream; rates were
+  185.08/41.19/41.13/41.15/40.33 tok/s. Direct rates are not server rates.
+  Artifacts host `four-way-single`, `four-way-concurrent`, `four-way-upstream`;
+  analyzer `tests/qwen35_four_way_summary.py`; server binary SHA-256
+  `3abb9c55d280b7f7ff03b0e047e97f4e673a5408dfac34943095d3c2543730a3`,
+  decoder-test SHA-256
+  `77ab4d53469240c25b5db2111b11b40708f5fa4d0a201499d5a443bae3598f3a`.
+  Neither experiment is approved for default promotion: extend real MTP,
+  image, grouped batch and long-context coverage; explain output variability
+  and the remaining upstream throughput gap.
   - Map every Rust consumer and last use of projection output, including
     concurrent lanes/requests, asynchronous launches, graph capture/replay,
     snapshots, cancellation, fallback and error paths. Design scoped leases or
