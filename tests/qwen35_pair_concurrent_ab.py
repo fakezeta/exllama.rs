@@ -8,6 +8,8 @@ MATCHED_TOKENS (default 128). Server binary must be built ahead of time.
 Each process is stopped before the next; run exclusively on the CUDA device.
 """
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
+from ctypes import wintypes
 import json
 import os
 from pathlib import Path
@@ -25,6 +27,15 @@ tokens=int(os.environ.get('MATCHED_TOKENS','128'))
 if selected-models.keys() or repeats<1 or tokens<1 or tokens>512:
     raise SystemExit('invalid MATCHED_MODELS, MATCHED_REPEATS or MATCHED_TOKENS')
 url='http://127.0.0.1:18092'
+class ProcessMemory(ctypes.Structure):
+    _fields_=[('cb',wintypes.DWORD),('faults',wintypes.DWORD)] + [(n,ctypes.c_size_t) for n in ('peak_working_set','working_set','peak_paged_pool','paged_pool','peak_nonpaged_pool','nonpaged_pool','pagefile','peak_pagefile','private')]
+def host_memory(process):
+    if process is None or process.poll() is not None or os.name!='nt': return None
+    info=ProcessMemory();info.cb=ctypes.sizeof(info)
+    get=ctypes.windll.psapi.GetProcessMemoryInfo
+    get.argtypes=[wintypes.HANDLE,ctypes.c_void_p,wintypes.DWORD];get.restype=wintypes.BOOL
+    if not get(wintypes.HANDLE(int(process._handle)),ctypes.byref(info),info.cb): return None
+    return {'working_set':info.working_set,'private':info.private}
 prompts=['List the integers from one to one hundred, spelled out in English, with a comma between them.',
          'Explain how a bicycle works, describing the roles of its components in detail.']
 def request(path,body=None):
@@ -39,18 +50,23 @@ def chat(prompt,n):
             'ids':[v['token_id'] for v in response['choices'][0]['logprobs']['content']]}
 for model,path in models.items():
     if model not in selected: continue
+    embedding_ab=os.environ.get('MATCHED_EMBEDDING_AB')=='1'
     for rep in range(repeats):
-        modes=('import','pair') if rep%2==0 else ('pair','import')
+        initial=('gpu-embed','cpu-embed') if embedding_ab else ('import','pair')
+        modes=initial if rep%2==0 else initial[::-1]
         for mode in modes:
-            name=f'{model}-{mode}-s4-{rep}'
+            name=f'{model}-{mode}-{rep}' if embedding_ab else f'{model}-{mode}-s4-{rep}'
             env=dict(os.environ,EXLLAMA_CUDA_GRAPH='0',EXLLAMA_BATCHED_PREFILL='1',
                      EXLLAMA_PACKED_FP16_ACTIVATIONS='1',EXLLAMA_UPSTREAM_FP32_GEMV='1',
                      EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT='4')
             # Keep unrelated opt-in kernels from changing either leg.
-            for key in ('EXLLAMA_UPSTREAM_PAIR_GEMV','EXLLAMA_PACKED_EXACT','EXLLAMA_PACKED_INT8',
+            for key in ('EXLLAMA_UPSTREAM_PAIR_GEMV','EXLLAMA_GPU_EMBEDDING_CPU','EXLLAMA_PACKED_EXACT','EXLLAMA_PACKED_INT8',
                         'EXLLAMA_PACKED_F16','EXLLAMA_PACKED_DP4A','EXLLAMA_DISABLE_FUSED'):
                 env.pop(key,None)
-            if mode=='pair': env['EXLLAMA_UPSTREAM_PAIR_GEMV']='1'
+            if embedding_ab:
+                env.pop('EXLLAMA_UPSTREAM_FP32_GEMV',None);env.pop('EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT',None)
+                if mode=='cpu-embed':env['EXLLAMA_GPU_EMBEDDING_CPU']='1'
+            elif mode=='pair': env['EXLLAMA_UPSTREAM_PAIR_GEMV']='1'
             peak=[0]; stop=threading.Event()
             def monitor():
                 while not stop.is_set():
@@ -86,7 +102,8 @@ for model,path in models.items():
                         time.sleep(.5)
                         retained=int(subprocess.check_output(['nvidia-smi','--query-gpu=memory.used','--format=csv,noheader,nounits'],text=True,timeout=5).strip().splitlines()[0])
                         result={'model':path,'warm':warm,'results':results,'wall_seconds':wall,'peak_mib':peak[0],
-                                'retained_mib':retained, 'tokens_per_second':sum(r['usage']['completion_tokens'] for r in results)/wall}
+                                'retained_mib':retained, 'host_after_requests':host_memory(p),
+                                'tokens_per_second':sum(r['usage']['completion_tokens'] for r in results)/wall}
                         (root/(name+'.json')).write_text(json.dumps(result))
                     finally:
                         p.terminate(); p.wait(timeout=30)

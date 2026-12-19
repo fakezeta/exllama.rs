@@ -4,6 +4,8 @@
 Set G5A_MODEL_2B and G5A_MODEL_27B, run from the CUDA scratch source tree;
 MATCHED_OUTPUT selects the artifact directory. The server must already be built.
 """
+import ctypes
+from ctypes import wintypes
 import json
 import os
 from pathlib import Path
@@ -16,6 +18,19 @@ out = Path(os.environ.get('MATCHED_OUTPUT', '../upstream-gemv4-serving'))
 out.mkdir(parents=True, exist_ok=True)
 models = {'2B': os.environ['G5A_MODEL_2B'], '27B': os.environ['G5A_MODEL_27B']}
 url = 'http://127.0.0.1:18092'
+
+class ProcessMemory(ctypes.Structure):
+    _fields_ = [('cb',wintypes.DWORD),('faults',wintypes.DWORD)] + [(n,ctypes.c_size_t) for n in (
+        'peak_working_set','working_set','peak_paged_pool','paged_pool','peak_nonpaged_pool',
+        'nonpaged_pool','pagefile','peak_pagefile','private')]
+
+def host_memory(process):
+    if process is None or process.poll() is not None or os.name != 'nt': return None
+    info=ProcessMemory(); info.cb=ctypes.sizeof(info)
+    get=ctypes.windll.psapi.GetProcessMemoryInfo
+    get.argtypes=[wintypes.HANDLE,ctypes.c_void_p,wintypes.DWORD]; get.restype=wintypes.BOOL
+    if not get(wintypes.HANDLE(int(process._handle)),ctypes.byref(info),info.cb): return None
+    return {'working_set':info.working_set,'private':info.private,'peak_working_set':info.peak_working_set}
 
 def req(path, body=None):
     payload = None if body is None else json.dumps(body).encode()
@@ -43,7 +58,10 @@ for model, path in models.items():
     if model not in selected:
         continue
     pair_ab = os.environ.get('MATCHED_PAIR_AB') == '1'
-    modes = (sum(([f'import-s{split}', f'pair-s{split}'] for split in splits), [])
+    embedding_ab = os.environ.get('MATCHED_EMBEDDING_AB') == '1'
+    if pair_ab and embedding_ab: raise SystemExit('choose one A/B')
+    modes = (['baseline','cpu-embed'] if embedding_ab else
+             sum(([f'import-s{split}', f'pair-s{split}'] for split in splits), [])
              if pair_ab else ['baseline'] + ['import' if split == 1 else f'import-s{split}' for split in splits])
     for repeat in range(repeats):
         for mode in (modes if repeat % 2 == 0 else list(reversed(modes))):
@@ -54,12 +72,17 @@ for model, path in models.items():
             env.pop('EXLLAMA_UPSTREAM_FP32_GEMV', None)
             env.pop('EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT', None)
             env.pop('EXLLAMA_UPSTREAM_PAIR_GEMV', None)
-            if mode != 'baseline':
+            env.pop('EXLLAMA_GPU_EMBEDDING_CPU', None)
+            if mode == 'cpu-embed':
+                env['EXLLAMA_GPU_EMBEDDING_CPU'] = '1'
+            if mode not in ('baseline','cpu-embed'):
                 env['EXLLAMA_UPSTREAM_FP32_GEMV'] = '1'
                 env['EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT'] = '1' if mode == 'import' else mode.split('-s', 1)[1]
                 if mode.startswith('pair-'):
                     env['EXLLAMA_UPSTREAM_PAIR_GEMV'] = '1'
             peak = [0]
+            host_peak = {'working_set':0,'private':0}
+            p = None
             stop = threading.Event()
             def monitor():
                 while not stop.is_set():
@@ -68,6 +91,10 @@ for model, path in models.items():
                         peak[0] = max(peak[0], int(value.strip().splitlines()[0]))
                     except Exception:
                         pass
+                    if embedding_ab:
+                        info=host_memory(p)
+                        if info:
+                            for key in host_peak: host_peak[key]=max(host_peak[key],info[key])
                     stop.wait(.25)
             thread = threading.Thread(target=monitor)
             thread.start()
@@ -91,7 +118,9 @@ for model, path in models.items():
                             raise RuntimeError('server not ready')
                         warm = chat('Name twelve animals in a comma-separated list.',16)
                         results = [chat(prompts[i],64) for _ in range(request_repeats) for i in prompt_indices]
-                        (out / (name+'.json')).write_text(json.dumps({'model':path, 'warm':warm, 'results':results,'peak_mib':peak[0]}))
+                        current_host = host_memory(p) if embedding_ab else None
+                        (out / (name+'.json')).write_text(json.dumps({'model':path, 'warm':warm, 'results':results,'peak_mib':peak[0],
+                            'host_sampled_peak':host_peak if embedding_ab else None,'host_after_requests':current_host}))
                     finally:
                         p.terminate()
                         p.wait(timeout=30)

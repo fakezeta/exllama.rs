@@ -404,6 +404,7 @@ This setting does not change decode batching or MTP draft length.
 | `EXLLAMA_PACKED_BATCHED_PREFILL=0` | Disable only packed CUDA prefill batching; folded FP16 still batches unless the global override is set. |
 | `EXLLAMA_PACKED_FP16_ACTIVATIONS=0` or `=1` | Select FP32 or FP16 for packed CUDA eager single-token forwards. Standard packed kernels default to FP16; batched prefill is unaffected by this override. |
 | `EXLLAMA_CUDA_GRAPH=1` | Try experimental CUDA graph decode instead of eager. On packed models this selects FP32 unless FP16 activations are explicitly enabled, which prevents capture. See the [replay limitations](#cuda-graph-decode). |
+| `EXLLAMA_GPU_EMBEDDING_CPU=1` | Experimentally retain the text embedding table in host RAM for CUDA inference, uploading requested rows (about 970 MiB for 2B or 2.4 GiB for 27B). Requires a separate loaded LM head; tied heads retain the GPU table. When active, disables decode and MTP verification graphs. Default is GPU-resident. |
 | `EXLLAMA_CUDA_SAMPLE_CDF=0` | Read back softmax weights and use the sequential host CDF instead of the CUDA token-returning walk. The unfiltered CUDA path normally reads back only the selected token ID. |
 | `EXLLAMA_PACKED_EXACT=1`* | Use the original hand-written packed projection path instead of the vendored kernels. Intended for A/B or reference checks. |
 | `EXLLAMA_PACKED_DP4A=1`* | Use the approximate INT8 `dp4a` dot product on the hand-written packed projection path. Set `EXLLAMA_PACKED_EXACT=1` as well to route eligible vendored projections through this path. |

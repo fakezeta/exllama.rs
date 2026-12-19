@@ -620,18 +620,58 @@ known-good fallback until each replacement passes its gates.
   `src-tree/host-embed-final-27b.log`, `host-embed-fixed-2b.log`;
   ignored test `cuda_real_host_embedding_rehearsal`.
 
-  Next prototype **opt-in** host-resident embeddings without changing on-disk
-  weights or default placement. Preserve the existing FP16 conversion and
-  fail closed for tied output heads unless their output-projection path stays
-  valid. Cover single-token decode, multi-row prefill, grouped decode, image
-  embeddings, MTP and out-of-range IDs; keep graph/verification capture on a
-  proven-safe GPU path or explicitly disable it. Account for host RAM,
-  transfer synchronization and shared ownership across instances; avoid
-  duplicating the whole table per runner. Test synthetic fresh-clone fixtures,
-  exact real-row parity, long replay/fallback and mixed prompt behavior. Run
-  matched 2B/27B serving A/Bs for load time, peak/retained GPU **and host**
-  memory, prefill/decode throughput, tail latency and output parity before any
-  default change.
+  **Opt-in implementation:** `EXLLAMA_GPU_EMBEDDING_CPU=1` retains the
+  existing FP16-decoded text table in shared host weights and uploads only
+  requested rows. The staging vector remains alive through an explicit CUDA
+  stream synchronization; no async source lifetime is assumed. The loader
+  offloads only if `linear("lm_head.weight")` can resolve an independently
+  loaded head; tied heads retain the GPU embedding. The flat and nested text
+  names are supported. Single-token, batched prefill, grouped decode, visual
+  prompts and eager MTP use the host table; whole-forward decode and both MTP
+  verification graphs are disabled for this mode. It is CUDA-only and remains
+  **opt-in**, with unchanged default placement and no checkpoint rewriting.
+  Synthetic CPU/CUDA tests cover exact row/dtype parity, repeated and invalid
+  IDs, grouped decode, visual/deepstack prompts, MTP continuation, graph
+  fallback, and fresh synthetic tied/untied checkpoint loading. The serial
+  CUDA suite with the option enabled passed 53 tests, 14 ignored.
+
+  Matched single-lane serving A/B, three 64-token prompts and two interleaved
+  processes per leg, standard kernels, FP16 recurrent state/activations: all
+  corresponding generated IDs matched. Sampled 27B peak GPU memory fell
+  from 15367 to 12935 MiB (2432 MiB); average decode was 20.64/20.79 vs
+  20.75/20.71 tok/s. For 2B peak fell from 2245 to 1253 MiB (992 MiB), with
+  42.42/41.86 vs 43.37/42.84 tok/s. These are short-run results, not proof
+  of a speedup. Reported 27B model-load times were 36.1–36.2 vs 42.9–43.1 s;
+  three post-warmup prefill rates per run varied substantially (baseline
+  89.9–197.3, host 87.5–199.6 tok/s). Host sampled peak working set increased
+  from about 2735 to 3569 MiB on 27B and from 891–947 to 1861 MiB on 2B;
+  private-byte counters changed much less and are not physical resident RAM.
+  Artifacts host `cpu-embedding-serving`, analyzer
+  `tests/qwen35_embedding_serving_summary.py`.
+
+  Two simultaneous independent 128-token requests, two runs per mode, also
+  matched all generated IDs. Aggregate 27B rates were 20.49/20.46 vs
+  20.44/20.43 tok/s; sampled GPU peaks were 15495/15623 vs 13191/13127 MiB,
+  and post-request process working set was about 1285 vs 3710 MiB. On 2B,
+  rates were 43.05/42.88 vs 42.78/43.01 and sampled peaks 2277 vs 1317 MiB;
+  working set was about 914 vs 1883 MiB. These are independent runners, not
+  grouped decode, and memory is sampled, not an allocator high-water mark.
+  Artifacts host `cpu-embedding-concurrent`, analyzer
+  `tests/qwen35_pair_concurrent_summary.py`.
+
+  A separate fixed-ID 64-step decoder A/B had exact 2B predictions and
+  index-6 logits, but 27B had one prediction mismatch at the known index-6
+  near tie in each matched pair and max/RMS full-logit differences of
+  0.023–0.031/0.0035–0.0049. Unpaired GPU-embedding repeats themselves
+  differed at that same index, so these runs cannot attribute the difference
+  to host placement or establish exact full-model parity. Synchronized 27B
+  CUDA default-pool used memory differed by exactly the 2425 MiB table size.
+  Artifacts host `cpu-embedding-decoder`, analyzer
+  `tests/qwen35_embedding_decoder_summary.py`; Rust test binary SHA-256
+  `00bd8fff161a188a6dc148bc97f37c3e1d0b2b1e74c7795f2fbf8c99cc04b843`.
+  Before default promotion, extend real-model MTP, image, grouped-batch and
+  long-context parity/performance coverage and characterize near-tie drift,
+  cold/random host-page faults, load latency and host-memory pressure.
   - Map every Rust consumer and last use of projection output, including
     concurrent lanes/requests, asynchronous launches, graph capture/replay,
     snapshots, cancellation, fallback and error paths. Design scoped leases or

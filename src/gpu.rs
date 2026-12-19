@@ -4,7 +4,8 @@
 //! weights, activations and recurrent state stay on the device for the whole
 //! request; the only host transfers are the input token ids (at load time the
 //! weights are uploaded once) and the final logits, copied back once per
-//! `Model::forward` call. There is no per-layer host/device traffic.
+//! `Model::forward` call. There is no per-layer host/device traffic. An
+//! experimental opt-in keeps only the embedding table on the host.
 //!
 //! Weights are fp16 on device (codebook outputs are fp16 by construction),
 //! activations are fp32 with a short fp16 cast around each GEMM.
@@ -20,6 +21,7 @@ use half::{f16, slice::HalfBitsSliceExt};
 
 use crate::exl3::{Checkpoint, Codebook, LoadMode, LoadedWeight, PackedLayout, WeightSelection};
 use crate::model::{qwen35::Qwen35Config, DeviceSample, SampleSpec};
+use crate::tensor::F16Matrix;
 
 mod attention;
 #[cfg(feature = "gpu-cuda")]
@@ -234,6 +236,8 @@ pub(crate) struct GpuWeights {
     cfg: GpuCfg,
     /// Plain matrices and fp16 embedding tables, both (out, in) F16.
     mats: HashMap<String, Tensor>,
+    /// Optional shared host embedding table for the opt-in CUDA memory experiment.
+    host_embedding: Option<F16Matrix>,
     /// Quantized linears, either folded f16 matrices or packed trellises.
     qhat: HashMap<String, QuantWeight>,
     /// 1-D tensors (norms, conv weights, A_log, dt_bias), F32.
@@ -267,6 +271,9 @@ impl GpuWeights {
             return Err("--gpu-weight-mode packed requires a CUDA device".into());
         }
         let mut mats = HashMap::new();
+        let mut host_embedding: Option<(String, F16Matrix)> = None;
+        let host_embedding_requested =
+            device.is_cuda() && std::env::var("EXLLAMA_GPU_EMBEDDING_CPU").as_deref() == Ok("1");
         let mut qhat = HashMap::new();
         let mut vecs = HashMap::new();
         let mut norm1 = HashMap::new();
@@ -287,13 +294,20 @@ impl GpuWeights {
                     mats.insert(name, t);
                 }
                 LoadedWeight::Embedding(emb) => {
-                    let t = Tensor::from_slice(
-                        emb.data.reinterpret_cast::<f16>(),
-                        (emb.rows, emb.cols),
-                        device,
-                    )
-                    .map_err(|e| format!("{name}: upload embedding: {e}"))?;
-                    mats.insert(name, t);
+                    if host_embedding_requested
+                        && (name == format!("{prefix}embed_tokens.weight")
+                            || name == "model.embed_tokens.weight")
+                    {
+                        host_embedding = Some((name, emb));
+                    } else {
+                        let t = Tensor::from_slice(
+                            emb.data.reinterpret_cast::<f16>(),
+                            (emb.rows, emb.cols),
+                            device,
+                        )
+                        .map_err(|e| format!("{name}: upload embedding: {e}"))?;
+                        mats.insert(name, t);
+                    }
                 }
                 LoadedWeight::Vector(v) => {
                     let t = Tensor::from_slice(&v, (v.len(),), device)
@@ -360,6 +374,34 @@ impl GpuWeights {
             }
             Ok(())
         })?;
+        // A tied LM head depends on the device table. Only offload when an
+        // actual separately loaded output head resolves via linear().
+        // Use the exact same aliases as linear(); otherwise a prefixed bare
+        // lm_head could incorrectly admit offload for a tied checkpoint.
+        let head_loaded = Self::has_untied_head(prefix, &mats, &qhat);
+        if !head_loaded {
+            if let Some((name, emb)) = host_embedding.take() {
+                eprintln!(
+                    "[gpu] CPU embedding unavailable for tied output head; retaining GPU table"
+                );
+                let t = Tensor::from_slice(
+                    emb.data.reinterpret_cast::<f16>(),
+                    (emb.rows, emb.cols),
+                    device,
+                )
+                .map_err(|e| format!("{name}: upload tied embedding: {e}"))?;
+                mats.insert(name, t);
+            }
+        }
+        let host_embedding = host_embedding.map(|(_, emb)| emb);
+        if let Some(emb) = &host_embedding {
+            eprintln!(
+                "[gpu] experimental CPU embedding active: {}x{} ({:.1} MiB host)",
+                emb.rows,
+                emb.cols,
+                emb.data.len() as f64 * 2.0 / 1048576.0
+            );
+        }
         let qhat_bytes: usize = qhat.values().map(QuantWeight::device_bytes).sum();
         let rope_cos_t = Tensor::from_slice(rope_cos, (context_size, rope_half), device).ce()?;
         let rope_sin_t = Tensor::from_slice(rope_sin, (context_size, rope_half), device).ce()?;
@@ -403,6 +445,7 @@ impl GpuWeights {
                 recurrent_fp16,
             },
             mats,
+            host_embedding,
             qhat,
             vecs,
             norm1,
@@ -412,9 +455,13 @@ impl GpuWeights {
     }
 
     fn candidates(&self, name: &str) -> Vec<String> {
+        Self::weight_candidates(&self.prefix, name)
+    }
+
+    fn weight_candidates(prefix: &str, name: &str) -> Vec<String> {
         let mut out = vec![
-            format!("{}{}", self.prefix, name),
-            format!("{}{}.weight", self.prefix, name),
+            format!("{}{}", prefix, name),
+            format!("{}{}.weight", prefix, name),
             name.to_string(),
             format!("{}.weight", name),
         ];
@@ -426,6 +473,16 @@ impl GpuWeights {
             out.push("lm_head".to_string());
         }
         out
+    }
+
+    fn has_untied_head(
+        prefix: &str,
+        mats: &HashMap<String, Tensor>,
+        qhat: &HashMap<String, QuantWeight>,
+    ) -> bool {
+        Self::weight_candidates(prefix, "lm_head.weight")
+            .iter()
+            .any(|name| mats.contains_key(name) || qhat.contains_key(name))
     }
 
     fn mat(&self, name: &str) -> Option<&Tensor> {
@@ -827,11 +884,68 @@ impl GpuWeights {
     }
 
     fn embedding(&self, token: u32, dtype: DType) -> Result<Tensor, String> {
+        if self.host_embedding.is_some() {
+            return self.embedding_rows(&[token], dtype)?.get(0).ce();
+        }
         let table = self
             .embedding_table()
             .ok_or_else(|| "missing embedding tensor `embed_tokens.weight`".to_string())?;
         let row = table.get(token as usize).ce()?;
         row.to_dtype(dtype).ce()
+    }
+
+    /// Gather a batch from the shared host table or the existing device table.
+    fn embedding_rows(&self, ids: &[u32], dtype: DType) -> Result<Tensor, String> {
+        if ids.is_empty() {
+            return Err("empty embedding token batch".into());
+        }
+        if let Some(table) = &self.host_embedding {
+            let count = ids
+                .len()
+                .checked_mul(table.cols)
+                .ok_or("embedding batch too large")?;
+            let mut rows = Vec::<f16>::with_capacity(count);
+            for &id in ids {
+                let row = id as usize;
+                if row >= table.rows {
+                    return Err(format!(
+                        "token {id} outside embedding vocabulary {}",
+                        table.rows
+                    ));
+                }
+                let start = row
+                    .checked_mul(table.cols)
+                    .ok_or("embedding row overflow")?;
+                let end = start
+                    .checked_add(table.cols)
+                    .ok_or("embedding row overflow")?;
+                let data = table
+                    .data
+                    .get(start..end)
+                    .ok_or("invalid host embedding storage")?;
+                rows.extend_from_slice(data.reinterpret_cast::<f16>());
+            }
+            // Keep the pageable staging Vec alive until CUDA has consumed it.
+            // Do not rely on asynchronous host copies completing before return.
+            let uploaded = Tensor::from_slice(&rows, (ids.len(), table.cols), &self.device).ce()?;
+            #[cfg(feature = "gpu-cuda")]
+            if let Device::Cuda(device) = &self.device {
+                device
+                    .cuda_stream()
+                    .synchronize()
+                    .map_err(|e| format!("embedding upload sync: {e:?}"))?;
+            }
+            return uploaded.to_dtype(dtype).ce();
+        }
+        let table = self
+            .embedding_table()
+            .ok_or("missing embedding tensor `embed_tokens.weight`")?;
+        let vocab = table.dim(0).ce()?;
+        if ids.iter().any(|&id| id as usize >= vocab) {
+            return Err("token outside embedding vocabulary".into());
+        }
+        let ids = Tensor::from_slice(ids, (ids.len(),), &self.device).ce()?;
+        table.index_select(&ids, 0).ce()?.to_dtype(dtype).ce()
     }
 
     /// RMSNorm with a raw norm weight. Used by tests and non-standard callers;
@@ -1885,6 +1999,7 @@ impl GpuRunner {
         );
         #[cfg(feature = "gpu-cuda")]
         let _graph_eligible = !quantized
+            && weights.host_embedding.is_none()
             && !GpuWeights::upstream_fp32_gemv_enabled()
             && !state.is_paged()
             && (!weights.cfg.recurrent_fp16
@@ -1898,7 +2013,7 @@ impl GpuRunner {
                     )));
         #[cfg(feature = "gpu-cuda")]
         if _graph_decode && !_graph_eligible {
-            eprintln!("[gpu] CUDA graph replay unavailable for this KV/recurrent layout or experimental GEMV; using eager decode");
+            eprintln!("[gpu] CUDA graph replay unavailable for this KV/recurrent layout, CPU embedding, or experimental GEMV; using eager decode");
         }
         let runner = Self {
             weights,
@@ -2575,6 +2690,7 @@ impl GpuRunner {
         let graph_output = if tile.is_some()
             && self.mtp_profile.is_none()
             && crate::fused::mtp_verify_graph_enabled()
+            && self.weights.host_embedding.is_none()
         {
             self.score_verify_tail_graphed(&x, tile)
         } else {
@@ -2994,14 +3110,7 @@ impl GpuRunner {
         }) {
             return Err("GPU decode batch has incompatible lanes or exceeded context".into());
         }
-        let table = w
-            .embedding_table()
-            .ok_or("missing embedding tensor `embed_tokens.weight`")?;
-        let vocab = table.dim(0).ce()?;
-        if ids.iter().any(|&id| id as usize >= vocab) {
-            return Err("decode batch token is outside embedding range".into());
-        }
-        let ids = Tensor::from_slice(ids, (ids.len(),), &w.device).ce()?;
+        let mut x = w.embedding_rows(ids, dtype)?;
         for i in 0..lanes.len() {
             let end = lanes[i].position() + 1;
             if let Err(e) = lanes[i].state.reserve_kv(end) {
@@ -3011,7 +3120,6 @@ impl GpuRunner {
                 return Err(e);
             }
         }
-        let mut x = table.index_select(&ids, 0).ce()?.to_dtype(dtype).ce()?;
         let project = |name: &str, x: &Tensor| w.linear_batch(name, x)?.to_dtype(x.dtype()).ce();
         #[cfg(feature = "gpu-cuda")]
         let fused_recurrence = w.cfg.recurrent_fp16
@@ -3342,22 +3450,31 @@ impl GpuRunner {
             indexed: indexed.as_ref(),
         };
 
-        self.forward_prepared_chunk(&ids_t, &positions, checkpoints, tile)
+        self.forward_prepared_chunk(&ids_t, Some(ids), &positions, checkpoints, tile)
     }
 
     fn forward_prepared_chunk(
         &mut self,
         ids: &Tensor,
+        host_ids: Option<&[u32]>,
         positions: &ChunkPositions<'_>,
         mut checkpoints: Option<&mut Vec<VerificationLayer>>,
         tile: Option<usize>,
     ) -> Result<Tensor, String> {
         let n = ids.dim(0).ce()?;
-        let table = self
-            .weights
-            .embedding_table()
-            .ok_or_else(|| "missing embedding tensor `embed_tokens.weight`".to_string())?;
-        let mut x = table.index_select(ids, 0).ce()?.to_dtype(DType::F32).ce()?;
+        let mut x = if self.weights.host_embedding.is_some() {
+            let host_ids = host_ids.ok_or("host embedding needs host token IDs")?;
+            if host_ids.len() != n {
+                return Err("host embedding token count mismatch".into());
+            }
+            self.weights.embedding_rows(host_ids, DType::F32)?
+        } else {
+            let table = self
+                .weights
+                .embedding_table()
+                .ok_or_else(|| "missing embedding tensor `embed_tokens.weight`".to_string())?;
+            table.index_select(ids, 0).ce()?.to_dtype(DType::F32).ce()?
+        };
         #[cfg(all(test, feature = "gpu-cuda"))]
         trace_first_row(&mut self.layer_trace, "embedding", &x)?;
         let num_layers = self.weights.cfg.num_layers;
@@ -5143,6 +5260,7 @@ impl GpuRunner {
         let cfg = &self.weights.cfg;
         let extent = cfg.context_size.min(256);
         if cfg.recurrent_fp16
+            || self.weights.host_embedding.is_some()
             || self.state.is_paged()
             || self.kv_cache_mode != KvCacheMode::Fp16
             || crate::fused::mtp_target_graph_mode() == 0
@@ -5271,6 +5389,7 @@ impl GpuRunner {
 
         let output = self.forward_prepared_chunk(
             &inputs.ids,
+            None,
             &ChunkPositions {
                 rows: Some(&inputs.positions),
                 start,
@@ -5326,6 +5445,7 @@ impl GpuRunner {
             let mut checkpoints = Vec::new();
             let output = self.forward_prepared_chunk(
                 &inputs.ids,
+                None,
                 &ChunkPositions {
                     rows: Some(&inputs.positions),
                     start,
@@ -6541,6 +6661,7 @@ mod tests {
             norm1: HashMap::new(),
             rope_cos: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
             rope_sin: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
+            host_embedding: None,
         };
         let got = gw.rms_norm(&x, &w).unwrap().to_vec1::<f32>().unwrap();
         let ss: f32 = [3.0f32, 4.0, 0.0, -2.0].iter().map(|v| v * v).sum();
@@ -6591,6 +6712,7 @@ mod tests {
             norm1: HashMap::new(),
             rope_cos: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
             rope_sin: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
+            host_embedding: None,
         };
         let x = Tensor::from_slice(&[3.0f32, 4.0, 5.0, 12.0], (2, 2), &dev).unwrap();
         let w = Tensor::from_slice(&[0.0f32, 0.0], (2,), &dev).unwrap();
@@ -6645,6 +6767,7 @@ mod tests {
             // pos 0: cos=0.8, sin=0.6 for both rotary pairs.
             rope_cos: Tensor::from_slice(&[0.8f32, 0.8, 0.8, 0.8], (2, half), &dev).unwrap(),
             rope_sin: Tensor::from_slice(&[0.6f32, 0.6, 0.6, 0.6], (2, half), &dev).unwrap(),
+            host_embedding: None,
         };
         let x: Vec<f32> = (0..(heads * hd)).map(|i| i as f32).collect();
         let got = gw
@@ -7226,6 +7349,310 @@ mod tests {
         }
     }
 
+    fn host_embed_fixture(mut weights: Arc<GpuWeights>) -> Arc<GpuWeights> {
+        let w = Arc::get_mut(&mut weights).unwrap();
+        let table = w.mats.remove("embed_tokens.weight").unwrap();
+        let rows = table.dim(0).unwrap();
+        let cols = table.dim(1).unwrap();
+        let data = table
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f16>()
+            .unwrap()
+            .into_iter()
+            .map(f16::to_bits)
+            .collect();
+        w.host_embedding = Some(F16Matrix { rows, cols, data });
+        weights
+    }
+
+    #[test]
+    fn cpu_embedding_requires_resolvable_untied_head() {
+        let dev = Device::Cpu;
+        let mut mats = HashMap::new();
+        let qhat = HashMap::new();
+        let prefix = "model.language_model.";
+        assert!(!GpuWeights::has_untied_head(prefix, &mats, &qhat));
+        mats.insert(format!("{prefix}lm_head"), tiny_mat(&dev, 4, 4));
+        assert!(!GpuWeights::has_untied_head(prefix, &mats, &qhat));
+        mats.insert("lm_head".into(), tiny_mat(&dev, 4, 4));
+        assert!(GpuWeights::has_untied_head(prefix, &mats, &qhat));
+        mats.remove("lm_head");
+        mats.insert(format!("{prefix}lm_head.weight"), tiny_mat(&dev, 4, 4));
+        assert!(GpuWeights::has_untied_head(prefix, &mats, &qhat));
+    }
+
+    #[test]
+    fn host_embedding_rows_and_decoder_match_device_table() {
+        let dev = Device::Cpu;
+        let device = tiny_forward_weights(&dev, 8, 8, 32);
+        let host = host_embed_fixture(tiny_forward_weights(&dev, 8, 8, 32));
+        for dtype in [DType::F16, DType::F32] {
+            for id in 0..4 {
+                assert_eq!(
+                    host.embedding(id, dtype)
+                        .unwrap()
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap(),
+                    device
+                        .embedding(id, dtype)
+                        .unwrap()
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap()
+                );
+            }
+            let ids = [3, 0, 3, 1];
+            assert_eq!(
+                host.embedding_rows(&ids, dtype)
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .to_vec2::<f32>()
+                    .unwrap(),
+                device
+                    .embedding_rows(&ids, dtype)
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .to_vec2::<f32>()
+                    .unwrap()
+            );
+            assert!(host.embedding(4, dtype).is_err());
+            assert!(host.embedding_rows(&[0, 4], dtype).is_err());
+            assert!(host.embedding_rows(&[], dtype).is_err());
+        }
+        let mut a = GpuRunner::new(device).unwrap();
+        let mut b = GpuRunner::new(host).unwrap();
+        for (ids, logits) in [
+            (&[0, 1, 2][..], false),
+            (&[3, 1][..], true),
+            (&[2][..], true),
+        ] {
+            a.forward_chunk(ids, logits).unwrap();
+            b.forward_chunk(ids, logits).unwrap();
+            if logits {
+                assert_eq!(a.read_logits().unwrap(), b.read_logits().unwrap());
+            }
+        }
+    }
+
+    fn check_host_embedding_visual_prompt(dev: &Device) {
+        use crate::vision::{Prompt, PromptToken};
+        let prompt = Arc::new(Prompt {
+            tokens: vec![
+                PromptToken::Text(0),
+                PromptToken::Image {
+                    embedding: vec![0.1, -0.2, 0.3, -0.4],
+                    cos: vec![],
+                    sin: vec![],
+                    deepstack: vec![vec![0.01; 4]],
+                },
+                PromptToken::Text(1),
+            ],
+            next_position: 2,
+        });
+        let mut a = GpuRunner::new(tiny_forward_weights(dev, 4, 8, 12)).unwrap();
+        let mut b =
+            GpuRunner::new(host_embed_fixture(tiny_forward_weights(dev, 4, 8, 12))).unwrap();
+        a.set_visual_prompt(Some(Arc::clone(&prompt)));
+        b.set_visual_prompt(Some(prompt));
+        a.forward_loop(&[0, 1, 2], true).unwrap();
+        b.forward_loop(&[0, 1, 2], true).unwrap();
+        assert_eq!(a.read_logits().unwrap(), b.read_logits().unwrap());
+    }
+
+    #[test]
+    fn host_embedding_visual_prompt_matches_device_table() {
+        check_host_embedding_visual_prompt(&Device::Cpu);
+    }
+
+    /// Real loader selection, including a flat embedding and tied head.
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_host_embedding_loader_tied_fallback() {
+        if std::env::var("EXLLAMA_GPU_EMBEDDING_CPU").as_deref() != Ok("1") {
+            return;
+        }
+        struct Temp(std::path::PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Temp(
+            std::env::temp_dir().join(format!("exllama-host-embedding-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let cfg = Qwen35Config {
+            num_layers: 1,
+            hidden_size: 4,
+            vocab_size: 4,
+            num_attention_heads: 1,
+            num_key_value_heads: 1,
+            head_dim: 4,
+            layer_types: vec!["full_attention".into()],
+            full_attention_interval: 1,
+            linear_conv_kernel_dim: 2,
+            linear_key_head_dim: 1,
+            linear_num_key_heads: 1,
+            linear_num_value_heads: 1,
+            linear_value_head_dim: 1,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10000.0,
+            partial_rotary_factor: 0.5,
+            rope_scaling: (1.0, 1.0),
+            eos_token_ids: vec![],
+            enable_thinking: None,
+        };
+        let dev = Device::new_cuda(0).unwrap();
+        for untied in [false, true] {
+            let mut header = serde_json::json!({"model.embed_tokens.weight":{"dtype":"F16","shape":[4,4],"data_offsets":[0,32]}});
+            let mut data = Vec::new();
+            for i in 0..16 {
+                data.extend_from_slice(&f16::from_f32(i as f32 / 16.0).to_bits().to_le_bytes());
+            }
+            if untied {
+                header["lm_head.weight"] =
+                    serde_json::json!({"dtype":"F16","shape":[4,4],"data_offsets":[32,64]});
+                for i in 0..16 {
+                    data.extend_from_slice(&f16::from_f32(i as f32 / 32.0).to_bits().to_le_bytes());
+                }
+            }
+            let header = serde_json::to_vec(&header).unwrap();
+            let mut file = (header.len() as u64).to_le_bytes().to_vec();
+            file.extend_from_slice(&header);
+            file.extend_from_slice(&data);
+            std::fs::write(dir.0.join("model.safetensors"), file).unwrap();
+            let checkpoint = Checkpoint::open(&dir.0, false).unwrap();
+            let selection = WeightSelection {
+                include: &|_| true,
+                embeddings: &["model.embed_tokens.weight"],
+            };
+            let weights = GpuWeights::build(
+                &checkpoint,
+                &selection,
+                "model.language_model.",
+                &cfg,
+                1,
+                &[1.0],
+                &[0.0],
+                1,
+                &dev,
+                true,
+                true,
+            )
+            .unwrap();
+            assert_eq!(weights.host_embedding.is_some(), untied);
+            assert_eq!(weights.embedding_table().is_some(), !untied);
+            let embedding = weights.embedding(3, DType::F32).unwrap();
+            assert_eq!(
+                embedding.to_vec1::<f32>().unwrap(),
+                vec![0.75, 0.8125, 0.875, 0.9375]
+            );
+            assert_eq!(
+                weights.linear("lm_head.weight", &embedding).unwrap().dims(),
+                &[4]
+            );
+        }
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_host_embedding_matches_and_disables_graph() {
+        let dev = Device::new_cuda(0).unwrap();
+        let device = tiny_forward_weights(&dev, 4, 8, 12);
+        let host = host_embed_fixture(tiny_forward_weights(&dev, 4, 8, 12));
+        for dtype in [DType::F16, DType::F32] {
+            let ids = [3, 0, 2, 1, 3];
+            assert_eq!(
+                host.embedding_rows(&ids, dtype)
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .to_vec2::<f32>()
+                    .unwrap(),
+                device
+                    .embedding_rows(&ids, dtype)
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .to_vec2::<f32>()
+                    .unwrap()
+            );
+        }
+        let mut a = GpuRunner::new(device).unwrap();
+        let mut b = GpuRunner::new(host).unwrap();
+        assert!(!b.graph_decode);
+        for (ids, need_logits) in [
+            (&[0, 1, 2][..], false),
+            (&[3, 1][..], true),
+            (&[2][..], true),
+        ] {
+            a.forward_chunk(ids, need_logits).unwrap();
+            b.forward_chunk(ids, need_logits).unwrap();
+            if need_logits {
+                assert_eq!(a.read_logits().unwrap(), b.read_logits().unwrap());
+            }
+        }
+        check_ragged_decode_batch(
+            host_embed_fixture(tiny_forward_weights(&dev, 4, 8, 8)),
+            0.005,
+        );
+        check_host_embedding_visual_prompt(&dev);
+        let mut a = GpuRunner::new(tiny_mtp_weights(&dev)).unwrap();
+        let mut b = GpuRunner::new(host_embed_fixture(tiny_mtp_weights(&dev))).unwrap();
+        a.enable_mtp(1, 3).unwrap();
+        b.enable_mtp(1, 3).unwrap();
+        for (ids, need_logits) in [
+            (&[0, 1, 2][..], false),
+            (&[3, 1][..], true),
+            (&[2][..], true),
+        ] {
+            a.forward_chunk(ids, need_logits).unwrap();
+            b.forward_chunk(ids, need_logits).unwrap();
+            if need_logits {
+                assert_eq!(a.read_logits().unwrap(), b.read_logits().unwrap());
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            a.draft_mtp(3, 3, deadline).unwrap(),
+            b.draft_mtp(3, 3, deadline).unwrap()
+        );
+    }
+
+    #[test]
+    fn host_embedding_grouped_decode_and_mtp_continuation() {
+        check_ragged_decode_batch(
+            host_embed_fixture(tiny_forward_weights(&Device::Cpu, 4, 8, 8)),
+            0.3,
+        );
+        let mut a = GpuRunner::new(tiny_mtp_weights(&Device::Cpu)).unwrap();
+        let mut b = GpuRunner::new(host_embed_fixture(tiny_mtp_weights(&Device::Cpu))).unwrap();
+        a.enable_mtp(1, 3).unwrap();
+        b.enable_mtp(1, 3).unwrap();
+        for (ids, need_logits) in [
+            (&[0, 1, 2][..], false),
+            (&[3, 1][..], true),
+            (&[2][..], true),
+        ] {
+            a.forward_chunk(ids, need_logits).unwrap();
+            b.forward_chunk(ids, need_logits).unwrap();
+            if need_logits {
+                assert_eq!(a.read_logits().unwrap(), b.read_logits().unwrap());
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            a.draft_mtp(3, 3, deadline).unwrap(),
+            b.draft_mtp(3, 3, deadline).unwrap()
+        );
+    }
+
     fn tiny_forward_weights(
         dev: &Device,
         hidden: usize,
@@ -7318,6 +7745,7 @@ mod tests {
             norm1: HashMap::new(),
             rope_cos: tiny_f32_mat(dev, ctx, 1),
             rope_sin: tiny_f32_mat(dev, ctx, 1),
+            host_embedding: None,
         })
     }
 
@@ -9473,6 +9901,7 @@ mod tests {
             norm1: HashMap::new(),
             rope_cos: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
             rope_sin: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
+            host_embedding: None,
         };
         // q_matmul consumes one weight with the Hadamards and sign vectors
         // folded in. Build it from the device-side fold reference here.
@@ -9547,6 +9976,7 @@ mod tests {
             norm1: HashMap::new(),
             rope_cos: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
             rope_sin: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
+            host_embedding: None,
         };
         let w = Tensor::from_slice(&wf, (n, k), &dev).unwrap();
         let suh = Tensor::from_slice(&su, (k,), &dev).unwrap();
@@ -9704,6 +10134,7 @@ mod tests {
             norm1: HashMap::new(),
             rope_cos: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
             rope_sin: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
+            host_embedding: None,
         };
         let x: Vec<f32> = (0..k).map(|i| (i % 7) as f32 / 10.0 - 0.3).collect();
         let xt = Tensor::from_slice(&x, (k,), &dev).unwrap();
@@ -9787,6 +10218,7 @@ mod tests {
             norm1: HashMap::new(),
             rope_cos: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
             rope_sin: Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
+            host_embedding: None,
         });
         let mut r = GpuRunner::new(gw).unwrap();
         r.state.logits = Some(Tensor::from_slice(logits, (logits.len(),), &dev).unwrap());
@@ -10163,6 +10595,7 @@ mod tests {
             norm1: HashMap::new(),
             rope_cos: Tensor::zeros((8, 1), DType::F32, &dev).unwrap(),
             rope_sin: Tensor::zeros((8, 1), DType::F32, &dev).unwrap(),
+            host_embedding: None,
         });
         let mut runner = GpuRunner::new(gw).unwrap();
         let spec = SampleSpec {
