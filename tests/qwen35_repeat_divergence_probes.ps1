@@ -1,0 +1,52 @@
+#requires -Version 5.1
+[CmdletBinding()]
+param(
+    [string]$SourceTree = 'C:\Users\fakez\exllama-ab\src-tree',
+    [string]$Artifacts = 'C:\Users\fakez\exllama-ab\baseline-repeatability-sm80',
+    [int]$Repeats = 3
+)
+
+$ErrorActionPreference = 'Stop'
+if ($Repeats -lt 1 -or $Repeats -gt 8) { throw 'Repeats must be in 1..8' }
+if (Get-ChildItem -Path $Artifacts -Filter 'probe-p*-r*.json' -ErrorAction SilentlyContinue) {
+    throw 'Probe output already exists; choose a fresh artifacts directory'
+}
+Push-Location $SourceTree
+Start-Transcript -Path (Join-Path $Artifacts 'probe-run.log') -Force | Out-Null
+try {
+    Get-ChildItem Env: | Where-Object Name -Match '^(MATCHED|EXLLAMA)_' |
+        ForEach-Object { Remove-Item -Path "Env:$($_.Name)" -ErrorAction SilentlyContinue }
+    $msvc = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64'
+    $rust = 'C:\Users\fakez\.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin'
+    $cuda = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin'
+    $env:PATH = "$msvc;$rust;$cuda;" + $env:PATH
+    $env:RUSTC = Join-Path $rust 'rustc.exe'
+    $env:G5A_MODEL_2B = 'D:\Apps\AI\llama-swap\exllama.rs\qwen3.5_2_4bpw'
+    $env:G5A_MODEL_27B = 'D:\Apps\AI\llama-swap\exllama.rs\qwen3.8_27B_3bpw'
+    $env:EXLLAMA_BATCHED_PREFILL = '1'
+    $env:EXLLAMA_CUDA_GRAPH = '0'
+    $env:EXLLAMA_PACKED_FP16_ACTIVATIONS = '1'
+    $env:MATCHED_SERVING_JSON = Join-Path $Artifacts 'probe-input.json'
+    $python = 'C:\Users\fakez\exllama-ab\venv\Scripts\python.exe'
+
+    foreach ($promptIndex in 1, 2) {
+        $target = if ($promptIndex -eq 1) { 70 } else { 29 }
+        for ($repeat = 0; $repeat -lt $Repeats; $repeat++) {
+            $env:MATCHED_PROMPT_INDEX = [string]$promptIndex
+            $env:MATCHED_SERVING_RESULT_INDEX = [string]$promptIndex
+            $env:MATCHED_PROBE_TARGET = [string]$target
+            $env:MATCHED_SERVING_PROBE_OUTPUT = Join-Path $Artifacts "probe-p$promptIndex-r$repeat.json"
+            Write-Output "START prompt=$promptIndex target=$target repeat=$repeat"
+            & cmd /c run_cuda_one.bat cuda_real_serving_divergence_probe
+            if ($LASTEXITCODE -ne 0) { throw "Probe failed with exit code $LASTEXITCODE" }
+            Write-Output "FINISH prompt=$promptIndex target=$target repeat=$repeat"
+        }
+    }
+    & $python tests\qwen35_compare_repeat_probes.py $Artifacts
+    if ($LASTEXITCODE -ne 0) { throw "Probe comparison failed with exit code $LASTEXITCODE" }
+    Write-Output "ARTIFACTS=$Artifacts"
+}
+finally {
+    Stop-Transcript | Out-Null
+    Pop-Location
+}
