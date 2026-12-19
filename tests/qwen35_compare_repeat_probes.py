@@ -13,6 +13,10 @@ def argmax(values):
     return best
 
 
+def decision(value, logits):
+    return value.get('sampled_token', argmax(logits))
+
+
 def main():
     root = Path(sys.argv[1])
     groups = {}
@@ -29,7 +33,12 @@ def main():
         ref_logits = reference['logits']
         print(f'PROBE prompt={key[0]} target={key[1]} reference={reference_path.name} '
               f'captures={len(items)} vocab={len(ref_logits)}')
-        print(f'  reference_argmax={argmax(ref_logits)} top={sorted(enumerate(ref_logits), key=lambda x: x[1], reverse=True)[:5]}')
+        print(f'  reference_argmax={argmax(ref_logits)} reference_decision={decision(reference, ref_logits)} '
+              f'top={sorted(enumerate(ref_logits), key=lambda x: x[1], reverse=True)[:5]}')
+        if reference.get('sampled_top') is not None:
+            print(f'    reference_sampled_token={reference["sampled_token"]} '
+                  f'reference_sampled_logprob={reference["sampled_logprob"]} '
+                  f'reference_sampled_top={reference["sampled_top"]}')
         for path, value in items[1:]:
             logits = value['logits']
             if len(logits) != len(ref_logits):
@@ -38,10 +47,13 @@ def main():
             max_abs = max((abs(a - b) for a, b in zip(ref_logits, logits)), default=0.0)
             mean_abs = (sum(abs(a - b) for a, b in zip(ref_logits, logits)) / len(logits)) if logits else 0.0
             print(f'  COMPARE {path.name} differing={len(differing)} max_abs={max_abs:.9g} '
-                  f'mean_abs={mean_abs:.9g} argmax={argmax(logits)}')
+                  f'mean_abs={mean_abs:.9g} argmax={argmax(logits)} decision={decision(value, logits)}')
+            if value.get('sampled_top') is not None:
+                print(f'    sampled_token={value["sampled_token"]} '
+                      f'sampled_logprob={value["sampled_logprob"]} sampled_top={value["sampled_top"]}')
             if differing:
                 print(f'    first_difference={differing[0]} reference={ref_logits[differing[0]]} other={logits[differing[0]]}')
-            if argmax(logits) != argmax(ref_logits):
+            if decision(value, logits) != decision(reference, ref_logits):
                 print(f'    other_top={sorted(enumerate(logits), key=lambda x: x[1], reverse=True)[:5]}')
 
 
