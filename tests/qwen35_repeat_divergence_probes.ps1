@@ -3,11 +3,15 @@
 param(
     [string]$SourceTree = 'C:\Users\fakez\exllama-ab\src-tree',
     [string]$Artifacts = 'C:\Users\fakez\exllama-ab\baseline-repeatability-sm80',
-    [int]$Repeats = 3
+    [int]$Repeats = 3,
+    [int[]]$PromptIndices = @(1, 2)
 )
 
 $ErrorActionPreference = 'Stop'
-if ($Repeats -lt 1 -or $Repeats -gt 8) { throw 'Repeats must be in 1..8' }
+if ($Repeats -lt 1 -or $Repeats -gt 16) { throw 'Repeats must be in 1..16' }
+if ($PromptIndices.Count -eq 0 -or ($PromptIndices | Where-Object { $_ -lt 1 -or $_ -gt 2 })) {
+    throw 'PromptIndices must contain only 1 and/or 2'
+}
 if (Get-ChildItem -Path $Artifacts -Filter 'probe-p*-r*.json' -ErrorAction SilentlyContinue) {
     throw 'Probe output already exists; choose a fresh artifacts directory'
 }
@@ -30,7 +34,7 @@ try {
     $env:MATCHED_SERVING_JSON = Join-Path $Artifacts 'probe-input.json'
     $python = 'C:\Users\fakez\exllama-ab\venv\Scripts\python.exe'
 
-    foreach ($promptIndex in 1, 2) {
+    foreach ($promptIndex in $PromptIndices) {
         $target = if ($promptIndex -eq 1) { 70 } else { 29 }
         for ($repeat = 0; $repeat -lt $Repeats; $repeat++) {
             $env:MATCHED_PROMPT_INDEX = [string]$promptIndex
