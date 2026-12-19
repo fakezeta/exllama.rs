@@ -2662,7 +2662,29 @@ mod tests {
             logit_bias: Vec::new(),
             top_n: 5,
         };
+        let trace_target = std::env::var("MATCHED_PROBE_TRACE").as_deref() == Ok("1");
+        assert!(
+            !trace_target || target > 0,
+            "traced divergence target must be greater than zero"
+        );
+        let stage_layer: usize = std::env::var("MATCHED_STAGE_LAYER")
+            .unwrap_or_else(|_| "0".into())
+            .parse()
+            .expect("MATCHED_STAGE_LAYER must be an integer");
+        let take_trace = |model: &mut Qwen35| {
+            let trace = model
+                .gpu
+                .as_mut()
+                .unwrap()
+                .take_layer_trace_for_test()
+                .unwrap();
+            let (layers, stages): (Vec<_>, Vec<_>) = trace
+                .into_iter()
+                .partition(|(label, _)| matches!(*label, "embedding" | "block output"));
+            (layers, stages)
+        };
         let mut sampled = None;
+        let mut trace_output = None;
         if replay_history {
             // The serving repeats use one process for a warm-up and prompts
             // 0,1,2. Recreate that request history with the fixture's exact
@@ -2671,7 +2693,8 @@ mod tests {
             let replay_request = |model: &mut Qwen35,
                                   request_prompt: &[u32],
                                   request_ids: &[u32],
-                                  samples: usize| {
+                                  samples: usize,
+                                  trace: bool| {
                 model.reset();
                 for (i, chunk) in request_prompt.chunks(32).enumerate() {
                     model
@@ -2679,13 +2702,27 @@ mod tests {
                         .unwrap();
                 }
                 let mut last = model.sample_device(&spec, &request_ids[..0], 0.0).unwrap();
+                let mut trace_output = None;
                 for index in 0..samples - 1 {
+                    let trace_last = trace && index + 2 == samples;
+                    if trace_last {
+                        model
+                            .gpu
+                            .as_mut()
+                            .unwrap()
+                            .begin_layer_trace_for_test(stage_layer);
+                    }
                     model.forward_device(&[request_ids[index]], true).unwrap();
                     last = model
                         .sample_device(&spec, &request_ids[..=index], 0.0)
                         .unwrap();
+                    // Read back the trace only after sampling the target token;
+                    // an earlier host readback can perturb the numerical path.
+                    if trace_last {
+                        trace_output = Some(take_trace(model));
+                    }
                 }
-                last
+                (last, trace_output)
             };
             let request_ids = |value: &serde_json::Value| {
                 value["ids"]
@@ -2699,13 +2736,22 @@ mod tests {
             let warm_prompt = tokenizer
                 .encode("Name twelve animals in a comma-separated list.")
                 .unwrap();
-            replay_request(&mut model, &warm_prompt, &warm_ids, warm_ids.len());
+            let _ = replay_request(&mut model, &warm_prompt, &warm_ids, warm_ids.len(), false);
             for prior in 0..prompt_index {
                 let prior_prompt = tokenizer.encode(prompts[prior]).unwrap();
                 let prior_ids = request_ids(&fixture["results"][prior]);
-                replay_request(&mut model, &prior_prompt, &prior_ids, prior_ids.len());
+                let _ = replay_request(
+                    &mut model,
+                    &prior_prompt,
+                    &prior_ids,
+                    prior_ids.len(),
+                    false,
+                );
             }
-            sampled = Some(replay_request(&mut model, &prompt, &ids, target + 1));
+            let (sample, trace) =
+                replay_request(&mut model, &prompt, &ids, target + 1, trace_target);
+            sampled = Some(sample);
+            trace_output = trace;
         } else {
             for (i, chunk) in prompt.chunks(32).enumerate() {
                 model
@@ -2716,9 +2762,20 @@ mod tests {
                 sampled = Some(model.sample_device(&spec, &ids[..0], 0.0).unwrap());
             }
             for (index, &id) in ids[..target].iter().enumerate() {
+                let trace_last = trace_target && index + 1 == target;
+                if trace_last {
+                    model
+                        .gpu
+                        .as_mut()
+                        .unwrap()
+                        .begin_layer_trace_for_test(stage_layer);
+                }
                 model.forward_device(&[id], true).unwrap();
                 if device_sampling {
                     sampled = Some(model.sample_device(&spec, &ids[..=index], 0.0).unwrap());
+                }
+                if trace_last {
+                    trace_output = Some(take_trace(&mut model));
                 }
             }
         }
@@ -2752,6 +2809,10 @@ mod tests {
                 "sampled_logprob": sampled.as_ref().map(|sample| sample.logprob),
                 "sampled_top": sampled.as_ref().map(|sample| sample.top.clone()),
                 "logits": logits,
+                "trace_target": trace_target,
+                "stage_layer": stage_layer,
+                "layer_trace": trace_output.as_ref().map(|trace| &trace.0),
+                "stage_trace": trace_output.as_ref().map(|trace| &trace.1),
             }))
             .unwrap(),
         )

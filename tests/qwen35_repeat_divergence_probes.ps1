@@ -5,7 +5,9 @@ param(
     [string]$Artifacts = 'C:\Users\fakez\exllama-ab\baseline-repeatability-sm80',
     [int]$Repeats = 3,
     [int[]]$PromptIndices = @(1, 2),
-    [switch]$ReplayHistory
+    [switch]$ReplayHistory,
+    [switch]$Trace,
+    [int]$StageLayer = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -33,6 +35,8 @@ try {
     $env:EXLLAMA_CUDA_GRAPH = '0'
     $env:EXLLAMA_PACKED_FP16_ACTIVATIONS = '1'
     $env:MATCHED_PROBE_REPLAY = if ($ReplayHistory) { '1' } else { '0' }
+    $env:MATCHED_PROBE_TRACE = if ($Trace) { '1' } else { '0' }
+    $env:MATCHED_STAGE_LAYER = [string]$StageLayer
     $env:MATCHED_SERVING_JSON = Join-Path $Artifacts 'probe-input.json'
     $python = 'C:\Users\fakez\exllama-ab\venv\Scripts\python.exe'
 
