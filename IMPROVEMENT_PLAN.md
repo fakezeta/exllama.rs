@@ -358,6 +358,26 @@ known-good fallback until each replacement passes its gates.
   `gemv4-repeat-mixed` and `qwen4-oracle/{qkv-repeat-*,serving-repeat-*}`;
   analyzers `tests/qwen35_repeat_summary.py` and
   `tests/qwen35_compare_serving_probe.py`.
+
+  A follow-up used the scratch server left by the PTX-target build, which was
+  the **sm_120** variant; this run is labeled accordingly rather than treated
+  as the checked-in-sm_80 baseline. Three fresh processes each issued three
+  repeats of three 128-token prompts (27 completions total), FP16 activations
+  and recurrent state, with five top logprobs. Every prompt had one unique ID
+  sequence and one unique logprob-entry sequence both within each process and
+  across all nine runs per prompt. These completions also matched the earlier
+  sm_120 run 0, while earlier sm_120 run 1 had differed at prompt 1/token 70
+  and prompt 2/token 29. Thus this sample shows stable within-process repeats
+  but does not explain the intermittent fresh-process variation. Artifacts
+  `baseline-repeatability`; analyzer
+  `tests/qwen35_repeatability_summary.py`. The PTX build harness initially
+  left that sm_120 executable in the normal scratch target directory; it now
+  uses per-architecture external `CARGO_TARGET_DIR` directories and preserves
+  the normal release server and build log. The normal scratch server was
+  rebuilt from the restored checked-in PTX (SHA-256
+  `5cdbcc65d4ce4c3faa200c9732441b11aba7d77ecf0eb1a09ac9c4044c721fa0`);
+  its CUDA smoke test remains pending while the basalt workload occupies the
+  device.
 - **Then test upstream-style shape selection and workspace reuse.** Profile
   the pinned upstream occupancy/shape and k-split selection on supported
   devices, including actual dispatch, shared memory, workspace lifetime and
@@ -769,7 +789,9 @@ known-good fallback until each replacement passes its gates.
   throughput gap in this small A/B. GEMM, GDN, attention, the FP32/paired
   import, Candle kernels and graph policy were unchanged; broader architecture
   effects and longer/context/batch cases remain open. No target-specific PTX
-  or default dispatch was promoted.
+  or default dispatch was promoted. A later repeatability run established
+  that the normal scratch executable had been the sm_120 build; the harness
+  now isolates Cargo target directories as described above.
   - Map every Rust consumer and last use of projection output, including
     concurrent lanes/requests, asynchronous launches, graph capture/replay,
     snapshots, cancellation, fallback and error paths. Design scoped leases or
