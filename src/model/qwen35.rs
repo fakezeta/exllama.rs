@@ -2649,12 +2649,39 @@ mod tests {
                 .forward_device(chunk, (i + 1) * 32 >= prompt.len())
                 .unwrap();
         }
-        // Match the serving device-sampling path: do not force a host
-        // readback/synchronization after intermediate tokens.
-        for &id in &ids[..target] {
+        // Match the serving device-sampling path. In particular, do not force
+        // a host logits readback after intermediate tokens: the server samples
+        // on device and performs its own small logprob transfer each step.
+        let device_sampling = std::env::var("MATCHED_PROBE_DEVICE_SAMPLING")
+            .map(|value| value != "0")
+            .unwrap_or(true);
+        let spec = SampleSpec {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            logit_bias: Vec::new(),
+            top_n: 5,
+        };
+        let mut sampled = None;
+        if device_sampling {
+            sampled = Some(model.sample_device(&spec, &ids[..0], 0.0).unwrap());
+        }
+        for (index, &id) in ids[..target].iter().enumerate() {
             model.forward_device(&[id], true).unwrap();
+            if device_sampling {
+                sampled = Some(model.sample_device(&spec, &ids[..=index], 0.0).unwrap());
+            }
         }
         let logits = model.gpu.as_ref().unwrap().read_logits().unwrap();
+        if let Some(sample) = &sampled {
+            eprintln!(
+                "SERVING_PROBE_DEVICE sample_token={} logprob={} top={:?}",
+                sample.token, sample.logprob, sample.top
+            );
+        }
         let mut top: Vec<(usize, f32)> = logits
             .iter()
             .enumerate()
@@ -2674,6 +2701,9 @@ mod tests {
                 "target": target,
                 "result_index": result_index,
                 "prompt_index": prompt_index,
+                "sampled_token": sampled.as_ref().map(|sample| sample.token),
+                "sampled_logprob": sampled.as_ref().map(|sample| sample.logprob),
+                "sampled_top": sampled.as_ref().map(|sample| sample.top.clone()),
                 "logits": logits,
             }))
             .unwrap(),
