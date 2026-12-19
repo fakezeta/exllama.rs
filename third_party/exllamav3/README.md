@@ -145,7 +145,10 @@ per 128 output columns per split, with FP16 input and
 FP16 or FP32 output; no Python, PyTorch or nvcc is needed at build or runtime.
 The Candle adapter is `src/gpu/upstream_fp32_gemv.rs`. It rejects unsupported
 layouts, devices, shapes and storage offsets before launch, falling back to the
-existing implementation. `EXLLAMA_UPSTREAM_FP32_GEMV=1` opts in; it disables
+existing implementation. The checked-in PTX uses PTX ISA 9.0, so these
+experimental imports require an NVIDIA driver capable of JIT-compiling that
+version; a CUDA 12 runtime alone does not provide that driver support. A
+module-load failure is returned as an error, not treated as a layout fallback. `EXLLAMA_UPSTREAM_FP32_GEMV=1` opts in; it disables
 whole-forward CUDA graph replay until capture/recapture is validated. The
 FP16 recurrent-state default is unchanged. This is a staged import, **not**
 upstream's complete dispatch policy or a default kernel.

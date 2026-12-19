@@ -4,6 +4,11 @@ This is the source of truth for open priorities and acceptance criteria.
 For implementation details, see the [architecture guide](docs/architecture.md);
 for the historical checklist, see the [archive](docs/archive/todo.md).
 
+> **Status (v0.21.0):** Adds opt-in CPU-resident CUDA embeddings and
+> experimental pinned-upstream FP32 and paired gate/up GEMV paths; defaults
+> remain unchanged. Graph replay and Qwen4 production dispatch remain gated.
+> Matched four-way benchmarks and open parity/VRAM limits are recorded below.
+>
 > **Status (v0.20.0):** Adds YaRN/RoPE context extension and FP16/BF16
 > recurrent-state storage, with the FP16 default on GPU and the matched
 > 9B/27B and long-context YaRN measurements. See the [G6 record](#g6--decoder-math-and-state-parity-m).
@@ -41,7 +46,7 @@ for the historical checklist, see the [archive](docs/archive/todo.md).
 
 ## Current state
 
-- Branch `main`, release version `0.19.0`.
+- Branch `main`, release version `0.21.0`.
 - v0.15.1 layout validation: default features **152 passed / 12 ignored**;
   `gpu` (Candle CPU device) **201 / 12**. The native Windows build on the
   RTX 5060 Ti passed layout dispatch and both targeted CUDA FLA tests across

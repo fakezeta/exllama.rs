@@ -1,6 +1,44 @@
-# Release notes through v0.20.0
+# Release notes through v0.21.0
 
 Historical behavior and benchmark results. For current usage and limits, see the [README](../../README.md) and [improvement plan](../../IMPROVEMENT_PLAN.md).
+
+## v0.21.0 — Experimental CUDA memory and projection paths
+
+- **CPU-resident text embeddings** (`EXLLAMA_GPU_EMBEDDING_CPU=1`) retain the
+  existing FP16-decoded table in shared host memory and upload requested rows.
+  This is CUDA-only and opt-in; tied output heads retain the GPU table. Decode
+  and MTP verification graphs are disabled when offload is active. The default
+  remains GPU-resident.
+- **Pinned upstream FP32 GEMV** (`EXLLAMA_UPSTREAM_FP32_GEMV=1`) supports
+  eligible single-row 4-bpw/mul1 CUDA projections, with explicit split control
+  and fallback for other layouts. `EXLLAMA_UPSTREAM_PAIR_GEMV=1` additionally
+  pairs eligible eager gate/up projections. Both remain experimental and
+  opt-in; whole-forward graph replay is disabled with the FP32 GEMV import.
+  Kernel provenance and regeneration are in the [vendor guide](../../third_party/exllamav3/README.md).
+- **Matched four-way CUDA A/B:** on the RTX 5060 Ti, two runs of three
+  128-token prompts gave 27B mean decode of 20.71 tok/s and 15367 MiB sampled
+  peak for the default versus 21.70 tok/s and 12935 MiB for CPU embeddings
+  plus paired split-4 GEMV. The latter moves the 2425 MiB table to host RAM;
+  in a two-instance run, post-request host working set rose about 2.4 GiB.
+  Two baseline processes themselves diverged on two prompts, so exact
+  free-running parity is not established and the differences cannot be
+  attributed to either optimization. On 2B, MCG weights fall back from the
+  paired kernel; measured rates varied without a demonstrated pair benefit.
+- **Scope and remaining gates:** compact CUDA graph decode has a staged
+  correctness fix but remains opt-in pending long replay and recapture gates.
+  Qwen4 primitives and upstream-oracle fixtures are staged, but Qwen4 text
+  decoder production dispatch remains unsupported. Full-model upstream
+  parity, grouped batching, long contexts and real-model MTP/image coverage
+  for the new options remain open. FP16 recurrent state stays the GPU default.
+
+Validation: default 213 passed / 19 ignored; `gpu` 279 / 19; combined
+`grammar,hf-tokenizer,hf-chat-template` 226 / 21; native serial CUDA with
+CPU-embedding opt-in 53 / 14. Formatting, default/GPU Clippy, `sm_80` PTX
+assembly and the synthetic GEMV/pair CUDA memcheck passed. These checks do
+not replace the remaining real-model and graph gates.
+
+See the [improvement plan](../../IMPROVEMENT_PLAN.md) for workloads, host RAM,
+precision differences, artifacts and acceptance criteria.
 
 ## v0.20.0 — Decoder math and state parity (G6)
 
