@@ -2564,13 +2564,36 @@ mod tests {
             std::env::var_os("MATCHED_SERVING_PROBE_OUTPUT").expect("MATCHED_SERVING_PROBE_OUTPUT");
         let fixture: serde_json::Value =
             serde_json::from_slice(&std::fs::read(source).unwrap()).unwrap();
-        let ids: Vec<u32> = fixture["results"][0]["ids"]
+        let result_index: usize = std::env::var("MATCHED_SERVING_RESULT_INDEX")
+            .map(|value| {
+                value
+                    .parse()
+                    .expect("MATCHED_SERVING_RESULT_INDEX must be an integer")
+            })
+            .unwrap_or(0);
+        let prompt_index: usize = std::env::var("MATCHED_PROMPT_INDEX")
+            .map(|value| {
+                value
+                    .parse()
+                    .expect("MATCHED_PROMPT_INDEX must be an integer")
+            })
+            .unwrap_or(1);
+        let target: usize = std::env::var("MATCHED_PROBE_TARGET")
+            .map(|value| {
+                value
+                    .parse()
+                    .expect("MATCHED_PROBE_TARGET must be an integer")
+            })
+            .unwrap_or(37);
+        let result = fixture["results"]
+            .get(result_index)
+            .unwrap_or_else(|| panic!("serving result index {result_index} is out of range"));
+        let ids: Vec<u32> = result["ids"]
             .as_array()
             .unwrap()
             .iter()
             .map(|x| u32::try_from(x.as_u64().unwrap()).unwrap())
             .collect();
-        let target = 37usize;
         assert!(ids.len() > target);
         let tokenizer = crate::tokenizer::Tokenizer::load(
             &std::path::Path::new(&path)
@@ -2578,11 +2601,18 @@ mod tests {
                 .to_string_lossy(),
         )
         .unwrap();
+        let prompts = [
+            "List the integers from one to one hundred, spelled out in English, with a comma between them.",
+            "Explain how a bicycle works, describing the roles of its components.",
+            "Describe the history of lighthouses and how their design changed.",
+        ];
+        let content = prompts
+            .get(prompt_index)
+            .unwrap_or_else(|| panic!("prompt index {prompt_index} is out of range"));
         let rendered = crate::chat::ChatFormat::Qwen35.render(
             vec![crate::chat::Message {
                 role: "user".into(),
-                content: "Explain how a bicycle works, describing the roles of its components."
-                    .into(),
+                content: (*content).into(),
                 ..Default::default()
             }],
             None,
@@ -2590,7 +2620,7 @@ mod tests {
         );
         let prompt = tokenizer.encode(&rendered).unwrap();
         assert_eq!(
-            fixture["results"][0]["usage"]["prompt_tokens"].as_u64(),
+            result["usage"]["prompt_tokens"].as_u64(),
             Some(prompt.len() as u64),
             "prompt token count mismatch"
         );
@@ -2625,13 +2655,30 @@ mod tests {
             let _ = model.gpu.as_ref().unwrap().read_logits().unwrap();
         }
         let logits = model.gpu.as_ref().unwrap().read_logits().unwrap();
+        let mut top: Vec<(usize, f32)> = logits
+            .iter()
+            .enumerate()
+            .map(|(index, value)| (index, *value))
+            .collect();
+        top.sort_by(|a, b| b.1.total_cmp(&a.1));
         eprintln!(
-            "SERVING_PROBE target={target} prompt={} scores3566={} scores20434={}",
+            "SERVING_PROBE target={target} prompt={} result={result_index} prompt_index={prompt_index} top={:?}",
             prompt.len(),
-            logits[3566],
-            logits[20434]
+            &top[..5]
         );
-        std::fs::write(output, serde_json::to_vec(&serde_json::json!({"prompt":prompt,"continuation": &ids[..target],"target":target,"logits":logits})).unwrap()).unwrap();
+        std::fs::write(
+            output,
+            serde_json::to_vec(&serde_json::json!({
+                "prompt": prompt,
+                "continuation": &ids[..target],
+                "target": target,
+                "result_index": result_index,
+                "prompt_index": prompt_index,
+                "logits": logits,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
     }
 
     #[cfg(feature = "gpu-cuda")]
