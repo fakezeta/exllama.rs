@@ -9311,6 +9311,174 @@ mod tests {
         .unwrap();
     }
 
+    /// Rehearse wider K with explicit splits; the serving path stays unchanged.
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    #[ignore = "requires EXLLAMA_TEST_PACKED_MTP_MODEL and MATCHED_LONG_K_OUTPUT; exclusive CUDA device"]
+    fn cuda_real_long_k_gemv_rehearsal() {
+        use candle_core::cuda_backend::cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT;
+        let dir = std::env::var("EXLLAMA_TEST_PACKED_MTP_MODEL").expect("model path");
+        let output = std::env::var("MATCHED_LONG_K_OUTPUT").expect("output path");
+        assert_eq!(crate::compute::init("gpu", 4), crate::compute::Backend::Gpu);
+        let mut model = crate::model::load(
+            &dir,
+            128,
+            4,
+            "packed",
+            crate::model::GpuWeightMode::Packed,
+            None,
+            crate::vision::Mode::Off,
+        )
+        .unwrap();
+        let runner = (&mut *model.decoder as &mut dyn std::any::Any)
+            .downcast_mut::<crate::model::qwen35::Qwen35>()
+            .unwrap()
+            .cuda_runner_for_test();
+        let w = &runner.weights;
+        let Device::Cuda(device) = &w.device else {
+            panic!("CUDA model required")
+        };
+        let stream = device.cuda_stream();
+        let name = "layers.10.mlp.down_proj";
+        let QuantWeight::Packed {
+            trellis,
+            lut,
+            suh,
+            svh,
+            suh_f16,
+            svh_f16,
+            codebook,
+            layout,
+            ..
+        } = w.q(name).unwrap()
+        else {
+            panic!("packed weight required")
+        };
+        assert_eq!(
+            (
+                layout.k,
+                layout.n,
+                layout.k_bits_int,
+                layout.k_half,
+                codebook.id()
+            ),
+            (17408, 5120, 4, false, 2)
+        );
+        let x: Vec<f32> = (0..layout.k)
+            .map(|i| (((i * 13) % 31) as f32 - 15.0) / 32.0)
+            .collect();
+        let x = Tensor::from_vec(x, (layout.k,), &w.device)
+            .unwrap()
+            .to_dtype(DType::F16)
+            .unwrap();
+        let run = |split: usize| {
+            if split == 0 {
+                crate::fused::exllama_gemv(
+                    trellis,
+                    &x,
+                    suh,
+                    svh,
+                    suh_f16,
+                    svh_f16,
+                    lut,
+                    codebook.id(),
+                    *layout,
+                )
+                .unwrap()
+            } else {
+                upstream_fp32_gemv::try_gemv_split_long_k_for_test(
+                    trellis,
+                    &x,
+                    suh_f16,
+                    svh_f16,
+                    *layout,
+                    codebook.id(),
+                    split,
+                )
+                .unwrap()
+                .expect("eligible long K")
+            }
+        };
+        for split in [1, 2] {
+            assert!(upstream_fp32_gemv::try_gemv_split_long_k_for_test(
+                trellis,
+                &x,
+                suh_f16,
+                svh_f16,
+                *layout,
+                codebook.id(),
+                split
+            )
+            .unwrap()
+            .is_none());
+        }
+        assert!(
+            upstream_fp32_gemv::try_gemv_split(
+                trellis,
+                &x,
+                suh_f16,
+                svh_f16,
+                *layout,
+                codebook.id(),
+                4
+            )
+            .unwrap()
+            .is_none(),
+            "serving dispatch must remain unchanged"
+        );
+        for split in [0, 3, 4, 8, 16] {
+            for _ in 0..4 {
+                run(split);
+            }
+        }
+        stream.synchronize().unwrap();
+        let mut timings = vec![Vec::new(); 5];
+        let splits = [0, 3, 4, 8, 16];
+        for rep in 0..5 {
+            for offset in 0..splits.len() {
+                let index = (rep + offset) % splits.len();
+                let begin = stream.record_event(Some(CU_EVENT_DEFAULT)).unwrap();
+                for _ in 0..16 {
+                    run(splits[index]);
+                }
+                let end = stream.record_event(Some(CU_EVENT_DEFAULT)).unwrap();
+                timings[index].push(f64::from(begin.elapsed_ms(&end).unwrap()) * 1000.0 / 16.0);
+            }
+        }
+        let reference = run(0)
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let mut results = Vec::new();
+        for (index, split) in splits.into_iter().enumerate() {
+            let y = run(split)
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let max = y
+                .iter()
+                .zip(&reference)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max < 0.02, "split {split} max delta {max}");
+            eprintln!(
+                "LONG_K_PROBE split={split} max_vs_baseline={max} timings_us={:?}",
+                timings[index]
+            );
+            results.push(serde_json::json!({"split":split,"output":y,"timings_us":timings[index],"max_vs_baseline":max}));
+        }
+        std::fs::write(
+            output,
+            serde_json::to_vec(
+                &serde_json::json!({"name":name,"k":layout.k,"n":layout.n,"results":results}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
     /// Same real weights and fixed FP16 inputs as qwen35_projection_shapes.py.
     #[cfg(feature = "gpu-cuda")]
     #[test]

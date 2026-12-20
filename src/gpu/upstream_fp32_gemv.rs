@@ -51,7 +51,9 @@ pub(crate) fn try_gemv_split(
     codebook: usize,
     requested: usize,
 ) -> Result<Option<Tensor>> {
-    try_gemv_split_inner(trellis, input, suh, svh, layout, codebook, requested, None)
+    try_gemv_split_inner(
+        trellis, input, suh, svh, layout, codebook, requested, None, false,
+    )
 }
 
 /// Test-only rehearsal: caller owns scratch and must retain it until stream work
@@ -77,6 +79,24 @@ pub(crate) fn try_gemv_split_reusing(
         codebook,
         requested,
         Some(workspace),
+        false,
+    )
+}
+
+/// Test-only wider-K rehearsal; serving retains its 8192-element limit.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_gemv_split_long_k_for_test(
+    trellis: &Tensor,
+    input: &Tensor,
+    suh: &Tensor,
+    svh: &Tensor,
+    layout: PackedLayout,
+    codebook: usize,
+    requested: usize,
+) -> Result<Option<Tensor>> {
+    try_gemv_split_inner(
+        trellis, input, suh, svh, layout, codebook, requested, None, true,
     )
 }
 
@@ -90,6 +110,7 @@ fn try_gemv_split_inner(
     codebook: usize,
     requested: usize,
     reused: Option<&mut CudaSlice<u32>>,
+    allow_long_k: bool,
 ) -> Result<Option<Tensor>> {
     if !(1..=16).contains(&requested) {
         return Err(Error::Msg(
@@ -103,7 +124,9 @@ fn try_gemv_split_inner(
         || layout.k_half
         || layout.k_bits_int != 4
         || layout.words_per_tile != 64
-        || !(128..=8192).contains(&layout.k)
+        || layout.k < 128
+        || layout.k > 8192 * 16
+        || (layout.k > 8192 && (!allow_long_k || (layout.k / 128).div_ceil(requested) > 64))
         || !layout.k.is_multiple_of(128)
         || layout.n < 128
         || !layout.n.is_multiple_of(128)

@@ -933,6 +933,43 @@ known-good fallback until each replacement passes its gates.
   reuse and graph boundaries; characterize clock/allocator effects and retain
   opt-in status. Compare repeated, interleaved process runs with both sides'
   workspace lifetimes matched before inferring an upstream kernel speed ratio.
+
+  **Projection inventory and long-K rehearsal:** safetensors-header inventory
+  (`tests/qwen35_projection_inventory.py`) found 400 packed text-layer
+  projections / 11,599.7 MiB trellis on the 27B checkpoint. The experimental
+  4-bpw/mul1 import currently covers 234 projections / 6,205.0 MiB; 37
+  17408→5120 4-bpw MLP down projections (1,572.5 MiB) are excluded by its
+  8192-element input limit. These counts exclude the output head and any dense
+  or non-listed layers and are **weight storage, not measured memory traffic
+  or time**. The 2B text-layer inventory has 150 packed MCG projections and no
+  eligible mul1 import projections. Artifacts `projection-inventory/{2b,27b}.json`.
+
+  A **test-only**, explicitly split long-K rehearsal retains the serving
+  adapter's existing fallback and limits each split to 64 input chunks.
+  On real 27B layer-10 down weights, splits 3/4/8/16 matched the existing
+  baseline within 0.000977 max absolute and pinned upstream within 0.000489
+  (RMS 0.0000084–0.0000089); these are single-input operation comparisons.
+  Alternating hot-weight CUDA-event medians in two fresh processes were
+  baseline 238.85/136.00 µs versus split-4 220.60/116.31 µs and split-8
+  219.04/114.44 µs. A subsequent two-process check of the final test binary
+  measured baseline 238.17/239.14 µs and split-4 219.85/221.30 µs. The large
+  cross-process spread across all four runs and host-submission, allocation and
+  cache effects preclude a kernel-only or serving speedup claim.
+  A 17408→128 synthetic fixture initially failed the prior per-element host
+  tolerance (max 0.02071, RMS 0.00771; host reference max 98.50). The pinned
+  upstream FP32 kernel, independently profiler-confirmed, had essentially the
+  same host deviation; the rehearsal differed from upstream by at most
+  0.000087 across the four splits. The fixture now uses a documented
+  vector-scale-aware bound plus FP16 rounding checks. Serial native CUDA:
+  54 passed / 16 ignored; synthetic long-K compute-sanitizer memcheck: 0 errors.
+  Artifacts `long-k-rehearsal`, tools `tests/qwen35_long_k_summary.py` and
+  `tests/qwen35_long_k_synthetic_oracle.py`; final test binary SHA-256
+  `3af770b79856ba1bb17771d8abc9368a6b37e773eb994aeab1a3cdca1a17bedc`
+  and upstream fixture SHA-256
+  `e536634f34fb8f250f86e2f57207a5db07c86dc702d50f15345916b6d353c6a3`.
+  Do not enable long K in serving
+  without additional shape, concurrency, lifetime, upstream parity, matched
+  serving throughput/output and VRAM gates; no production dispatch changed.
 - **Promotion decision:** require reproducible supported-shape numerical and
   state-isolation tests; characterized drift and repeatability across workloads;
   graph capture/recapture or an explicit acceptable fallback policy; and

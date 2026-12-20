@@ -4856,6 +4856,126 @@ fn exllama_gemv_fallback(
         .map_err(|e| e.to_string())
 }
 
+/// Model-free check of the test-only long-K split rehearsal.
+#[cfg(all(test, feature = "gpu-cuda"))]
+#[test]
+fn cuda_upstream_fp32_gemv4_long_k_matches_host() {
+    use crate::exl3::{codebook_lut_f32, Codebook};
+    let dev = candle_core::Device::new_cuda(0).expect("CUDA device required");
+    let layout = PackedLayout {
+        k: 17408,
+        n: 128,
+        tiles_k: 1088,
+        tiles_n: 8,
+        words_per_tile: 64,
+        k_bits_int: 4,
+        k_half: false,
+    };
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    let words: Vec<u32> = (0..layout.tiles_k * layout.tiles_n * layout.words_per_tile / 2)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u32
+        })
+        .collect();
+    let x: Vec<f32> = (0..layout.k)
+        .map(|i| ((i % 31) as f32 - 15.0) / 32.0)
+        .collect();
+    let suh: Vec<f32> = (0..layout.k)
+        .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+        .collect();
+    let svh: Vec<f32> = (0..layout.n)
+        .map(|i| if i % 3 == 0 { -1.0 } else { 1.0 })
+        .collect();
+    let xr = input_hadamard_f32(&x, &suh).unwrap();
+    let dot =
+        crate::exl3::packed_dot_host_impl(&words, layout, &codebook_lut_f32(Codebook::Mul1), &xr)
+            .unwrap();
+    let expected = output_hadamard_scale_f32(&dot, &svh).unwrap();
+    let wt = Tensor::from_slice(&words, words.len(), &dev).unwrap();
+    let xt = Tensor::from_slice(&x, x.len(), &dev).unwrap();
+    let sf = Tensor::from_slice(&suh, suh.len(), &dev)
+        .unwrap()
+        .to_dtype(DType::F16)
+        .unwrap();
+    let vf = Tensor::from_slice(&svh, svh.len(), &dev)
+        .unwrap()
+        .to_dtype(DType::F16)
+        .unwrap();
+    for split in [1, 2] {
+        assert!(
+            crate::gpu::upstream_fp32_gemv::try_gemv_split_long_k_for_test(
+                &wt, &xt, &sf, &vf, layout, 2, split
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+    assert!(
+        crate::gpu::upstream_fp32_gemv::try_gemv_split(&wt, &xt, &sf, &vf, layout, 2, 4)
+            .unwrap()
+            .is_none()
+    );
+    // The pinned upstream FP32 kernel itself differs from this f32 host
+    // reference on the long-K random fixture due to intermediate rounding.
+    // Scale the absolute floor by the vector norm, not each near-zero output.
+    let reference_scale = expected.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+    let mut numerical_failures = 0;
+    let mut diagnostics = Vec::new();
+    for split in [3, 4, 8, 16] {
+        let run = |input: &Tensor| {
+            crate::gpu::upstream_fp32_gemv::try_gemv_split_long_k_for_test(
+                &wt, input, &sf, &vf, layout, 2, split,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let got = run(&xt).to_vec1::<f32>().unwrap();
+        let mut max_error = 0.0f32;
+        let mut square_error = 0.0f64;
+        for (a, b) in got.iter().zip(&expected) {
+            let error = (a - b).abs();
+            max_error = max_error.max(error);
+            square_error += f64::from(error).powi(2);
+            if !error.is_finite() || error >= 0.01 + reference_scale / 4096.0 + 0.002 * b.abs() {
+                numerical_failures += 1;
+            }
+        }
+        eprintln!(
+            "LONG_K_SYNTH split={split} max_error={max_error} rms={} ref_max={}",
+            (square_error / got.len() as f64).sqrt(),
+            reference_scale
+        );
+        let half = run(&xt.to_dtype(DType::F16).unwrap())
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        diagnostics.push(serde_json::json!({"split": split, "output": got}));
+        for (a, b) in half.iter().zip(&got) {
+            assert_eq!(
+                *a,
+                crate::exl3::half_to_f32(crate::exl3::f32_to_half(*b)),
+                "split {split}"
+            );
+        }
+    }
+    if let Some(path) = std::env::var_os("MATCHED_LONG_K_SYNTH_OUTPUT") {
+        std::fs::write(
+            path,
+            serde_json::to_vec(&serde_json::json!({"expected": expected, "results": diagnostics}))
+                .unwrap(),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        numerical_failures, 0,
+        "long-K host-reference tolerance failures"
+    );
+}
+
 /// Real-GPU check for the vendored upstream kernel against the exact host
 /// implementation (same math as the existing packed-linear oracle).
 #[cfg(all(test, feature = "gpu-cuda"))]
