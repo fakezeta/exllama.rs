@@ -1201,6 +1201,23 @@ known-good fallback until each replacement passes its gates.
   No event errors reported. Artifacts `mtp-gdn-events`, server SHA-256
   `a4f58e714d9ed668889d901da2c8e0d015dc3386540bddbb3947d5d11c013afd`.
 
+  **Core CUDA-event split:** level 3 plus event profiling separates preparation
+  (convolution, gates and convolution-state update) from per-row recurrence,
+  output assembly and recurrent state/checkpoint handling. In two 27B
+  processes per leg, the medium-acceptance prompt had 31 verification batches
+  in every run: event spans were 0.738–0.746 s preparation and 1.095–1.099 s
+  recurrence/checkpoint work, nested inside 1.850–1.861 s core. Event throughput
+  was 19.46–19.52 vs 20.55–20.58 tok/s controls. One medium output differed
+  at token 122. The high-acceptance prompt differed in batch/cooldown history
+  in one pair; both low-prompt pairs differed at token 55 and in acceptance.
+  Event stream spans include gaps, profiling changes timing and execution, and
+  the recurrence span includes checkpointing, not just recurrence kernels.
+  This prioritizes kernel/launch attribution or a rollback-preserving scan
+  prototype, not a proven speedup or a correctness claim. Sampled peaks were
+  13229–13259 MiB events, 13197–13261 MiB controls; no event errors reported.
+  Artifacts `mtp-gdn-core-events`, server SHA-256
+  `478f0e8458c8f23133e0686c985d1b9f1e047c987a36367527a82e1455ec4aeb`.
+
   **Four-row dispatch inventory:** a test-only trace directly invoked the
   automatic verification projection path once per packed text-layer weight
   on the 27B checkpoint, using zero FP16 inputs and four rows. In this one

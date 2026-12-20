@@ -171,9 +171,12 @@ GDN into input, core and output spans. Core includes convolution, gates,
 recurrence and state/checkpoint handling. The detailed spans are nested within
 `VerifyLayers` and can impose substantial overhead; compare against an
 unprofiled control. On CUDA, add `EXLLAMA_MTP_PROFILE_EVENTS=1` to queue
-CUDA event spans instead of synchronizing every section. These are stream
-intervals, not exclusive kernel times; events accumulate until the request's
-profile is reported, so use bounded diagnostic requests and monitor memory. Run one checkpoint with ample
+CUDA event spans instead of synchronizing every section. With events enabled,
+`EXLLAMA_MTP_PROFILE_DETAIL=3` further splits the core into preparation
+(convolution, gates and convolution-state update) and recurrent state and
+checkpoint handling. These are stream intervals, not exclusive kernel times;
+events accumulate until the request's profile is reported, so use bounded
+diagnostic requests and monitor memory. Run one checkpoint with ample
 VRAM and one that exhausts the local budget; an unknown budget must also
 defer. Confirm graph capture with `EXLLAMA_CUDA_GRAPH=0` so eager decoding
 is not confused with target verification graphs.

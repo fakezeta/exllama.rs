@@ -1532,10 +1532,12 @@ enum MtpPhase {
     VerifyGdnInput,
     VerifyGdnCore,
     VerifyGdnOutput,
+    VerifyGdnPrep,
+    VerifyGdnRecur,
 }
 
 impl MtpPhase {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 18] = [
         Self::DraftLayers,
         Self::DraftLmHead,
         Self::DraftPick,
@@ -1552,6 +1554,8 @@ impl MtpPhase {
         Self::VerifyGdnInput,
         Self::VerifyGdnCore,
         Self::VerifyGdnOutput,
+        Self::VerifyGdnPrep,
+        Self::VerifyGdnRecur,
     ];
 }
 
@@ -3575,7 +3579,7 @@ impl GpuRunner {
             && self.mtp_profile.is_some()
             && matches!(
                 std::env::var("EXLLAMA_MTP_PROFILE_DETAIL").as_deref(),
-                Ok("1" | "2")
+                Ok("1" | "2" | "3")
             );
         let mut full_idx = 0usize;
         for i in 0..num_layers {
@@ -4292,7 +4296,17 @@ impl GpuRunner {
     ) -> Result<Tensor, String> {
         let profile_subdetail = checkpoints.is_some()
             && self.mtp_profile.is_some()
-            && std::env::var("EXLLAMA_MTP_PROFILE_DETAIL").as_deref() == Ok("2");
+            && matches!(
+                std::env::var("EXLLAMA_MTP_PROFILE_DETAIL").as_deref(),
+                Ok("2" | "3")
+            );
+        #[cfg(feature = "gpu-cuda")]
+        let profile_core = profile_subdetail
+            && std::env::var("EXLLAMA_MTP_PROFILE_DETAIL").as_deref() == Ok("3")
+            && self
+                .mtp_profile
+                .as_ref()
+                .is_some_and(|p| p.events.is_some());
         let detail_start = if profile_subdetail {
             self.mtp_profile_start()?
         } else {
@@ -4349,6 +4363,24 @@ impl GpuRunner {
         } else {
             None
         };
+        #[cfg(feature = "gpu-cuda")]
+        let mark_core =
+            || -> Result<Option<candle_core::cuda_backend::cudarc::driver::CudaEvent>, String> {
+                if !profile_core {
+                    return Ok(None);
+                }
+                use candle_core::cuda_backend::cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT;
+                Ok(Some(
+                    w.device
+                        .as_cuda_device()
+                        .ce()?
+                        .cuda_stream()
+                        .record_event(Some(CU_EVENT_DEFAULT))
+                        .map_err(|e| e.to_string())?,
+                ))
+            };
+        #[cfg(feature = "gpu-cuda")]
+        let prep_start = mark_core()?;
         if qkv.dim(1).ce()? != conv_dim || z.dim(1).ce()? != val_dim {
             return Err(format!(
                 "layer {}: unexpected qkv/z projection shapes",
@@ -4530,6 +4562,10 @@ impl GpuRunner {
             }
         }
         *conv_pos = new_pos;
+        #[cfg(feature = "gpu-cuda")]
+        let prep_end = mark_core()?;
+        #[cfg(feature = "gpu-cuda")]
+        let recur_start = mark_core()?;
 
         let o_all = if let Some((output, final_state)) = scanned {
             work_state = final_state;
@@ -4618,6 +4654,27 @@ impl GpuRunner {
         } else {
             work_state
         };
+        #[cfg(feature = "gpu-cuda")]
+        if profile_core {
+            let recur_end = mark_core()?.expect("core profiling enabled");
+            let events = self
+                .mtp_profile
+                .as_mut()
+                .expect("profile enabled")
+                .events
+                .as_mut()
+                .expect("events enabled");
+            events.push((
+                MtpPhase::VerifyGdnPrep,
+                prep_start.expect("core profiling enabled"),
+                prep_end.expect("core profiling enabled"),
+            ));
+            events.push((
+                MtpPhase::VerifyGdnRecur,
+                recur_start.expect("core profiling enabled"),
+                recur_end,
+            ));
+        }
         if profile_subdetail {
             self.mtp_profile_end(MtpPhase::VerifyGdnCore, detail_start)?;
         }
