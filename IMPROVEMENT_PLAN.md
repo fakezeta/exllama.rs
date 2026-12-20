@@ -1185,6 +1185,22 @@ known-good fallback until each replacement passes its gates.
   `mtp-gdn-subprofile`, server SHA-256
   `30ebc8f7fa607b1613490452dbf7d4bdd01ad4f29f8c33192a0cd714936a3432`.
 
+  **Queued CUDA-event GDN profile:** `EXLLAMA_MTP_PROFILE_EVENTS=1` replaces
+  per-section synchronization with queued CUDA events, retaining the level-2
+  breakdown. On two fresh 27B processes per leg, high-prompt event runs both
+  had 26 batches and reported GDN input 0.288–0.290 s, core 1.50–1.62 s,
+  output 0.118–0.126 s, nested in GDN 1.92–2.04 s. Event throughput was
+  22.06–22.82 tok/s; controls 23.39–24.33 tok/s, but one control had 34
+  batches and a different cooldown history, so this is not a clean overhead
+  estimate. Medium output differed at token 122 in one pair; low output at 55
+  in one pair, with different acceptance. Sampled peaks were 13229 MiB events,
+  13229–13259 MiB control. Event intervals include stream gaps and host
+  submission effects and are not exclusive kernel times; events accumulate
+  until request reporting, so use bounded diagnostics. This confirms core as
+  the next attribution target but does not isolate convolution vs recurrence.
+  No event errors reported. Artifacts `mtp-gdn-events`, server SHA-256
+  `a4f58e714d9ed668889d901da2c8e0d015dc3386540bddbb3947d5d11c013afd`.
+
   **Four-row dispatch inventory:** a test-only trace directly invoked the
   automatic verification projection path once per packed text-layer weight
   on the 27B checkpoint, using zero FP16 inputs and four rows. In this one

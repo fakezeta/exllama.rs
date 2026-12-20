@@ -1555,6 +1555,24 @@ impl MtpPhase {
     ];
 }
 
+enum MtpProfileStart {
+    Wall(Instant),
+    #[cfg(feature = "gpu-cuda")]
+    Event(candle_core::cuda_backend::cudarc::driver::CudaEvent),
+}
+
+struct MtpProfile {
+    totals: [(usize, Duration); MtpPhase::ALL.len()],
+    #[cfg(feature = "gpu-cuda")]
+    events: Option<
+        Vec<(
+            MtpPhase,
+            candle_core::cuda_backend::cudarc::driver::CudaEvent,
+            candle_core::cuda_backend::cudarc::driver::CudaEvent,
+        )>,
+    >,
+}
+
 /// A device-resident runner: shared immutable weights + per-instance state.
 pub(crate) struct GpuRunner {
     weights: Arc<GpuWeights>,
@@ -1589,7 +1607,7 @@ pub(crate) struct GpuRunner {
     decode_profile: Option<[(usize, Duration); 3]>,
     #[cfg(all(test, feature = "gpu-cuda"))]
     decode_event_profile: Option<GpuDecodeEvents>,
-    mtp_profile: Option<[(usize, Duration); MtpPhase::ALL.len()]>,
+    mtp_profile: Option<MtpProfile>,
     /// Per-instance image prompt (multimodal requests). Forces the eager
     /// per-token path: batched prefill and CUDA graphs assume plain text.
     visual_prompt: Option<Arc<crate::vision::Prompt>>,
@@ -2318,12 +2336,33 @@ impl GpuRunner {
     pub(crate) fn begin_mtp_profile(&mut self) {
         self.mtp_profile = (self.mtp_layers != 0
             && std::env::var("EXLLAMA_MTP_PROFILE").as_deref() == Ok("1"))
-        .then_some([(0, Duration::ZERO); MtpPhase::ALL.len()]);
+        .then_some(MtpProfile {
+            totals: [(0, Duration::ZERO); MtpPhase::ALL.len()],
+            #[cfg(feature = "gpu-cuda")]
+            events: (self.weights.device.is_cuda()
+                && std::env::var("EXLLAMA_MTP_PROFILE_EVENTS").as_deref() == Ok("1"))
+            .then(Vec::new),
+        });
     }
 
     pub(crate) fn report_mtp_profile(&mut self) {
-        if let Some(stats) = self.mtp_profile.take() {
-            for (phase, (calls, elapsed)) in MtpPhase::ALL.into_iter().zip(stats) {
+        #[allow(unused_mut)] // CUDA event mode drains pending spans into totals.
+        if let Some(mut profile) = self.mtp_profile.take() {
+            #[cfg(feature = "gpu-cuda")]
+            if let Some(events) = profile.events.take() {
+                for (phase, start, end) in events {
+                    match start.elapsed_ms(&end) {
+                        Ok(ms) => {
+                            let (calls, elapsed) = &mut profile.totals[phase as usize];
+                            *calls += 1;
+                            *elapsed += Duration::from_secs_f64(f64::from(ms) / 1000.0);
+                        }
+                        Err(error) => eprintln!("[mtp-profile] CUDA event error: {error}"),
+                    }
+                }
+                eprintln!("[mtp-profile] timing=cuda_events (stream spans, not exclusive kernels)");
+            }
+            for (phase, (calls, elapsed)) in MtpPhase::ALL.into_iter().zip(profile.totals) {
                 if calls != 0 {
                     eprintln!(
                         "[mtp-profile] {phase:?} calls={calls} ms={:.3}",
@@ -2334,22 +2373,56 @@ impl GpuRunner {
         }
     }
 
-    fn mtp_profile_start(&self) -> Result<Option<Instant>, String> {
-        if self.mtp_profile.is_none() {
+    fn mtp_profile_start(&self) -> Result<Option<MtpProfileStart>, String> {
+        let Some(_profile) = &self.mtp_profile else {
             return Ok(None);
+        };
+        #[cfg(feature = "gpu-cuda")]
+        if _profile.events.is_some() {
+            use candle_core::cuda_backend::cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT;
+            let device = self.weights.device.as_cuda_device().ce()?;
+            return Ok(Some(MtpProfileStart::Event(
+                device
+                    .cuda_stream()
+                    .record_event(Some(CU_EVENT_DEFAULT))
+                    .map_err(|e| e.to_string())?,
+            )));
         }
         self.synchronize()?;
-        Ok(Some(Instant::now()))
+        Ok(Some(MtpProfileStart::Wall(Instant::now())))
     }
 
-    fn mtp_profile_end(&mut self, phase: MtpPhase, start: Option<Instant>) -> Result<(), String> {
-        if let Some(start) = start {
-            self.synchronize()?;
-            if let Some(profile) = &mut self.mtp_profile {
-                let (calls, elapsed) = &mut profile[phase as usize];
-                *calls += 1;
-                *elapsed += start.elapsed();
+    fn mtp_profile_end(
+        &mut self,
+        phase: MtpPhase,
+        start: Option<MtpProfileStart>,
+    ) -> Result<(), String> {
+        match start {
+            Some(MtpProfileStart::Wall(start)) => {
+                self.synchronize()?;
+                if let Some(profile) = &mut self.mtp_profile {
+                    let (calls, elapsed) = &mut profile.totals[phase as usize];
+                    *calls += 1;
+                    *elapsed += start.elapsed();
+                }
             }
+            #[cfg(feature = "gpu-cuda")]
+            Some(MtpProfileStart::Event(start)) => {
+                use candle_core::cuda_backend::cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT;
+                let device = self.weights.device.as_cuda_device().ce()?;
+                let end = device
+                    .cuda_stream()
+                    .record_event(Some(CU_EVENT_DEFAULT))
+                    .map_err(|e| e.to_string())?;
+                self.mtp_profile
+                    .as_mut()
+                    .expect("profile enabled")
+                    .events
+                    .as_mut()
+                    .expect("events enabled")
+                    .push((phase, start, end));
+            }
+            None => {}
         }
         Ok(())
     }

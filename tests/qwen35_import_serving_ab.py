@@ -160,6 +160,8 @@ for model, path in models.items():
                     env['EXLLAMA_MTP_PROFILE'] = '1'
                     if os.environ.get('MATCHED_MTP_PROFILE_DETAIL') in ('1', '2'):
                         env['EXLLAMA_MTP_PROFILE_DETAIL'] = os.environ['MATCHED_MTP_PROFILE_DETAIL']
+                    if os.environ.get('MATCHED_MTP_PROFILE_EVENTS') == '1':
+                        env['EXLLAMA_MTP_PROFILE_EVENTS'] = '1'
                 if os.environ.get('MATCHED_MTP_POLICY_TRACE') == '1':
                     env['EXLLAMA_MTP_POLICY_TRACE'] = '1'
                 tile = os.environ.get('MATCHED_MTP_TILE')
