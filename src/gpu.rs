@@ -1529,10 +1529,13 @@ enum MtpPhase {
     VerifyGdn,
     VerifyAttention,
     VerifyMlp,
+    VerifyGdnInput,
+    VerifyGdnCore,
+    VerifyGdnOutput,
 }
 
 impl MtpPhase {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 16] = [
         Self::DraftLayers,
         Self::DraftLmHead,
         Self::DraftPick,
@@ -1546,6 +1549,9 @@ impl MtpPhase {
         Self::VerifyGdn,
         Self::VerifyAttention,
         Self::VerifyMlp,
+        Self::VerifyGdnInput,
+        Self::VerifyGdnCore,
+        Self::VerifyGdnOutput,
     ];
 }
 
@@ -3494,7 +3500,10 @@ impl GpuRunner {
         let prefer_flash = self.flash_prefill && checkpoints.is_none();
         let profile_detail = checkpoints.is_some()
             && self.mtp_profile.is_some()
-            && std::env::var("EXLLAMA_MTP_PROFILE_DETAIL").as_deref() == Ok("1");
+            && matches!(
+                std::env::var("EXLLAMA_MTP_PROFILE_DETAIL").as_deref(),
+                Ok("1" | "2")
+            );
         let mut full_idx = 0usize;
         for i in 0..num_layers {
             let is_full = self.weights.is_full(i);
@@ -4208,7 +4217,16 @@ impl GpuRunner {
         indexed: Option<&IndexedVerification>,
         tile: Option<usize>,
     ) -> Result<Tensor, String> {
-        let w = &self.weights;
+        let profile_subdetail = checkpoints.is_some()
+            && self.mtp_profile.is_some()
+            && std::env::var("EXLLAMA_MTP_PROFILE_DETAIL").as_deref() == Ok("2");
+        let detail_start = if profile_subdetail {
+            self.mtp_profile_start()?
+        } else {
+            None
+        };
+        let weights = Arc::clone(&self.weights);
+        let w = &weights;
         let cfg = &w.cfg;
         let eps = cfg.rms_norm_eps;
         let k = x.dim(0).ce()?;
@@ -4250,6 +4268,14 @@ impl GpuRunner {
             &xn,
             tile,
         )?;
+        if profile_subdetail {
+            self.mtp_profile_end(MtpPhase::VerifyGdnInput, detail_start)?;
+        }
+        let detail_start = if profile_subdetail {
+            self.mtp_profile_start()?
+        } else {
+            None
+        };
         if qkv.dim(1).ce()? != conv_dim || z.dim(1).ce()? != val_dim {
             return Err(format!(
                 "layer {}: unexpected qkv/z projection shapes",
@@ -4519,6 +4545,14 @@ impl GpuRunner {
         } else {
             work_state
         };
+        if profile_subdetail {
+            self.mtp_profile_end(MtpPhase::VerifyGdnCore, detail_start)?;
+        }
+        let detail_start = if profile_subdetail {
+            self.mtp_profile_start()?
+        } else {
+            None
+        };
 
         // Gated norm + output projection (per position).
         let norm_w2 = w.vec(&format!("layers.{}.linear_attn.norm.weight", layer))?;
@@ -4543,6 +4577,9 @@ impl GpuRunner {
             &o_norm,
             tile,
         )?;
+        if profile_subdetail {
+            self.mtp_profile_end(MtpPhase::VerifyGdnOutput, detail_start)?;
+        }
         if y.dim(0).ce()? != k || y.dim(1).ce()? != cfg.hidden_size {
             return Err(format!("layer {}: unexpected out_proj shape", layer));
         }

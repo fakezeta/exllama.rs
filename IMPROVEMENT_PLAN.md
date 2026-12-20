@@ -1169,6 +1169,22 @@ known-good fallback until each replacement passes its gates.
   SHA-256 `0ad1a2cdf183efe5c267c6b8620eb5e3a919dd865d9452081d6226b494e82af6`.
   No serving default changed.
 
+  **Nested GDN breakdown:** `EXLLAMA_MTP_PROFILE_DETAIL=2` further splits
+  GDN into input normalization/projections, convolution/gates/recurrence and
+  checkpoint handling, and gated norm/output projection. In two further
+  27B processes per leg, high-acceptance prompt 26-batch totals were input
+  0.356–0.379 s, core 1.94–2.03 s and output 0.140–0.146 s (within GDN
+  parent 2.49–2.61 s). Instrumented throughput was 19.32–19.88 vs
+  22.42–22.70 tok/s control; sampled peaks were 13293 vs 13229 MiB.
+  The medium prompt differed at token 122 in one pair; the low-acceptance
+  prompt differed at token 55 in both pairs, with differing acceptance counts.
+  These changes and synchronized nested wall spans limit causal inference:
+  the core is a candidate for lower-overhead kernel attribution, not proof
+  recurrence itself dominates or an estimate of potential speedup. High-prompt
+  IDs and acceptance counts matched in this sample. Artifacts
+  `mtp-gdn-subprofile`, server SHA-256
+  `30ebc8f7fa607b1613490452dbf7d4bdd01ad4f29f8c33192a0cd714936a3432`.
+
   **Four-row dispatch inventory:** a test-only trace directly invoked the
   automatic verification projection path once per packed text-layer weight
   on the 27B checkpoint, using zero FP16 inputs and four rows. In this one
