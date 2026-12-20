@@ -1281,8 +1281,18 @@ packed replay is not production-validated.
   change this replay outcome, not that either result is more accurate or that
   a kernel is faulty. The override applies to every matching projection and
   the entire replay history; it does not isolate a single layer or token.
-  Artifacts: host `baseline-repeatability-sm80/trace-p1-tune27` and
-  `trace-p1-tune-grid{32,36}`. No serving default changed.
+  Isolated layer-27 K/V tests using the captured identical normalized input and
+  real weights reproduced each grid's corresponding replay projections exactly:
+  64 launches each in three fresh processes per grid. Against an FP64 dot over
+  Rust-dequantized FP32 weights (not full-FP64 dequantization), grid 32/36 K
+  RMS error was 0.0004081/0.0004099 and V was 0.0003444/0.0003721; individual
+  elements favored either grid. This one fixture does not establish a general
+  accuracy winner. The isolated test has per-call host readback and is not a
+  performance benchmark. Artifacts: host `baseline-repeatability-sm80/trace-p1-tune27`,
+  `trace-p1-tune-grid{32,36}`, and `layer27-kv-isolated`; analyzer
+  `tests/qwen35_kv_grid_summary.py`. Deterministic-selection policy, matched
+  serving throughput/VRAM, broader parity and device coverage remain future
+  gates. No serving default changed.
 
   An explicit multi-split experiment now supports `ksplit=1..16` (clamped to
   input chunks) with per-call zeroed workspace; this is **not** upstream's

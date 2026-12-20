@@ -9210,6 +9210,104 @@ mod tests {
         );
     }
 
+    /// Re-run the captured layer-27 K/V inputs with the test-only GEMM grid.
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    #[ignore = "requires EXLLAMA_TEST_PACKED_MTP_MODEL and MATCHED_KV_PROBE_OUTPUT; exclusive CUDA device"]
+    fn cuda_real_layer27_kv_grid_probe() {
+        let dir = std::env::var("EXLLAMA_TEST_PACKED_MTP_MODEL").expect("model path");
+        let fixture_path = std::env::var("MATCHED_KV_PROBE_INPUT").expect("trace path");
+        let output = std::env::var("MATCHED_KV_PROBE_OUTPUT").expect("output path");
+        let fixture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixture_path).unwrap()).unwrap();
+        let trace = fixture["stage_trace"].as_array().expect("stage trace");
+        let vector = |label: &str| -> Vec<f32> {
+            trace
+                .iter()
+                .find(|row| row[0].as_str() == Some(label))
+                .unwrap_or_else(|| panic!("missing {label}"))[1]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap() as f32)
+                .collect()
+        };
+        let input = vector("selected full normalized input");
+        assert_eq!(input.len(), 5120);
+        assert_eq!(crate::compute::init("gpu", 4), crate::compute::Backend::Gpu);
+        let mut model = crate::model::load(
+            &dir,
+            128,
+            4,
+            "packed",
+            crate::model::GpuWeightMode::Packed,
+            None,
+            crate::vision::Mode::Off,
+        )
+        .unwrap();
+        let runner = (&mut *model.decoder as &mut dyn std::any::Any)
+            .downcast_mut::<crate::model::qwen35::Qwen35>()
+            .unwrap()
+            .cuda_runner_for_test();
+        let w = &runner.weights;
+        let x = Tensor::from_vec(input, (5120,), &w.device)
+            .unwrap()
+            .to_dtype(DType::F16)
+            .unwrap();
+        let mut results = Vec::new();
+        for (name, label) in [
+            ("layers.27.self_attn.k_proj", "selected full k projection"),
+            ("layers.27.self_attn.v_proj", "selected full v projection"),
+        ] {
+            let QuantWeight::Packed {
+                layout, codebook, ..
+            } = w.q(name).unwrap()
+            else {
+                panic!("expected packed projection")
+            };
+            assert_eq!(
+                (
+                    layout.k,
+                    layout.n,
+                    layout.k_bits_int,
+                    layout.k_half,
+                    codebook.id()
+                ),
+                (5120, 1024, 5, false, 2)
+            );
+            let expected = vector(label);
+            let mut first: Option<Vec<f32>> = None;
+            for _ in 0..64 {
+                let y = w
+                    .linear(name, &x)
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                if let Some(previous) = &first {
+                    assert_eq!(
+                        &y, previous,
+                        "{name} varied across identical repeated launches"
+                    );
+                } else {
+                    first = Some(y);
+                }
+            }
+            let values = first.unwrap();
+            let differing = values.iter().zip(&expected).filter(|(a, b)| a != b).count();
+            eprintln!("KV_GRID_PROBE name={name} repeat=64 capture_differing={differing}");
+            results.push(
+                serde_json::json!({"name":name,"output":values,"capture_differing":differing}),
+            );
+        }
+        std::fs::write(
+            output,
+            serde_json::to_vec(&serde_json::json!({"results":results})).unwrap(),
+        )
+        .unwrap();
+    }
+
     /// Same real weights and fixed FP16 inputs as qwen35_projection_shapes.py.
     #[cfg(feature = "gpu-cuda")]
     #[test]
