@@ -7,7 +7,9 @@ param(
     [int[]]$PromptIndices = @(1, 2),
     [switch]$ReplayHistory,
     [switch]$Trace,
-    [int]$StageLayer = 0
+    [switch]$PackedExact,
+    [int]$StageLayer = 0,
+    [int]$GemvCfg = -1
 )
 
 $ErrorActionPreference = 'Stop'
@@ -34,6 +36,11 @@ try {
     $env:EXLLAMA_BATCHED_PREFILL = '1'
     $env:EXLLAMA_CUDA_GRAPH = '0'
     $env:EXLLAMA_PACKED_FP16_ACTIVATIONS = '1'
+    if ($PackedExact) { $env:EXLLAMA_PACKED_EXACT = '1' }
+    if ($GemvCfg -ge 0) {
+        if ($GemvCfg -gt 1) { throw 'GemvCfg must be 0 or 1' }
+        $env:EXLLAMA_PACKED_GEMV_CFG = [string]$GemvCfg
+    }
     $env:MATCHED_PROBE_REPLAY = if ($ReplayHistory) { '1' } else { '0' }
     $env:MATCHED_PROBE_TRACE = if ($Trace) { '1' } else { '0' }
     $env:MATCHED_STAGE_LAYER = [string]$StageLayer
