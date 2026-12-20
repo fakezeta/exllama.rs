@@ -52,6 +52,10 @@ prompt_indices = [int(i) for i in os.environ.get('MATCHED_PROMPTS', '0,1,2').spl
 repeats = int(os.environ.get('MATCHED_REPEATS', '2'))
 request_repeats = int(os.environ.get('MATCHED_REQUEST_REPEATS', '1'))
 tokens = int(os.environ.get('MATCHED_TOKENS', '64'))
+mtp = os.environ.get('MATCHED_MTP') == '1'
+mtp_verification = os.environ.get('MATCHED_MTP_VERIFY', 'packed')
+if mtp_verification not in ('packed', 'eager'):
+    raise SystemExit('MATCHED_MTP_VERIFY must be packed or eager')
 splits = [int(i) for i in os.environ.get('MATCHED_IMPORT_SPLITS', '1').split(',')]
 if selected - models.keys() or repeats < 1 or request_repeats < 1 or not 1 <= tokens <= 512 or any(i < 0 or i >= len(prompts) for i in prompt_indices) or any(i < 1 or i > 16 for i in splits) or len(set(splits)) != len(splits):
     raise SystemExit('invalid MATCHED_MODELS, MATCHED_PROMPTS, or MATCHED_REPEATS')
@@ -67,8 +71,11 @@ for model, path in models.items():
     long_k_ab = os.environ.get('MATCHED_LONG_K_AB') == '1'
     long_pair_ab = os.environ.get('MATCHED_LONG_PAIR_AB') == '1'
     long_pair_embed_ab = os.environ.get('MATCHED_LONG_PAIR_EMBED_AB') == '1'
+    mtp_cpu_only = os.environ.get('MATCHED_MTP_CPU_ONLY') == '1'
+    if mtp_cpu_only and not (mtp and long_pair_embed_ab): raise SystemExit('MATCHED_MTP_CPU_ONLY requires MTP and long-pair embedding A/B')
     if sum((pair_ab,embedding_ab,four_way,ptx_arch_ab,baseline_only,grid_ab,long_k_ab,long_pair_ab,long_pair_embed_ab)) > 1: raise SystemExit('choose one A/B')
-    modes = (['baseline','cpu-embed','long-pair-s4','long-pair-cpu-s4'] if long_pair_embed_ab else
+    modes = (['cpu-embed','long-pair-cpu-s4'] if mtp_cpu_only else
+             ['baseline','cpu-embed','long-pair-s4','long-pair-cpu-s4'] if long_pair_embed_ab else
              ['baseline','import-s4','pair-s4','long-k-s4','long-pair-s4'] if long_pair_ab else
              ['baseline','import-s4','long-k-s4'] if long_k_ab else
              ['baseline','grid-32','grid-36'] if grid_ab else
@@ -90,6 +97,11 @@ for model, path in models.items():
             env.pop('EXLLAMA_UPSTREAM_FP32_GEMV_LONG_K', None)
             env.pop('EXLLAMA_GPU_EMBEDDING_CPU', None)
             env.pop('EXLLAMA_GEMM_5120X1024_GRID', None)
+            if mtp:
+                verification = '1' if mtp_verification == 'packed' else '0'
+                env.update(EXLLAMA_DEBUG='1', EXLLAMA_MTP_BATCHED_VERIFY=verification,
+                           EXLLAMA_MTP_PACKED_VERIFY=verification, EXLLAMA_MTP_VERIFY_GRAPH='0',
+                           EXLLAMA_MTP_VERIFY_TARGET_GRAPH='0')
             if grid_ab and mode.startswith('grid-'):
                 env['EXLLAMA_GEMM_5120X1024_GRID'] = mode.split('-')[1]
             if four_way or ptx_arch_ab or baseline_only or grid_ab or long_k_ab or long_pair_ab or long_pair_embed_ab:
@@ -129,10 +141,12 @@ for model, path in models.items():
                 with (out / (name+'.log')).open('wb') as log:
                     executable = (str(Path(os.environ['MATCHED_PTX_ROOT']) / ('sm_80' if mode=='ptx-sm80' else 'sm_120') / 'exllama-server.exe')
                                   if ptx_arch_ab else r'target\release\exllama-server.exe')
-                    p = subprocess.Popen([executable,'--host','127.0.0.1','--port','18092',
-                                          '--model',path,'--gpu-weight-mode','packed','--recurrent-state-dtype','fp16',
-                                          '--instances','1','--context-size','1024','--prefill-batch-size','32','--max-tokens',str(tokens)],
-                                         stdout=log,stderr=log,env=env)
+                    command = [executable,'--host','127.0.0.1','--port','18092',
+                               '--model',path,'--gpu-weight-mode','packed','--recurrent-state-dtype','fp16',
+                               '--instances','1','--context-size','1024','--prefill-batch-size','32','--max-tokens',str(tokens)]
+                    if mtp:
+                        command += ['--mtp','--draft-tokens','3']
+                    p = subprocess.Popen(command, stdout=log,stderr=log,env=env)
                     try:
                         for _ in range(300):
                             if p.poll() is not None:
@@ -145,9 +159,15 @@ for model, path in models.items():
                         else:
                             raise RuntimeError('server not ready')
                         warm = chat('Name twelve animals in a comma-separated list.',16)
+                        if mtp:
+                            startup = (out / (name+'.log')).read_text(encoding='utf-8',errors='replace')
+                            if '[init] MTP enabled on GPU' not in startup or '[mtp] accepted ' not in startup:
+                                raise RuntimeError(f'{name}: GPU MTP drafting was not confirmed in warmup')
                         results = [chat(prompts[i],tokens) for _ in range(request_repeats) for i in prompt_indices]
                         current_host = host_memory(p) if embedding_ab or four_way or ptx_arch_ab or long_pair_embed_ab else None
-                        (out / (name+'.json')).write_text(json.dumps({'model':path, 'warm':warm, 'results':results,'peak_mib':peak[0],
+                        (out / (name+'.json')).write_text(json.dumps({'model':path, 'mtp':mtp,
+                            'mtp_verification':mtp_verification if mtp else None,
+                            'warm':warm, 'results':results,'peak_mib':peak[0],
                             'host_sampled_peak':host_peak if embedding_ab or four_way or ptx_arch_ab or long_pair_embed_ab else None,'host_after_requests':current_host}))
                     finally:
                         p.terminate()

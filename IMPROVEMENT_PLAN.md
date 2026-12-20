@@ -1046,6 +1046,36 @@ known-good fallback until each replacement passes its gates.
   `long-pair-ab/{serving,concurrent,embedding,embedding-concurrent}`;
   analyzer `tests/qwen35_long_pair_summary.py`; measured server SHA-256
   `b90b27ea4e72c55b7152812bfb1422a0cd64c7970eaaf352e8fa5d681cc7f690`.
+
+  **Real 27B MTP compatibility gate (not passed):** the GPU-embedding control
+  loaded the draft head, but its first warmup reported 0 MiB available under
+  the Windows local-budget query and deferred packed verification; it was
+  stopped, not counted as an MTP run. With CPU embeddings, both the CPU-only
+  control and combined-kernel configuration admitted packed verification and
+  actually proposed/verified drafts. Two fresh processes per leg, three
+  128-token requests, adaptive three-token drafting, FP16 state/activations,
+  graphs off and `EXLLAMA_DEBUG=1` gave means 21.14 vs 21.61 tok/s and sampled
+  whole-GPU peaks 13229 vs 13197 MiB. Acceptance/cooldown and outputs varied,
+  so these are short instrumented, unmatched-workload samples, not a clean
+  performance or parity win. Both legs produced ID differences versus their
+  corresponding previous non-MTP runs on prompts 1 and 2; differences also
+  occurred between MTP control and combined, and between control repeats.
+
+  On prompt 2/token 26, the non-MTP control's top two logprobs were
+  -0.904/-1.279 for IDs 17199/3474, while packed MTP selected 3474 with top
+  values -0.922/-1.125 (run 0); the top-token gap is not merely a tie. A
+  bounded eager-verification MTP A/B (same model/settings, `--mtp`, batched
+  verification disabled) matched the corresponding non-MTP ID at that
+  position in both runs and both kernel configurations, though other token
+  differences remained. This is consistent with a verification-path difference
+  but does not prove a specific fault: history, prefill, instrumentation and
+  numerical paths differ. Do not claim MTP/non-MTP parity or promote the
+  combined configuration on this evidence. If MTP parity is required for a
+  promotion, compare the same fixed token history and target state across
+  packed and eager verification before attributing the difference; avoid
+  blocking independent decode-throughput work. Artifacts
+  `long-pair-mtp-ab/{serving,serving-cpu,serving-cpu-eager}`, analyzer
+  `tests/qwen35_mtp_combo_summary.py`; same measured server hash as above.
 - **Promotion decision:** require reproducible supported-shape numerical and
   state-isolation tests; characterized drift and repeatability across workloads;
   graph capture/recapture or an explicit acceptable fallback policy; and
