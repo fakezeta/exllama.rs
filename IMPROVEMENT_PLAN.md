@@ -1218,8 +1218,28 @@ known-good fallback until each replacement passes its gates.
   native serial suite (56 passed, 19 ignored), and Compute Sanitizer memcheck
   passed; initial zero-test sanitizer attempt
   and failed 2B model attempt (checkpoint lacks MTP weights) are retained.
-  Artifacts `gdn-prefix-feasibility`. Recheck serving MTP-off/on IDs after
-  rebuilding the server; do not promote MTP or the experimental scan yet.
+  Artifacts `gdn-prefix-feasibility`. Do not promote MTP or the experimental
+  scan yet.
+
+  **Rollback fix serving A/B:** two fresh guarded 27B processes per leg, CPU
+  embeddings, FP16 state/activations, graphs off, three 128-token prompts.
+  The pre-fix and fixed executables differed only in replay input pointers;
+  the MTP-off leg used the fixed executable. Hashes pre
+  `0a2d5ea2a01a6479015c2ee14e0e28adcc892da3e4b1e364d07cc285af4f86b0`,
+  fixed `76fde4a40f757345c0711766df791e90b59b68b43a301bddc47e3af6f33bd64b`.
+  Packed verification and GPU draft were confirmed without admission bypass.
+  On the lighthouse prompt, pre-fix first differed from MTP-off at token 26
+  (3474 vs 17199) in both runs; fixed selected 17199 there in both runs,
+  differing from MTP-off at token 29 in one run and matching all IDs in the
+  other. On the bicycle prompt, both MTP legs differed from MTP-off first at
+  token 37 in both runs. Pre-fix/fixed differed at lighthouse token 26 and
+  bicycle token 72 in both runs. The fix changes that previously observed
+  non-tied output, but does not establish full MTP parity. Off/pre/fixed mean
+  rates were 20.52/21.52/22.24 tok/s; cooldown and batch counts varied, so do
+  not attribute throughput differences to the fix. Sampled GPU peaks were
+  12967/13197/13229 MiB; CPU embeddings shift memory to host. Artifacts
+  `mtp-offset-fix-ab`, analyzer `tests/qwen35_mtp_rollback_ab_summary.py`.
+  Original scratch binary and build log restored.
 
   **Core CUDA-event split:** level 3 plus event profiling separates preparation
   (convolution, gates and convolution-state update) from per-row recurrence,
