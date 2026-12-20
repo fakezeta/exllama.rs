@@ -9697,6 +9697,50 @@ mod tests {
         .unwrap();
     }
 
+    /// Inventory actual verification dispatch on the real packed checkpoint.
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    #[ignore = "requires EXLLAMA_TEST_PACKED_MTP_MODEL and MATCHED_MTP_DISPATCH_TRACE; exclusive CUDA device"]
+    fn cuda_real_mtp_verification_dispatch_inventory() {
+        let dir = std::env::var("EXLLAMA_TEST_PACKED_MTP_MODEL").expect("model path");
+        assert!(std::env::var_os("MATCHED_MTP_DISPATCH_TRACE").is_some());
+        assert_eq!(crate::compute::init("gpu", 4), crate::compute::Backend::Gpu);
+        let mut model = crate::model::load(
+            &dir,
+            128,
+            4,
+            "packed",
+            crate::model::GpuWeightMode::Packed,
+            None,
+            crate::vision::Mode::Off,
+        )
+        .unwrap();
+        let runner = (&mut *model.decoder as &mut dyn std::any::Any)
+            .downcast_mut::<crate::model::qwen35::Qwen35>()
+            .unwrap()
+            .cuda_runner_for_test();
+        let w = &runner.weights;
+        let mut names: Vec<_> = w
+            .qhat
+            .keys()
+            .filter(|name| name.starts_with("model.language_model.layers."))
+            .collect();
+        names.sort();
+        let mut count = 0;
+        for name in names {
+            let QuantWeight::Packed { layout, .. } = &w.qhat[name] else {
+                continue;
+            };
+            let x = Tensor::zeros((4, layout.k), DType::F16, &w.device).unwrap();
+            let y = w.linear_batch_with_tile(name, &x, Some(0)).unwrap();
+            assert_eq!(y.dims(), &[4, layout.n]);
+            count += 1;
+        }
+        assert!(count > 0);
+        runner.synchronize().unwrap();
+        eprintln!("VERIFY_DISPATCH_COMPLETE projections={count}");
+    }
+
     /// Same actual-weight, shape-weighted protocol as the upstream Python
     /// harness. CUDA events include work between launches, not checkpoint load.
     #[cfg(feature = "gpu-cuda")]

@@ -6554,6 +6554,24 @@ struct FusedExllamaGemm {
     f16_out: bool,
 }
 
+#[cfg(all(test, feature = "gpu-cuda"))]
+#[allow(clippy::too_many_arguments)]
+fn trace_verify_dispatch(
+    k: usize,
+    n: usize,
+    bits: usize,
+    half: bool,
+    cb: usize,
+    rows: usize,
+    path: &str,
+    config: usize,
+    grid: usize,
+) {
+    if std::env::var_os("MATCHED_MTP_DISPATCH_TRACE").is_some() {
+        eprintln!("VERIFY_DISPATCH k={k} n={n} bits={bits} half={half} cb={cb} rows={rows} path={path} config={config} grid={grid}");
+    }
+}
+
 /// CUDA QTIP dispatch from upstream exl3_gemv.cu. Eligibility is checked
 /// before loading kernels; half-integer rates use the next integer envelope.
 #[cfg(feature = "gpu-cuda")]
@@ -6814,6 +6832,10 @@ impl CustomOp2 for FusedExllamaGemm {
                         })
                     }
                     .map_err(|e| candle_core::Error::Cuda(Box::new(e)))?;
+                    #[cfg(test)]
+                    if self.verification {
+                        trace_verify_dispatch(k, n, bits, half, cb, rows, "qtip", cfg, grid);
+                    }
                     return Ok((
                         candle_core::CudaStorage::wrap_cuda_slice(
                             out_f32.unwrap(),
@@ -7065,6 +7087,10 @@ impl CustomOp2 for FusedExllamaGemm {
             chosen
         };
         launch(shape, grid, false)?;
+        #[cfg(test)]
+        if self.verification {
+            trace_verify_dispatch(k, n, bits, half, cb, rows, "gemm", shape, grid);
+        }
         let shape = if self.batch_cb.is_some() {
             (rows, n).into()
         } else {

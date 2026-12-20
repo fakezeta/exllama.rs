@@ -1151,6 +1151,21 @@ known-good fallback until each replacement passes its gates.
   Artifact `mtp-verify-combined-profile/serving`; same server hash as the
   preceding trace.
 
+  **Four-row dispatch inventory:** a test-only trace directly invoked the
+  automatic verification projection path once per packed text-layer weight
+  on the 27B checkpoint, using zero FP16 inputs and four rows. In this one
+  RTX 5060 Ti process, 382 of 400 projections selected GEMM and 18 selected
+  QTIP; the latter were 5120→1024, 4-bpw MUL1. The largest GEMM groups were
+  86 5120→17408 4-bpw MLP projections, 42 5120→6144 and 42 5120→10240
+  4-bpw projections, and 37 17408→5120 4-bpw down projections. This excludes
+  the LM head and dense projections, measures dispatch/counts rather than time,
+  and uses a direct synthetic input rather than a complete MTP run. GEMM
+  autotune choices may vary between processes. Prioritize equivalent-boundary
+  timings for these large groups; do not infer kernel speed from counts alone.
+  Artifact `mtp-verification-dispatch/inventory.log`; ignored test
+  `cuda_real_mtp_verification_dispatch_inventory`, enabled with
+  `MATCHED_MTP_DISPATCH_TRACE=1`. No serving behavior changed.
+
   **27B verification-dispatch screen:** guarded CPU-embedding MTP, two fresh
   processes per leg in alternating order, three 128-token prompts, FP16
   state/activations and graphs off. Auto QTIP/GEMM, GEMM-only autotuning and
