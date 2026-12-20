@@ -65,8 +65,12 @@ for model, path in models.items():
     baseline_only = os.environ.get('MATCHED_BASELINE_ONLY') == '1'
     grid_ab = os.environ.get('MATCHED_FIXED_GRID_AB') == '1'
     long_k_ab = os.environ.get('MATCHED_LONG_K_AB') == '1'
-    if sum((pair_ab,embedding_ab,four_way,ptx_arch_ab,baseline_only,grid_ab,long_k_ab)) > 1: raise SystemExit('choose one A/B')
-    modes = (['baseline','import-s4','long-k-s4'] if long_k_ab else
+    long_pair_ab = os.environ.get('MATCHED_LONG_PAIR_AB') == '1'
+    long_pair_embed_ab = os.environ.get('MATCHED_LONG_PAIR_EMBED_AB') == '1'
+    if sum((pair_ab,embedding_ab,four_way,ptx_arch_ab,baseline_only,grid_ab,long_k_ab,long_pair_ab,long_pair_embed_ab)) > 1: raise SystemExit('choose one A/B')
+    modes = (['baseline','cpu-embed','long-pair-s4','long-pair-cpu-s4'] if long_pair_embed_ab else
+             ['baseline','import-s4','pair-s4','long-k-s4','long-pair-s4'] if long_pair_ab else
+             ['baseline','import-s4','long-k-s4'] if long_k_ab else
              ['baseline','grid-32','grid-36'] if grid_ab else
              ['baseline'] if baseline_only else
              ['ptx-sm80','ptx-sm120'] if ptx_arch_ab else
@@ -88,19 +92,19 @@ for model, path in models.items():
             env.pop('EXLLAMA_GEMM_5120X1024_GRID', None)
             if grid_ab and mode.startswith('grid-'):
                 env['EXLLAMA_GEMM_5120X1024_GRID'] = mode.split('-')[1]
-            if four_way or ptx_arch_ab or baseline_only or grid_ab or long_k_ab:
+            if four_way or ptx_arch_ab or baseline_only or grid_ab or long_k_ab or long_pair_ab or long_pair_embed_ab:
                 for key in ('EXLLAMA_PACKED_EXACT','EXLLAMA_PACKED_INT8','EXLLAMA_PACKED_F16',
                             'EXLLAMA_PACKED_DP4A','EXLLAMA_DISABLE_FUSED'):
                     env.pop(key,None)
-            if mode in ('cpu-embed','combined'):
+            if mode in ('cpu-embed','combined','long-pair-cpu-s4'):
                 env['EXLLAMA_GPU_EMBEDDING_CPU'] = '1'
             if mode not in ('baseline','cpu-embed','ptx-sm80','ptx-sm120','grid-32','grid-36'):
                 env['EXLLAMA_UPSTREAM_FP32_GEMV'] = '1'
                 env['EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT'] = ('4' if mode in ('pair','combined') else
                     '1' if mode == 'import' else mode.split('-s', 1)[1])
-                if mode.startswith('pair') or mode == 'combined':
+                if mode.startswith('pair') or mode in ('combined','long-pair-s4','long-pair-cpu-s4'):
                     env['EXLLAMA_UPSTREAM_PAIR_GEMV'] = '1'
-                if mode == 'long-k-s4':
+                if mode in ('long-k-s4','long-pair-s4','long-pair-cpu-s4'):
                     env['EXLLAMA_UPSTREAM_FP32_GEMV_LONG_K'] = '1'
             peak = [0]
             host_peak = {'working_set':0,'private':0}
@@ -113,7 +117,7 @@ for model, path in models.items():
                         peak[0] = max(peak[0], int(value.strip().splitlines()[0]))
                     except Exception:
                         pass
-                    if embedding_ab or four_way or ptx_arch_ab:
+                    if embedding_ab or four_way or ptx_arch_ab or long_pair_embed_ab:
                         info=host_memory(p)
                         if info:
                             for key in host_peak: host_peak[key]=max(host_peak[key],info[key])
@@ -142,9 +146,9 @@ for model, path in models.items():
                             raise RuntimeError('server not ready')
                         warm = chat('Name twelve animals in a comma-separated list.',16)
                         results = [chat(prompts[i],tokens) for _ in range(request_repeats) for i in prompt_indices]
-                        current_host = host_memory(p) if embedding_ab or four_way or ptx_arch_ab else None
+                        current_host = host_memory(p) if embedding_ab or four_way or ptx_arch_ab or long_pair_embed_ab else None
                         (out / (name+'.json')).write_text(json.dumps({'model':path, 'warm':warm, 'results':results,'peak_mib':peak[0],
-                            'host_sampled_peak':host_peak if embedding_ab or four_way or ptx_arch_ab else None,'host_after_requests':current_host}))
+                            'host_sampled_peak':host_peak if embedding_ab or four_way or ptx_arch_ab or long_pair_embed_ab else None,'host_after_requests':current_host}))
                     finally:
                         p.terminate()
                         p.wait(timeout=30)

@@ -1011,6 +1011,41 @@ known-good fallback until each replacement passes its gates.
   `long-k-serving-ab`, analyzers `tests/qwen35_long_k_serving_summary.py` and
   `tests/qwen35_long_k_all_summary.py`; measured server SHA-256
   `0a1d4c5a05e921b2b49ee8090acaf3391c25744f1f8a4f9bcbf7a9c19a32acf3`.
+
+  **Combined long-K, paired GEMV and CPU-embedding A/B:** on the same 27B,
+  two alternating fresh processes/leg, three 128-token single requests,
+  FP16 state/activations and graphs off, mean decode rates were default
+  20.51, split-4 import 21.08, paired 21.42, long-K 21.38, and both 21.75
+  tok/s. The combined result is +6.04% versus default and +3.20% versus the
+  split-4 import in this sample; it includes both the import and experimental
+  kernels. GPU whole-device peaks were 15367 MiB in every leg. One-time
+  dispatch logs confirmed both eligible kernels actually ran. Combined repeats
+  differed at prompt 2/token 29 and baseline-vs-combined also differed at
+  prompt 1/token 37; this is not full-logit or output parity.
+
+  A separate two-independent-lane A/B (two processes/leg, two 128-token
+  requests) measured mean aggregate import 21.07, paired 21.34, long-K 21.39
+  and combined 21.72 tok/s (+3.11% combined versus import). All two-request IDs
+  matched across paired runs and controls. Sampled whole-device peaks ranged
+  15495–15623 MiB and do not establish transient or allocator-owned costs.
+  These short-run samples do not establish batch/grouped-decode or MTP behavior.
+
+  A further four-way single-request CPU-embedding A/B gave default 20.49,
+  CPU-only 20.36, both kernels 21.63, and both kernels plus CPU embedding 21.67
+  tok/s; sampled GPU peaks were 15367, 12967, 15367 and 12967 MiB. The triple
+  configuration was +5.74% vs default while shifting the embedding table to
+  host RAM, but differed in IDs from the default and GPU-embedding kernel leg
+  on some prompts. With two independent lanes, mean aggregate default/CPU-only/
+  both kernels/triple rates were 20.45/20.41/21.66/21.67 tok/s; sampled peaks
+  were 15495–15623 / 13095–13127 / 15493–15623 / 13063–13095 MiB, and all
+  request IDs matched. Post-request host working sets were about 1286 MiB
+  without versus 3710–3711 MiB with CPU embeddings; Windows working set,
+  private bytes and GPU sampled usage are different measures. Host page
+  pressure/cold faults and longer workloads remain unmeasured. These are
+  experimental combinations, not default-promotion evidence. Artifacts
+  `long-pair-ab/{serving,concurrent,embedding,embedding-concurrent}`;
+  analyzer `tests/qwen35_long_pair_summary.py`; measured server SHA-256
+  `b90b27ea4e72c55b7152812bfb1422a0cd64c7970eaaf352e8fa5d681cc7f690`.
 - **Promotion decision:** require reproducible supported-shape numerical and
   state-isolation tests; characterized drift and repeatability across workloads;
   graph capture/recapture or an explicit acceptable fallback policy; and

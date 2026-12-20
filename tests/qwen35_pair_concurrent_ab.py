@@ -53,14 +53,18 @@ for model,path in models.items():
     embedding_ab=os.environ.get('MATCHED_EMBEDDING_AB')=='1'
     four_way=os.environ.get('MATCHED_FOUR_WAY')=='1'
     long_k_ab=os.environ.get('MATCHED_LONG_K_AB')=='1'
-    if sum((embedding_ab,four_way,long_k_ab)) > 1: raise SystemExit('choose one A/B')
+    long_pair_ab=os.environ.get('MATCHED_LONG_PAIR_AB')=='1'
+    long_pair_embed_ab=os.environ.get('MATCHED_LONG_PAIR_EMBED_AB')=='1'
+    if sum((embedding_ab,four_way,long_k_ab,long_pair_ab,long_pair_embed_ab)) > 1: raise SystemExit('choose one A/B')
     for rep in range(repeats):
-        initial=(('import','long-k') if long_k_ab else
+        initial=(('baseline','cpu-embed','long-pair','long-pair-cpu') if long_pair_embed_ab else
+                 ('import','pair','long-k','long-pair') if long_pair_ab else
+                 ('import','long-k') if long_k_ab else
                  ('baseline','cpu-embed','pair','combined') if four_way else
                  ('gpu-embed','cpu-embed') if embedding_ab else ('import','pair'))
         modes=initial if rep%2==0 else initial[::-1]
         for mode in modes:
-            name=f'{model}-{mode}-{rep}' if embedding_ab or four_way else f'{model}-{mode}-s4-{rep}'
+            name=f'{model}-{mode}-{rep}' if embedding_ab or four_way or long_pair_embed_ab else f'{model}-{mode}-s4-{rep}'
             env=dict(os.environ,EXLLAMA_CUDA_GRAPH='0',EXLLAMA_BATCHED_PREFILL='1',
                      EXLLAMA_PACKED_FP16_ACTIVATIONS='1',EXLLAMA_UPSTREAM_FP32_GEMV='1',
                      EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT='4')
@@ -68,13 +72,17 @@ for model,path in models.items():
             for key in ('EXLLAMA_UPSTREAM_PAIR_GEMV','EXLLAMA_UPSTREAM_FP32_GEMV_LONG_K','EXLLAMA_GPU_EMBEDDING_CPU','EXLLAMA_PACKED_EXACT','EXLLAMA_PACKED_INT8',
                         'EXLLAMA_PACKED_F16','EXLLAMA_PACKED_DP4A','EXLLAMA_DISABLE_FUSED'):
                 env.pop(key,None)
-            if embedding_ab or four_way:
+            if embedding_ab or four_way or long_pair_embed_ab:
                 if mode in ('baseline','gpu-embed','cpu-embed'):
                     env.pop('EXLLAMA_UPSTREAM_FP32_GEMV',None);env.pop('EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT',None)
-                if mode in ('cpu-embed','combined'):env['EXLLAMA_GPU_EMBEDDING_CPU']='1'
-                if mode in ('pair','combined'):env['EXLLAMA_UPSTREAM_PAIR_GEMV']='1'
+                if mode in ('cpu-embed','combined','long-pair-cpu'):env['EXLLAMA_GPU_EMBEDDING_CPU']='1'
+                if mode in ('pair','combined','long-pair','long-pair-cpu'):env['EXLLAMA_UPSTREAM_PAIR_GEMV']='1'
+                if mode in ('long-pair','long-pair-cpu'):env['EXLLAMA_UPSTREAM_FP32_GEMV_LONG_K']='1'
             elif mode=='pair': env['EXLLAMA_UPSTREAM_PAIR_GEMV']='1'
             elif mode=='long-k': env['EXLLAMA_UPSTREAM_FP32_GEMV_LONG_K']='1'
+            elif mode=='long-pair':
+                env['EXLLAMA_UPSTREAM_PAIR_GEMV']='1'
+                env['EXLLAMA_UPSTREAM_FP32_GEMV_LONG_K']='1'
             peak=[0]; stop=threading.Event()
             def monitor():
                 while not stop.is_set():

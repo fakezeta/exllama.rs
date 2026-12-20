@@ -840,6 +840,10 @@ impl GpuWeights {
             && !Self::int8_packed()
         {
             if let Some(pair) = self.try_paired_linears(gate_name, up_name, x)? {
+                static REPORTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                if REPORTED.set(()).is_ok() {
+                    eprintln!("[gpu] experimental paired gate/up GEMV dispatched ({gate_name}, {up_name})");
+                }
                 return Ok(pair);
             }
         }
