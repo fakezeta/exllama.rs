@@ -1241,6 +1241,24 @@ known-good fallback until each replacement passes its gates.
   `mtp-offset-fix-ab`, analyzer `tests/qwen35_mtp_rollback_ab_summary.py`.
   Original scratch binary and build log restored.
 
+  **Bicycle fixed-history comparison:** `cuda_real_mtp_fixed_history_compare`
+  reconstructed the MTP-off bicycle history through output token 32, then
+  compared eager versus four-row packed target forwards over the same forced
+  tokens 33–36 on 27B FP16 state/activations. Before that block, convolution
+  and recurrent values, ring positions and target KV matched exactly across
+  the two reconstructed paths; both drafts matched the forced suffix.
+  In the final diagnostic run, eager logits for candidate IDs 3566/20434
+  were 20.59375/20.578125, while packed logits were 20.56393/20.58695: the
+  host-logit top choice flipped in the same direction as serving at token 37.
+  Across all logits max absolute difference was 0.02982. Post-block GDN
+  states differed (largest element 0.078125 at the first linear layer; RMS
+  0.0003705 for that layer). This fixed-history diagnostic includes host
+  tensor reads and may perturb scheduling; it does not reproduce device
+  sampling, identify a faulty operation, or establish which state difference
+  caused the logit flip. Eager rounds the compact state per token while packed
+  verification rounds at the block boundary, among other numerical differences.
+  Artifact `mtp-fixed-history/result-final.json`. Preserve MTP parity gate.
+
   **Core CUDA-event split:** level 3 plus event profiling separates preparation
   (convolution, gates and convolution-state update) from per-row recurrence,
   output assembly and recurrent state/checkpoint handling. In two 27B

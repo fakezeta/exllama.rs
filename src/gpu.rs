@@ -8875,6 +8875,218 @@ mod tests {
         }
     }
 
+    /// Compare eager and packed target math from a common reconstructed history.
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    #[ignore = "requires 27B checkpoint, MATCHED_MTP_FIXED_HISTORY and MATCHED_MTP_FIXED_OUTPUT"]
+    fn cuda_real_mtp_fixed_history_compare() {
+        use crate::chat::{ChatFormat, Message};
+        let dir = std::env::var("EXLLAMA_TEST_PACKED_MTP_MODEL").expect("model path");
+        let fixture = std::env::var("MATCHED_MTP_FIXED_HISTORY").expect("serving JSON");
+        let output = std::env::var("MATCHED_MTP_FIXED_OUTPUT").expect("output path");
+        let data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixture).unwrap()).unwrap();
+        assert_eq!(data["mtp"], false, "expected MTP-off fixture");
+        let ids: Vec<u32> = data["results"][1]["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap() as u32)
+            .collect();
+        assert!(ids.len() >= 37);
+        assert_eq!(crate::compute::init("gpu", 4), crate::compute::Backend::Gpu);
+        let mut model = crate::model::load_with_kv(
+            &dir,
+            128,
+            4,
+            "packed",
+            crate::model::GpuWeightMode::Packed,
+            crate::kv_cache_quant::Mode::Fp16,
+            None,
+            false,
+            Some(3),
+            crate::vision::Mode::Off,
+            None,
+            true,
+        )
+        .unwrap();
+        let tokenizer =
+            crate::tokenizer::Tokenizer::load(&format!("{dir}/tokenizer.json")).unwrap();
+        let prompt = ChatFormat::Qwen35.render(
+            vec![Message {
+                role: "user".into(),
+                content: "Explain how a bicycle works, describing the roles of its components."
+                    .into(),
+                ..Default::default()
+            }],
+            None,
+            false,
+        );
+        let prompt = tokenizer.encode(&prompt).unwrap();
+        let r = (&mut *model.decoder as &mut dyn std::any::Any)
+            .downcast_mut::<crate::model::qwen35::Qwen35>()
+            .unwrap()
+            .cuda_runner_for_test();
+        assert_eq!(r.activation_dtype, DType::F16);
+        let mut results = Vec::new();
+        let mut eager_states = Vec::new();
+        let mut eager_logits = Vec::new();
+        let mut initial_states = Vec::new();
+        let mut initial_positions = Vec::new();
+        let mut initial_kv = Vec::new();
+        for packed in [false, true] {
+            r.reset().unwrap();
+            r.forward_chunk(&prompt, true).unwrap();
+            r.forward_loop(&ids[..33], true).unwrap();
+            let start = r.position();
+            let mut initial_state_max = 0.0f32;
+            let mut initial_kv_max = 0.0f32;
+            for (i, (conv, pos, state)) in r.state.linear.iter().enumerate() {
+                if packed {
+                    assert_eq!(
+                        *pos, initial_positions[i],
+                        "initial ring position layer {i}"
+                    );
+                } else {
+                    initial_positions.push(*pos);
+                }
+                let values: Vec<f32> = [conv, state]
+                    .into_iter()
+                    .flat_map(|t| {
+                        t.to_dtype(DType::F32)
+                            .unwrap()
+                            .flatten_all()
+                            .unwrap()
+                            .to_vec1::<f32>()
+                            .unwrap()
+                    })
+                    .collect();
+                if packed {
+                    initial_state_max = initial_state_max.max(
+                        values
+                            .iter()
+                            .zip(&initial_states[i])
+                            .map(|(a, b): (&f32, &f32)| (a - b).abs())
+                            .fold(0.0f32, f32::max),
+                    );
+                } else {
+                    initial_states.push(values);
+                }
+            }
+            for i in 0..r.state.full_layer_count() - r.mtp_layers {
+                let (k, v) = r.state.attention_kv(i, start).unwrap();
+                let values: Vec<f32> = [k, v]
+                    .into_iter()
+                    .flat_map(|t| {
+                        t.to_dtype(DType::F32)
+                            .unwrap()
+                            .flatten_all()
+                            .unwrap()
+                            .to_vec1::<f32>()
+                            .unwrap()
+                    })
+                    .collect();
+                if packed {
+                    initial_kv_max = initial_kv_max.max(
+                        values
+                            .iter()
+                            .zip(&initial_kv[i])
+                            .map(|(a, b): (&f32, &f32)| (a - b).abs())
+                            .fold(0.0f32, f32::max),
+                    );
+                } else {
+                    initial_kv.push(values);
+                }
+            }
+            let drafts = r
+                .draft_mtp(ids[33], 3, Instant::now() + Duration::from_secs(30))
+                .unwrap();
+            let logits = if packed {
+                r.score_mtp_block(ids[33..37].to_vec(), GpuRunner::verification_tile(), false)
+                    .unwrap();
+                r.verification
+                    .as_ref()
+                    .unwrap()
+                    .logits
+                    .get(3)
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap()
+            } else {
+                r.forward_loop(&ids[33..37], true).unwrap();
+                r.state
+                    .logits
+                    .as_ref()
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap()
+            };
+            let mut order: Vec<usize> = (0..logits.len()).collect();
+            order.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+            let top: Vec<_> = order[..5]
+                .iter()
+                .map(|&i| serde_json::json!({"id":i,"logit":logits[i]}))
+                .collect();
+            let mut layers = Vec::new();
+            if packed {
+                for (i, ((_, _, state), expected)) in
+                    r.state.linear.iter().zip(&eager_states).enumerate()
+                {
+                    let a = state
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .flatten_all()
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap();
+                    let b: &Vec<f32> = expected;
+                    let max = a
+                        .iter()
+                        .zip(b)
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0.0f32, f32::max);
+                    let rms = (a
+                        .iter()
+                        .zip(b)
+                        .map(|(x, y)| f64::from(x - y).powi(2))
+                        .sum::<f64>()
+                        / a.len() as f64)
+                        .sqrt();
+                    layers.push(serde_json::json!({"linear_layer":i,"max_abs":max,"rms":rms}));
+                }
+            } else {
+                for (_, _, state) in &r.state.linear {
+                    eager_states.push(
+                        state
+                            .to_dtype(DType::F32)
+                            .unwrap()
+                            .flatten_all()
+                            .unwrap()
+                            .to_vec1::<f32>()
+                            .unwrap(),
+                    );
+                }
+                eager_logits = logits.clone();
+            }
+            let logits_max = if packed {
+                logits
+                    .iter()
+                    .zip(&eager_logits)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max)
+            } else {
+                0.0
+            };
+            results.push(serde_json::json!({"mode":if packed {"packed"}else{"eager"},"start_position":start,"initial_linear_state_max_abs":initial_state_max,"initial_kv_max_abs":initial_kv_max,"drafts":drafts,"block":&ids[33..37],"top":top,"candidate_3566":logits[3566],"candidate_20434":logits[20434],"logits_max_abs":logits_max,"linear_state_differences":layers}));
+        }
+        std::fs::write(output, serde_json::to_vec_pretty(&serde_json::json!({"prompt_tokens":prompt.len(),"history":&ids[..37],"results":results})).unwrap()).unwrap();
+        eprintln!("MTP_FIXED_HISTORY_COMPLETE layers={}", eager_states.len());
+    }
+
     /// Localize the real 27B near-tie without conflating it with a different
     /// sampled prefix. Force the first rejection and the same replacement,
     /// then compare the states that predict the third output token.
