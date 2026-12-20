@@ -1261,6 +1261,16 @@ packed replay is not production-validated.
   and `baseline-repeatability-sm80/replay-history-p2-more`; driver
   `tests/qwen35_repeat_divergence_probes.ps1`; analyzer
   `tests/qwen35_compare_repeat_probes.py`. No serving default changed.
+  Replayed stage tracing (`baseline-repeatability-sm80/trace-p1-stage27` and
+  `trace-p1-full27`) reproduced the exact prompt-1 flip: stable run 1 selected
+  25721 and flipped run 0 selected 1902 with the serving logprob/top entries.
+  Layers 0–26 and the layer-27 input/normalized input/Q projection/Q-after-RoPE
+  were bit-identical; the first difference was in the layer-27 K and V projection
+  outputs, then propagated through attention, o_proj, and MLP. This localizes the
+  numerical separation to the K/V projection dispatch/launch, but does not yet
+  identify a faulty kernel or establish which output is more accurate. Per-repeat
+  Cargo logs and opt-in `-PackedExact`/`-GemvCfg` probe controls were added for
+  the next dispatch A/B; no serving default changed.
 
   An explicit multi-split experiment now supports `ksplit=1..16` (clamped to
   input chunks) with per-call zeroed workspace; this is **not** upstream's
