@@ -1151,6 +1151,24 @@ known-good fallback until each replacement passes its gates.
   Artifact `mtp-verify-combined-profile/serving`; same server hash as the
   preceding trace.
 
+  **Nested verification wall profile:** opt-in `EXLLAMA_MTP_PROFILE=1` plus
+  `EXLLAMA_MTP_PROFILE_DETAIL=1` synchronizes around each batched GDN,
+  full-attention and MLP section. Two fresh processes per leg, same three
+  128-token 27B CPU-embedding MTP requests, graphs off. All generated IDs and
+  acceptance counts matched paired unprofiled controls. For the high-acceptance
+  prompt, 26 verification blocks totaled 4.04–4.07 s: GDN sections
+  2.35–2.38 s, full attention 0.84–0.85 s and MLP 0.82 s. GDN and attention
+  sections include their projections; the MLP section includes its residual
+  and normalization. These nested spans overlap the parent and must not be
+  added to it. Synchronization reduces high-prompt throughput from
+  23.02–23.51 to 20.31–20.44 tok/s, and sampled GPU peaks rose from
+  13197–13229 to 13325–13357 MiB. This substantial overhead and launch gaps
+  mean the breakdown is not exclusive GPU-kernel timing or a direct speedup
+  estimate. It prioritizes further separation of GDN projection vs recurrence
+  and matched kernel-level tracing. Artifact `mtp-detail-profile`, server
+  SHA-256 `0ad1a2cdf183efe5c267c6b8620eb5e3a919dd865d9452081d6226b494e82af6`.
+  No serving default changed.
+
   **Four-row dispatch inventory:** a test-only trace directly invoked the
   automatic verification projection path once per packed text-layer weight
   on the 27B checkpoint, using zero FP16 inputs and four rows. In this one

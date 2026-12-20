@@ -164,7 +164,11 @@ uncaptured packed comparison. For an eager MTP control, set
 `EXLLAMA_MTP_PACKED_VERIFY=0` and use the same eager prompt prefill. Dense-F16
 batching remains a separate opt-in (`EXLLAMA_MTP_BATCHED_VERIFY=1`). Check
 `[mtp-memory]` for admission or eager fallback and `[mtp]` (with
-`EXLLAMA_DEBUG=1`) for target batch counts. Run one checkpoint with ample
+`EXLLAMA_DEBUG=1`) for target batch counts. For diagnostic phase totals, set
+`EXLLAMA_MTP_PROFILE=1`; add `EXLLAMA_MTP_PROFILE_DETAIL=1` for synchronized
+per-layer verification GDN, attention and MLP spans. The detailed spans are
+nested within `VerifyLayers`, include projections and can impose substantial
+overhead; compare against an unprofiled control. Run one checkpoint with ample
 VRAM and one that exhausts the local budget; an unknown budget must also
 defer. Confirm graph capture with `EXLLAMA_CUDA_GRAPH=0` so eager decoding
 is not confused with target verification graphs.

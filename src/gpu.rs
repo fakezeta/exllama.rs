@@ -1526,10 +1526,13 @@ enum MtpPhase {
     Rollback,
     EagerLayers,
     EagerLmHead,
+    VerifyGdn,
+    VerifyAttention,
+    VerifyMlp,
 }
 
 impl MtpPhase {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 13] = [
         Self::DraftLayers,
         Self::DraftLmHead,
         Self::DraftPick,
@@ -1540,6 +1543,9 @@ impl MtpPhase {
         Self::Rollback,
         Self::EagerLayers,
         Self::EagerLmHead,
+        Self::VerifyGdn,
+        Self::VerifyAttention,
+        Self::VerifyMlp,
     ];
 }
 
@@ -3486,9 +3492,17 @@ impl GpuRunner {
         let num_layers = self.weights.cfg.num_layers;
         // Verification (including graph capture) keeps the reference numerics.
         let prefer_flash = self.flash_prefill && checkpoints.is_none();
+        let profile_detail = checkpoints.is_some()
+            && self.mtp_profile.is_some()
+            && std::env::var("EXLLAMA_MTP_PROFILE_DETAIL").as_deref() == Ok("1");
         let mut full_idx = 0usize;
         for i in 0..num_layers {
             let is_full = self.weights.is_full(i);
+            let detail_start = if profile_detail {
+                self.mtp_profile_start()?
+            } else {
+                None
+            };
             let (attn, next_full) = if is_full {
                 (
                     self.forward_full_attn_batch(i, &x, full_idx, positions, tile, prefer_flash)?,
@@ -3508,6 +3522,21 @@ impl GpuRunner {
                 )
             };
             full_idx = next_full;
+            if profile_detail {
+                self.mtp_profile_end(
+                    if is_full {
+                        MtpPhase::VerifyAttention
+                    } else {
+                        MtpPhase::VerifyGdn
+                    },
+                    detail_start,
+                )?;
+            }
+            let detail_start = if profile_detail {
+                self.mtp_profile_start()?
+            } else {
+                None
+            };
             x = x.add(&attn).ce()?;
             // MLP over the whole chunk in one batched GEMM per projection.
             let w = &self.weights;
@@ -3522,6 +3551,9 @@ impl GpuRunner {
             let mlp =
                 w.linear_batch_with_tile(&format!("layers.{}.mlp.down_proj", i), &act, tile)?;
             x = x.add(&mlp).ce()?;
+            if profile_detail {
+                self.mtp_profile_end(MtpPhase::VerifyMlp, detail_start)?;
+            }
             #[cfg(all(test, feature = "gpu-cuda"))]
             trace_first_row(&mut self.layer_trace, "block output", &x)?;
         }
