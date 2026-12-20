@@ -9741,6 +9741,99 @@ mod tests {
         eprintln!("VERIFY_DISPATCH_COMPLETE projections={count}");
     }
 
+    /// Matched verification projection screen; output allocations are equal in all legs.
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    #[ignore = "requires EXLLAMA_TEST_PACKED_MTP_MODEL and MATCHED_VERIFY_SHAPE_OUTPUT; exclusive CUDA device"]
+    fn cuda_real_mtp_verification_shape_screen() {
+        use candle_core::cuda_backend::cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT;
+        let dir = std::env::var("EXLLAMA_TEST_PACKED_MTP_MODEL").expect("model path");
+        let output = std::env::var("MATCHED_VERIFY_SHAPE_OUTPUT").expect("output path");
+        assert_eq!(crate::compute::init("gpu", 4), crate::compute::Backend::Gpu);
+        let mut model = crate::model::load(
+            &dir,
+            128,
+            4,
+            "packed",
+            crate::model::GpuWeightMode::Packed,
+            None,
+            crate::vision::Mode::Off,
+        )
+        .unwrap();
+        let runner = (&mut *model.decoder as &mut dyn std::any::Any)
+            .downcast_mut::<crate::model::qwen35::Qwen35>()
+            .unwrap()
+            .cuda_runner_for_test();
+        let w = &runner.weights;
+        let Device::Cuda(device) = &w.device else {
+            panic!("CUDA model required")
+        };
+        let stream = device.cuda_stream();
+        let names = [
+            "layers.20.mlp.gate_proj",
+            "layers.20.mlp.up_proj",
+            "layers.10.mlp.down_proj",
+            "layers.0.linear_attn.in_proj_qkv",
+        ];
+        let choices = [("auto", 0), ("gemm4", 4), ("gemv", 6)];
+        let mut results = Vec::new();
+        for name in names {
+            let QuantWeight::Packed {
+                layout, codebook, ..
+            } = w.q(name).unwrap()
+            else {
+                panic!("packed weight required")
+            };
+            let values: Vec<f32> = (0..4 * layout.k)
+                .map(|i| (((i * 13 + (i / layout.k) * 7) % 31) as f32 - 15.0) / 32.0)
+                .collect();
+            let x = Tensor::from_vec(values, (4, layout.k), &w.device)
+                .unwrap()
+                .to_dtype(DType::F16)
+                .unwrap();
+            for (_, tile) in choices {
+                for _ in 0..4 {
+                    w.linear_batch_with_tile(name, &x, Some(tile)).unwrap();
+                }
+            }
+            stream.synchronize().unwrap();
+            let mut timings = vec![Vec::new(); choices.len()];
+            for rep in 0..5 {
+                for offset in 0..choices.len() {
+                    let index = (rep + offset) % choices.len();
+                    let start = stream.record_event(Some(CU_EVENT_DEFAULT)).unwrap();
+                    for _ in 0..16 {
+                        w.linear_batch_with_tile(name, &x, Some(choices[index].1))
+                            .unwrap();
+                    }
+                    let end = stream.record_event(Some(CU_EVENT_DEFAULT)).unwrap();
+                    timings[index].push(f64::from(start.elapsed_ms(&end).unwrap()) * 1000.0 / 16.0);
+                }
+            }
+            let mut outputs = Vec::new();
+            for (index, (label, tile)) in choices.into_iter().enumerate() {
+                let y = w
+                    .linear_batch_with_tile(name, &x, Some(tile))
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                outputs
+                    .push(serde_json::json!({"mode":label,"timings_us":timings[index],"output":y}));
+            }
+            results.push(serde_json::json!({"name":name,"k":layout.k,"n":layout.n,"words":layout.words_per_tile,"codebook":codebook.id(),"rows":4,"results":outputs}));
+        }
+        std::fs::write(
+            output,
+            serde_json::to_vec(&serde_json::json!({"results":results})).unwrap(),
+        )
+        .unwrap();
+        eprintln!("VERIFY_SHAPE_SCREEN_COMPLETE count=4");
+    }
+
     /// Same actual-weight, shape-weighted protocol as the upstream Python
     /// harness. CUDA events include work between launches, not checkpoint load.
     #[cfg(feature = "gpu-cuda")]

@@ -1974,6 +1974,22 @@ with shuffle and shared-memory extraction, and the 9B forced-prefix test
 matched exact state at all four acceptance lengths. INT8 and ROCm dispatch
 remain out of scope for this CUDA QTIP stage.
 
+**Four-row shape and forced-QTIP follow-up:** two real-27B, hot-weight,
+fixed-input process runs compared auto, fixed shape 4 and forced QTIP with
+same Rust output lifetimes. Forced QTIP event-span medians were 121–123 vs
+133–134 µs auto for layer-20 gate/up and 57–59 vs 80–81 µs for layer-0
+QKV; the layer-10 down projection was 134 vs 132–133 µs. FP32 output max
+error against auto was at most 0.000654. Dispatch logging ran on every call,
+so host submission/printing, allocator, and cache effects can contaminate
+these spans; they are not kernel-only timings. A separate guarded serving A/B
+(two fresh processes per leg, three 128-token prompts, CPU embeddings) measured
+21.40 tok/s auto vs 21.18 forced QTIP, sampled GPU peaks 13197–13229 vs
+13229 MiB, and one of six ID sequences differed (token 122). Acceptance
+counts matched. Per-kernel serving dispatch was not traced; the direct-shape
+result does not translate to a demonstrated serving win. Keep current auto
+policy. Artifacts `mtp-verification-shapes` and `mtp-qtip-forced-ab`; analyzer
+`tests/qwen35_mtp_verify_shape_summary.py`. No serving defaults changed.
+
 **Verification CUDA graphs, first slice:** `EXLLAMA_MTP_VERIFY_GRAPH=1`
 captures the stateless four-row tail (final RMSNorm, FP16 cast, packed LM
 head) after warming dispatch. One graph is retained per runner, with stable
