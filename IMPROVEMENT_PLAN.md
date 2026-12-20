@@ -82,16 +82,19 @@ for the historical checklist, see the [archive](docs/archive/todo.md).
 
 **Execution order:** The G5a compact correctness gate and the model-owned
 runtime boundary have landed; graphs remain opt-in. The matched upstream
-benchmark below now makes **upstream-aligned Qwen3.5 decode the next performance
-priority**, alongside the approved Qwen4 correctness pilot. The first FP32
-GEMV import is staged; its split experiments show model-dependent performance
-and 27B output variation. Keep it experimental and pursue **GEMV repeatability
-and launch attribution alongside attention/graph profiling**, rather than
-finishing the entire GEMV port before investigating other bottlenecks. Defer
-optimizing the current whole-forward graph until that attribution is available.
-G5b batch-scale work and G5c quantized-KV/MTP work remain open; the FP16
-paged-attention portion of G5c is an explicit candidate in the comparison. Do
-not treat this ordering as evidence that any one divergence caused the gap.
+benchmark below makes **closing the upstream-aligned Qwen3.5 decode and VRAM
+performance gap the next priority**, alongside the approved Qwen4 correctness
+pilot. Focus on matched-boundary projection/fusion, launch and allocation
+attribution, then benchmark justified changes with output parity and memory
+measurements. The first FP32 GEMV import stays experimental; its performance
+and parity limits remain promotion gates, not a reason to block unrelated
+performance work. A baseline near-tie was traced to autotuned GEMM grid
+selection, but no faulty kernel or link to the throughput gap was established.
+Treat that as a bounded reproducibility finding, not a normal-inference blocker;
+defer further fixed-grid promotion and broad determinism work unless needed for
+a specific benchmark or required parity gate. Retain the opt-in grid policy
+for now; its maintenance value can be decided separately. G5b batch scaling,
+G5c quantized-KV/MTP and graph correctness gates remain open.
 
 ### Upstream-aligned architecture and import roadmap
 
@@ -318,7 +321,7 @@ ring, graph capture granularity, or any single kernel is responsible. Work in
 small independently reversible imports and retain the current eager path as a
 known-good fallback until each replacement passes its gates.
 
-**Current execution tranche (updated after the split A/B):**
+**Current execution tranche (reprioritized after grid investigation):**
 
 - **No default promotion yet.** The opt-in 4-bpw/mul1 import with explicit
   splits showed short-run 27B gains at splits 4/8 but a 2B regression, plus
@@ -326,18 +329,17 @@ known-good fallback until each replacement passes its gates.
   single-lane measurements, not a universal shape policy or a default decision.
   Keep `EXLLAMA_UPSTREAM_FP32_GEMV=1` opt-in, its current graph fallback, and
   the existing eager kernel. Keep FP16 recurrent state as the GPU default.
-- **First establish repeatability and explain drift.** Repeat identical fixed
-  inputs and greedy requests across fresh processes and within a process for
-  baseline and splits 1/2/4/8, alternating order on both 2B and 27B. Compare
-  complete logits, maximum/RMS differences, top-token margins and IDs at the
-  first divergence; quantify baseline variation as well as import variation.
-  Stress counter initialization, stream-ordered workspace retirement, slot/
-  tensor independence and repeated concurrent requests with synthetic and real
-  CUDA fixtures; investigate whether split-4 variation is caused by the new
-  split kernel/workspace, pre-existing nondeterminism, sampling or a near tie.
-  Do not characterize a numerically different result as wrong without an
-  independent reference. Record any diagnostic instrumentation's effects.
-  **Progress:** on one real 27B layer-0 QKV input, baseline and split 4 each
+- **Bounded repeatability finding; do not block throughput work.** Baseline
+  autotuning can select different GEMM grids, changing rounding and a near-tied
+  token; controlled and isolated evidence is recorded below. This is not a
+  proven kernel bug, general accuracy failure, or explanation for the measured
+  performance gap. Keep this evidence when interpreting parity A/Bs; do not
+  attribute every token difference to an imported kernel or call it wrong
+  without an independent reference. Further exhaustive split/replay and
+  fixed-grid investigation is deferred unless a specific regression, safety
+  issue, benchmark interpretation, or promotion gate requires it. Workspace
+  ownership and stream-isolation checks remain mandatory before adopting a
+  new workspace or kernel. **Prior progress:** on one real 27B layer-0 QKV input, baseline and split 4 each
   produced bit-identical F16 and F32 outputs across 100 repeated launches in
   each of two fresh processes, with the outputs also matching across processes.
   A synthetic four-thread/four-stream split-4 fixture passed 64 independent
@@ -376,9 +378,8 @@ known-good fallback until each replacement passes its gates.
   the normal release server and build log. The normal scratch server was
   rebuilt from the restored checked-in PTX (SHA-256
   `5cdbcc65d4ce4c3faa200c9732441b11aba7d77ecf0eb1a09ac9c4044c721fa0`);
-  its CUDA smoke test remains pending while the basalt workload occupies the
-  device.
-- **Then test upstream-style shape selection and workspace reuse.** Profile
+  the original baseline executable was later restored and hash-verified.
+- **Performance priority: upstream-style shape selection and workspace reuse.** Profile
   the pinned upstream occupancy/shape and k-split selection on supported
   devices, including actual dispatch, shared memory, workspace lifetime and
   fallback. Prototype an opt-in guarded policy and safely owned reusable
@@ -961,12 +962,11 @@ known-good fallback until each replacement passes its gates.
      samples and peak VRAM, and distinguish full-logit host transfer from
      device sampling. The upstream BC-attn/GDN-off switch does not disable all
      graphs; label each ablation precisely and verify it actually dispatches.
-   - Diagnose the existing 27B argmax mismatch at teacher-forced position 6:
-     compare full logits and per-layer activations for upstream default,
-     upstream BC-attn/GDN-off and both Rust paths. Record top-logit margins,
-     max/RMS errors and the first diverging operation; also compare FP32 vs
-     FP16 recurrent storage. One differing argmax is not evidence that either
-     implementation is wrong. **Exit:** reproducible timings and memory
+   - Use the recorded position-6 and grid/near-tie evidence to interpret
+     teacher-forced full logits, margins and FP32/FP16 recurrent-storage A/Bs.
+     Investigate a new mismatch only to the extent needed to validate a change;
+     one differing argmax is not evidence that either implementation is wrong.
+     **Exit:** reproducible timings and memory
      attribution, trace-confirmed paths and a documented numerical divergence
      or a clearly bounded remaining uncertainty.
 
@@ -1290,9 +1290,9 @@ packed replay is not production-validated.
   accuracy winner. The isolated test has per-call host readback and is not a
   performance benchmark. Artifacts: host `baseline-repeatability-sm80/trace-p1-tune27`,
   `trace-p1-tune-grid{32,36}`, and `layer27-kv-isolated`; analyzer
-  `tests/qwen35_kv_grid_summary.py`. Deterministic-selection policy, matched
-  serving throughput/VRAM, broader parity and device coverage remain future
-  gates. No serving default changed.
+  `tests/qwen35_kv_grid_summary.py`. The narrow fixed-grid serving A/B is
+  recorded next; broad determinism, parity and device coverage are not
+  established. No serving default changed.
 
   **Fixed-grid opt-in serving A/B:** experimental
   `EXLLAMA_GEMM_5120X1024_GRID=32|36` pins only eager single-row
