@@ -8376,7 +8376,12 @@ mod tests {
                 .state
                 .linear
                 .iter()
-                .map(|(conv, pos, _)| (conv.to_vec2::<f32>().unwrap(), *pos))
+                .map(|(conv, pos, _)| {
+                    (
+                        conv.to_dtype(DType::F32).unwrap().to_vec2::<f32>().unwrap(),
+                        *pos,
+                    )
+                })
                 .collect();
             let deadline = Instant::now() + Duration::from_secs(30);
             // Compute the first draft KV row as normal; replace the sampled
@@ -8415,7 +8420,12 @@ mod tests {
                 .map(|layer| layer.oracle_state.clone().unwrap())
                 .collect();
             for ((conv, slot), layer) in conv_oracle.iter_mut().zip(&scored.linear) {
-                let seq = layer.conv_sequence.to_vec2::<f32>().unwrap();
+                let seq = layer
+                    .conv_sequence
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .to_vec2::<f32>()
+                    .unwrap();
                 // Independent ring simulation: append each accepted new row
                 // to the original physical ring, rather than taking a window.
                 for row in &seq[conv.len()..conv.len() + keep] {
@@ -8456,6 +8466,7 @@ mod tests {
                 keep_kv(r) == expected_kv,
                 "target KV changed at prefix {keep}"
             );
+            let mut max_state_error = 0.0f32;
             for (layer, (((conv, slot, state), expected), (expected_conv, expected_slot))) in r
                 .state
                 .linear
@@ -8466,14 +8477,35 @@ mod tests {
             {
                 assert_eq!(*slot, expected_slot, "layer {layer}, prefix {keep}");
                 assert_eq!(
-                    conv.to_vec2::<f32>().unwrap(),
+                    conv.to_dtype(DType::F32).unwrap().to_vec2::<f32>().unwrap(),
                     expected_conv,
                     "layer {layer}, prefix {keep}"
                 );
-                let flat = |x: &Tensor| x.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                let flat = |x: &Tensor| {
+                    x.to_dtype(DType::F32)
+                        .unwrap()
+                        .flatten_all()
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap()
+                };
+                let expected = expected.to_dtype(state.dtype()).unwrap();
+                let actual = flat(state);
+                let expected = flat(&expected);
+                let max_error = actual
+                    .iter()
+                    .zip(&expected)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                max_state_error = max_state_error.max(max_error);
                 assert!(
-                    flat(state) == flat(&expected),
-                    "recurrent state differs at layer {layer}, prefix {keep}"
+                    max_error
+                        <= if state.dtype() == DType::F16 {
+                            0.001
+                        } else {
+                            0.0
+                        },
+                    "recurrent state differs at layer {layer}, prefix {keep}: max={max_error}"
                 );
             }
             // Continue through the slots previously written by the rejected
@@ -8490,7 +8522,7 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|v| v.is_finite()));
-            eprintln!("[packed MTP parity] exact state after accepting {accepted}/3 proposals");
+            eprintln!("[packed MTP parity] state within storage tolerance after accepting {accepted}/3 proposals max_error={max_state_error:.9}");
         }
     }
 
@@ -8764,14 +8796,20 @@ mod tests {
             crate::compute::init("gpu", 4),
             crate::compute::Backend::Gpu
         ));
-        let mut model = crate::model::load(
+        let compact = std::env::var("MATCHED_MTP_COMPACT").as_deref() == Ok("1");
+        let mut model = crate::model::load_with_kv(
             &dir,
             128,
             4,
             "packed",
             crate::model::GpuWeightMode::Packed,
+            crate::kv_cache_quant::Mode::Fp16,
+            None,
+            false,
             Some(3),
             crate::vision::Mode::Off,
+            None,
+            compact,
         )
         .unwrap();
         let tokenizer =

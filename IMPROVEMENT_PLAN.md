@@ -1201,6 +1201,26 @@ known-good fallback until each replacement passes its gates.
   No event errors reported. Artifacts `mtp-gdn-events`, server SHA-256
   `a4f58e714d9ed668889d901da2c8e0d015dc3386540bddbb3947d5d11c013afd`.
 
+  **Compact rollback view-offset correction:** the scan feasibility probe found
+  a concrete one-row accepted-prefix defect in fused CUDA replay. Candle's
+  single-element stack can retain a contiguous key view with nonzero storage
+  offset; the adapter had passed the allocation base instead. It now passes
+  checked offset CUDA views for decay, key and delta. On synthetic four-row
+  inputs, pre-fix one-prefix scan-vs-replay max error was 0.010349; fixed was
+  0.0000305. All three explicitly offset operands are also regression tested.
+  A 27B FP16-state same-packed-forward forced-prefix control reproduced the
+  pre-fix error at layer 0/prefix 1 (max 11.6797); after the fix all tested
+  prefixes passed a 0.001 storage tolerance, max observed 0.0002442. This
+  establishes an actual rollback defect, not that it caused any particular
+  earlier serving divergence or resolves packed-vs-eager parity. The existing
+  FP32 test remains exact; the new compact oracle allows FP16 rounding
+  differences and tests fixed token history only. CUDA synthetic prefix test,
+  native serial suite (56 passed, 19 ignored), and Compute Sanitizer memcheck
+  passed; initial zero-test sanitizer attempt
+  and failed 2B model attempt (checkpoint lacks MTP weights) are retained.
+  Artifacts `gdn-prefix-feasibility`. Recheck serving MTP-off/on IDs after
+  rebuilding the server; do not promote MTP or the experimental scan yet.
+
   **Core CUDA-event split:** level 3 plus event profiling separates preparation
   (convolution, gates and convolution-state update) from per-row recurrence,
   output assembly and recurrent state/checkpoint handling. In two 27B

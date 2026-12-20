@@ -149,8 +149,12 @@ EXLLAMA_TEST_PACKED_MTP_MODEL=/path/to/packed-checkpoint \
 ```
 
 In PowerShell, set `$env:EXLLAMA_TEST_PACKED_MTP_MODEL` before running the
-second command. The real checkpoint needs MTP weights, a tokenizer, supported
-packed layouts, and enough VRAM for an extra test-only recurrence snapshot.
+second command. Set `MATCHED_MTP_COMPACT=1` for the FP16 recurrent-state
+path; without it the test uses FP32. The compact check compares against the
+retained FP32 prefix rounded to FP16 with an absolute tolerance of 0.001;
+the FP32 check remains exact. The real checkpoint needs MTP weights, a
+tokenizer, supported packed layouts, and enough VRAM for an extra test-only
+recurrence snapshot.
 The test uses eager prefill and forces a four-row block with zero, one, two,
 and three accepted proposals. It checks KV, DeltaNet, and the next-logits
 row against the same batch so an eager-vs-batched rounding difference cannot

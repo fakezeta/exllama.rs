@@ -237,20 +237,43 @@ pub(super) fn replay(
     if !supported_layout(dev, 1, nvh, 128, 128) || steps == 0 || nvh == 0 || nvh > 64 {
         candle_core::bail!("invalid compact GDN replay geometry");
     }
+    let (decay_offset, key_offset, delta_offset) = (
+        decays.layout().start_offset(),
+        keys.layout().start_offset(),
+        deltas.layout().start_offset(),
+    );
     let (decays, keys, deltas) = (
         storage(decays, dev, steps * nvh, "decays")?,
         storage(keys, dev, steps * nvh * 128, "keys")?,
         storage(deltas, dev, steps * nvh * 128, "deltas")?,
     );
+    let decay_data = slice::<f32>(&decays)?;
+    let key_data = slice::<f32>(&keys)?;
+    let delta_data = slice::<f32>(&deltas)?;
+    let decay_end = decay_offset
+        .checked_add(steps * nvh)
+        .ok_or_else(|| Error::Msg("replay decay offset overflow".into()))?;
+    let key_end = key_offset
+        .checked_add(steps * nvh * 128)
+        .ok_or_else(|| Error::Msg("replay key offset overflow".into()))?;
+    let delta_end = delta_offset
+        .checked_add(steps * nvh * 128)
+        .ok_or_else(|| Error::Msg("replay delta offset overflow".into()))?;
+    if decay_end > decay_data.len() || key_end > key_data.len() || delta_end > delta_data.len() {
+        candle_core::bail!("GDN replay input view exceeds storage");
+    }
+    let decay_view = decay_data.slice(decay_offset..decay_end);
+    let key_view = key_data.slice(key_offset..key_end);
+    let delta_view = delta_data.slice(delta_offset..delta_end);
     let f = dev.get_or_load_custom_func("exllama_gdn_half_replay", NAME, PTX)?;
     state.inplace_op1(&GraphWrite(
         |dst: &mut CudaStorage, _: &candle_core::Layout| {
             let state = dst.as_cuda_slice_mut::<f16>()?;
             let (nkh_arg, nvh_arg, steps_arg) = (1i32, nvh as i32, steps as i32);
             let mut args = f.builder();
-            args.arg(slice::<f32>(&*decays)?)
-                .arg(slice::<f32>(&*keys)?)
-                .arg(slice::<f32>(&*deltas)?)
+            args.arg(&decay_view)
+                .arg(&key_view)
+                .arg(&delta_view)
                 .arg(state)
                 .arg(&nkh_arg)
                 .arg(&nvh_arg)
@@ -718,6 +741,154 @@ fn cuda_replay_matches_candle_prefix_loop() {
     for (a, b) in read(&state).into_iter().zip(read(&reference)) {
         assert!((a - b).abs() <= 2e-4, "replay {a} != candle {b}");
     }
+}
+
+/// Probe whether the existing scan and portable rollback updates agree for
+/// every prefix; this does not produce updates inside the scan kernel.
+#[cfg(test)]
+#[test]
+fn cuda_gdn_scan_prefix_replay_feasibility() {
+    let dev = Device::new_cuda(0).expect("CUDA device required");
+    let (nkh, nvh, dim, rows) = (2, 4, 128, 4);
+    let width = (2 * nkh + nvh) * dim;
+    let make = |n: usize, mul: usize, modulus: usize, scale: f32| {
+        (0..n)
+            .map(|i| ((i * mul % modulus) as f32 - (modulus / 2) as f32) * scale)
+            .collect::<Vec<_>>()
+    };
+    let initial = Tensor::from_vec(
+        make(nvh * dim * dim, 23, 127, 0.0007),
+        (nvh, dim, dim),
+        &dev,
+    )
+    .unwrap()
+    .to_dtype(DType::F16)
+    .unwrap();
+    let qkv = Tensor::from_vec(make(rows * width, 17, 127, 0.004), (rows, width), &dev)
+        .unwrap()
+        .to_dtype(DType::BF16)
+        .unwrap();
+    let g = Tensor::from_vec(
+        (0..rows * nvh)
+            .map(|i| -0.02 - i as f32 * 0.013)
+            .collect::<Vec<_>>(),
+        (rows, nvh),
+        &dev,
+    )
+    .unwrap();
+    let beta = Tensor::from_vec(
+        (0..rows * nvh)
+            .map(|i| 0.17 + i as f32 * 0.031)
+            .collect::<Vec<_>>(),
+        (rows, nvh),
+        &dev,
+    )
+    .unwrap();
+    let mut portable = initial.to_dtype(DType::F32).unwrap();
+    let mut decays = Vec::new();
+    let mut keys = Vec::new();
+    let mut deltas = Vec::new();
+    let read = |t: &Tensor| {
+        t.to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+    };
+    let max_diff = |a: &Tensor, b: &Tensor| {
+        read(a)
+            .into_iter()
+            .zip(read(b))
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+    for i in 0..rows {
+        let row = qkv.get(i).unwrap().to_dtype(DType::F32).unwrap();
+        let q = row.narrow(0, 0, nkh * dim).unwrap();
+        let k = row.narrow(0, nkh * dim, nkh * dim).unwrap();
+        let v = row.narrow(0, 2 * nkh * dim, nvh * dim).unwrap();
+        let (next, out, update) = super::deltanet_step_with_update(
+            &portable,
+            &q,
+            &k,
+            &v,
+            &g.get(i).unwrap(),
+            &beta.get(i).unwrap(),
+            nkh,
+            nvh,
+            dim,
+            dim,
+        )
+        .unwrap();
+        portable = next;
+        decays.push(update.decay.reshape((nvh,)).unwrap());
+        keys.push(update.key_column.reshape((nvh, dim)).unwrap());
+        deltas.push(update.delta_row.reshape((nvh, dim)).unwrap());
+        let prefix = i + 1;
+        let (scanned, scan_out) = scan(
+            &initial,
+            &qkv.narrow(0, 0, prefix).unwrap(),
+            &g.narrow(0, 0, prefix).unwrap(),
+            &beta.narrow(0, 0, prefix).unwrap(),
+            nkh,
+            nvh,
+        )
+        .unwrap()
+        .expect("scan supported");
+        let replayed = initial.copy().unwrap();
+        let decay_stack = Tensor::stack(&decays, 0).unwrap();
+        let key_stack = Tensor::stack(&keys, 0).unwrap();
+        let delta_stack = Tensor::stack(&deltas, 0).unwrap();
+        eprintln!(
+            "GDN_PREFIX_OFFSETS prefix={prefix} decay={} key={} delta={}",
+            decay_stack.layout().start_offset(),
+            key_stack.layout().start_offset(),
+            delta_stack.layout().start_offset()
+        );
+        replay(&replayed, &decay_stack, &key_stack, &delta_stack, prefix).unwrap();
+        // Every operand may be a contiguous view into a larger allocation.
+        let offset_view = |value: &Tensor| {
+            let mut shape = value.dims().to_vec();
+            shape[0] = 1;
+            let padding = Tensor::zeros(shape, DType::F32, &dev).unwrap();
+            Tensor::cat(&[padding, value.clone()], 0)
+                .unwrap()
+                .narrow(0, 1, prefix)
+                .unwrap()
+        };
+        let offset_decays = offset_view(&decay_stack);
+        let offset_keys = offset_view(&key_stack);
+        let offset_deltas = offset_view(&delta_stack);
+        assert!(offset_decays.layout().start_offset() > 0);
+        assert!(offset_keys.layout().start_offset() > 0);
+        assert!(offset_deltas.layout().start_offset() > 0);
+        let offset_replay = initial.copy().unwrap();
+        replay(
+            &offset_replay,
+            &offset_decays,
+            &offset_keys,
+            &offset_deltas,
+            prefix,
+        )
+        .unwrap();
+        assert_eq!(
+            max_diff(&offset_replay, &replayed),
+            0.0,
+            "offset replay prefix {prefix}"
+        );
+        assert!(
+            max_diff(&replayed, &portable) < 0.0002,
+            "portable replay prefix {prefix}"
+        );
+        let state_err = max_diff(&scanned, &portable);
+        let replay_err = max_diff(&scanned, &replayed);
+        let output_err = max_diff(&scan_out.get(i).unwrap(), &out);
+        eprintln!("GDN_PREFIX prefix={prefix} scan_state_vs_portable={state_err:.9} scan_vs_portable_replay={replay_err:.9} output={output_err:.9}");
+        assert!(state_err.is_finite() && replay_err.is_finite() && output_err.is_finite());
+        assert!(state_err < 0.001 && replay_err < 0.001 && output_err < 0.001);
+    }
+    eprintln!("GDN_PREFIX_FEASIBILITY_COMPLETE prefixes={rows}");
 }
 
 #[cfg(test)]
