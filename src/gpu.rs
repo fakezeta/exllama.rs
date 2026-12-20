@@ -3559,18 +3559,45 @@ impl GpuRunner {
         idx: usize,
         rope: (usize, Option<&(Tensor, Tensor)>),
     ) -> Result<Tensor, String> {
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        let trace_full = layer
+            .strip_prefix("layers.")
+            .and_then(|s| s.parse::<usize>().ok())
+            == Some(self.trace_stage_layer);
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        if trace_full {
+            trace_first_row(&mut self.layer_trace, "selected full input", x)?;
+        }
         let w = &self.weights;
         let xn = w.rms_norm_with(x, &w.norm1(&format!("{}.input_layernorm.weight", layer))?)?;
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        if trace_full {
+            trace_first_row(&mut self.layer_trace, "selected full normalized input", &xn)?;
+        }
         #[cfg(all(test, feature = "gpu-cuda"))]
         let event = self.decode_event_start_for_test()?;
         let qp = w.linear(&format!("{}.self_attn.q_proj", layer), &xn)?;
         let kp = w.linear(&format!("{}.self_attn.k_proj", layer), &xn)?;
         let vp = w.linear(&format!("{}.self_attn.v_proj", layer), &xn)?;
         #[cfg(all(test, feature = "gpu-cuda"))]
+        if trace_full {
+            trace_first_row(&mut self.layer_trace, "selected full q projection", &qp)?;
+            trace_first_row(&mut self.layer_trace, "selected full k projection", &kp)?;
+            trace_first_row(&mut self.layer_trace, "selected full v projection", &vp)?;
+        }
+        #[cfg(all(test, feature = "gpu-cuda"))]
         self.decode_event_end_for_test(6, event)?;
         #[cfg(all(test, feature = "gpu-cuda"))]
         let event = self.decode_event_start_for_test()?;
         let attn = self.full_attention_row(layer, idx, [&qp, &kp, &vp], rope)?;
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        if trace_full {
+            trace_first_row(
+                &mut self.layer_trace,
+                "selected full attention pre-o",
+                &attn,
+            )?;
+        }
         #[cfg(all(test, feature = "gpu-cuda"))]
         self.decode_event_end_for_test(7, event)?;
         #[cfg(all(test, feature = "gpu-cuda"))]
@@ -3578,6 +3605,10 @@ impl GpuRunner {
         let y = self
             .weights
             .linear(&format!("{}.self_attn.o_proj", layer), &attn)?;
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        if trace_full {
+            trace_first_row(&mut self.layer_trace, "selected full o output", &y)?;
+        }
         #[cfg(all(test, feature = "gpu-cuda"))]
         self.decode_event_end_for_test(8, event)?;
         if y.dim(0).ce()? != self.weights.cfg.hidden_size {
@@ -3636,6 +3667,15 @@ impl GpuRunner {
             .ce()?;
         let q = self.full_attention_rope(&qn, nh, rope)?;
         let k = self.full_attention_key(layer, kp, rope)?;
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        if layer
+            .strip_prefix("layers.")
+            .and_then(|s| s.parse::<usize>().ok())
+            == Some(self.trace_stage_layer)
+        {
+            trace_first_row(&mut self.layer_trace, "selected full q after rope", &q)?;
+            trace_first_row(&mut self.layer_trace, "selected full k after rope", &k)?;
+        }
         self.write_full_attention_kv(idx, &k, vp)?;
         let len = self.state.position + 1;
         let (kc, vc) = self.state.attention_kv(idx, len)?;
