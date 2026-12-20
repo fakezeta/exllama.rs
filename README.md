@@ -413,6 +413,7 @@ This setting does not change decode batching or MTP draft length.
 | `EXLLAMA_PACKED_INT8=1`* | Opt into the vendored INT8 activation kernels for supported MUL1 projections. Slower than the default on the measured 27B. |
 | `EXLLAMA_PACKED_INT8_SQ=0` | With vendored INT8 enabled, skip its default per-slice-scale (`sq`) kernel and use the cooperative variant where supported. |
 | `EXLLAMA_PACKED_GEMV_CFG=0` or `=1` | Force narrow or wide vendored packed GEMV geometry. Unset to select geometry by shape. |
+| `EXLLAMA_GEMM_5120X1024_GRID=32` or `=36` | Experimental fixed shape-2 grid for eager single-row 5120×1024, 5-bpw MUL1 CUDA GEMMs with FP16 output. Requires at least that many SMs and a successful cooperative launch. Disables decode and MTP verification graphs. Does not guarantee whole-model determinism; unset for default autotuning. |
 | `EXLLAMA_PACKED_F16=1`* | Experiment with FP16 output from the vendored packed GEMM. Separate from FP16 activations; slightly slower in the measured FP32-forward A/B. |
 | `EXLLAMA_DISABLE_FUSED=1`* | Skip the custom ops controlled by the fused-kernel gate for diagnostics. Not all fallback paths are available on every device. |
 | `EXLLAMA_DEBUG=1`* | Log logit statistics and top token candidates for the first five host-sampled decode steps. |

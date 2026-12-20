@@ -6275,6 +6275,32 @@ struct GemmTuneKey {
     sms: usize,
 }
 
+/// Parse the narrowly scoped, experimental fixed-grid policy.
+#[cfg(any(test, feature = "gpu-cuda"))]
+fn parse_fixed_kv_gemm_grid(value: Option<&str>, sms: usize) -> Result<Option<usize>, String> {
+    let grid = match value {
+        None => return Ok(None),
+        Some("32") => 32,
+        Some("36") => 36,
+        Some(_) => return Err("EXLLAMA_GEMM_5120X1024_GRID must be 32 or 36".into()),
+    };
+    if grid > sms {
+        return Err(format!(
+            "fixed GEMM grid {grid} exceeds device SM count {sms}"
+        ));
+    }
+    Ok(Some(grid))
+}
+
+#[test]
+fn fixed_kv_gemm_grid_policy_validation() {
+    assert_eq!(parse_fixed_kv_gemm_grid(None, 36).unwrap(), None);
+    assert_eq!(parse_fixed_kv_gemm_grid(Some("32"), 36).unwrap(), Some(32));
+    assert_eq!(parse_fixed_kv_gemm_grid(Some("36"), 36).unwrap(), Some(36));
+    assert!(parse_fixed_kv_gemm_grid(Some("36"), 32).is_err());
+    assert!(parse_fixed_kv_gemm_grid(Some("0"), 36).is_err());
+}
+
 /// True when an upstream GEMM instance exists for this layout.
 pub(crate) fn exllama_gemm_supported(layout: PackedLayout, cb: usize) -> bool {
     cb == 2
@@ -6779,6 +6805,20 @@ impl CustomOp2 for FusedExllamaGemm {
                 let (_, tk, tn, _, _, _) = GEMM_SHAPES[s - 1];
                 (s, ((k / tk) * (n / tn)).min(sms).max(1))
             });
+            let chosen = if k == 5120 && n == 1024 && bits == 5 && !half && self.f16_out {
+                let requested = std::env::var("EXLLAMA_GEMM_5120X1024_GRID").ok();
+                match parse_fixed_kv_gemm_grid(requested.as_deref(), sms)
+                    .map_err(candle_core::Error::Msg)?
+                {
+                    Some(grid) => {
+                        eprintln!("[gpu] experimental fixed GEMM 5120x1024 5-bpw FP16 output: shape=2 grid={grid}");
+                        (2, grid)
+                    }
+                    None => chosen,
+                }
+            } else {
+                chosen
+            };
             #[cfg(test)]
             let chosen = if k == 5120 && n == 1024 && bits == 5 && !half && self.f16_out {
                 match std::env::var("MATCHED_PROBE_GEMM_GRID").as_deref() {

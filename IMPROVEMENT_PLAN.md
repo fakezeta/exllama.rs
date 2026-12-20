@@ -1294,6 +1294,36 @@ packed replay is not production-validated.
   serving throughput/VRAM, broader parity and device coverage remain future
   gates. No serving default changed.
 
+  **Fixed-grid opt-in serving A/B:** experimental
+  `EXLLAMA_GEMM_5120X1024_GRID=32|36` pins only eager single-row
+  5120x1024 5-bpw MUL1 FP16-output GEMMs to shape 2; default remains autotuned.
+  The policy rejects grids larger than the device SM count and launch failures
+  propagate; it conservatively disables decode/MTP verification graphs.
+  On the RTX 5060 Ti, two fresh replay processes per grid produced exactly
+  matching full logits within each grid at prompt 1/token 70 and prompt 2/token
+  29, and the two grids reproduced the respective prior different decisions.
+  Alternating matched HTTP serving (two fresh processes per leg, three prompts,
+  96 greedy tokens, one warmup, FP16 activations/state, graphs off) gave means:
+
+  | model | default | grid 32 | grid 36 | sampled GPU peak MiB |
+  |---|---:|---:|---:|---:|
+  | 2B tok/s | 41.15 | 41.36 | 41.81 | 2245 all |
+  | 27B tok/s | 20.45 | 20.44 | 20.49 | 15367 all |
+
+  The fixed policy did not dispatch on 2B, so those rate differences are noise,
+  not benefits. On 27B each fixed grid's two serving runs had matching IDs and
+  logprob entries on all three prompts; default repeats differed at prompt 1
+  token 37 and all three logprob sequences. Grid 32 differed from default run 0
+  at prompt 1 token 70 and prompt 2 token 29; grid 36 matched that run. Sampled
+  whole-GPU peaks and two-process repeatability do not establish transient VRAM,
+  general determinism, long-context parity, or a meaningful throughput difference.
+  Each policy can choose a different near-tie result; neither is proven more
+  accurate. Artifacts `fixed-grid-policy/replay-grid{32,36}` and
+  `fixed-grid-policy/serving`, analyzer `tests/qwen35_grid_policy_summary.py`;
+  measured server SHA-256 `E72AB835FDB26D31186C4E7916A86B147E8EC85A61EFEA0B53967DA3D320058D`.
+  The benchmark used graphs disabled; subsequent conservative graph guards do
+  not alter that path. No default promotion is justified.
+
   An explicit multi-split experiment now supports `ksplit=1..16` (clamped to
   input chunks) with per-call zeroed workspace; this is **not** upstream's
   occupancy-based automatic policy. Synthetic CUDA checked splits 1, 2, 3, 7

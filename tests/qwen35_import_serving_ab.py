@@ -63,8 +63,10 @@ for model, path in models.items():
     four_way = os.environ.get('MATCHED_FOUR_WAY') == '1'
     ptx_arch_ab = os.environ.get('MATCHED_PTX_ARCH_AB') == '1'
     baseline_only = os.environ.get('MATCHED_BASELINE_ONLY') == '1'
-    if sum((pair_ab,embedding_ab,four_way,ptx_arch_ab,baseline_only)) > 1: raise SystemExit('choose one A/B')
-    modes = (['baseline'] if baseline_only else
+    grid_ab = os.environ.get('MATCHED_FIXED_GRID_AB') == '1'
+    if sum((pair_ab,embedding_ab,four_way,ptx_arch_ab,baseline_only,grid_ab)) > 1: raise SystemExit('choose one A/B')
+    modes = (['baseline','grid-32','grid-36'] if grid_ab else
+             ['baseline'] if baseline_only else
              ['ptx-sm80','ptx-sm120'] if ptx_arch_ab else
              ['baseline','cpu-embed','pair','combined'] if four_way else
              ['baseline','cpu-embed'] if embedding_ab else
@@ -80,13 +82,16 @@ for model, path in models.items():
             env.pop('EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT', None)
             env.pop('EXLLAMA_UPSTREAM_PAIR_GEMV', None)
             env.pop('EXLLAMA_GPU_EMBEDDING_CPU', None)
-            if four_way or ptx_arch_ab or baseline_only:
+            env.pop('EXLLAMA_GEMM_5120X1024_GRID', None)
+            if grid_ab and mode.startswith('grid-'):
+                env['EXLLAMA_GEMM_5120X1024_GRID'] = mode.split('-')[1]
+            if four_way or ptx_arch_ab or baseline_only or grid_ab:
                 for key in ('EXLLAMA_PACKED_EXACT','EXLLAMA_PACKED_INT8','EXLLAMA_PACKED_F16',
                             'EXLLAMA_PACKED_DP4A','EXLLAMA_DISABLE_FUSED'):
                     env.pop(key,None)
             if mode in ('cpu-embed','combined'):
                 env['EXLLAMA_GPU_EMBEDDING_CPU'] = '1'
-            if mode not in ('baseline','cpu-embed','ptx-sm80','ptx-sm120'):
+            if mode not in ('baseline','cpu-embed','ptx-sm80','ptx-sm120','grid-32','grid-36'):
                 env['EXLLAMA_UPSTREAM_FP32_GEMV'] = '1'
                 env['EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT'] = ('4' if mode in ('pair','combined') else
                     '1' if mode == 'import' else mode.split('-s', 1)[1])

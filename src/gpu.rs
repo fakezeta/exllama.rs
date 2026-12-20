@@ -2001,6 +2001,7 @@ impl GpuRunner {
         let _graph_eligible = !quantized
             && weights.host_embedding.is_none()
             && !GpuWeights::upstream_fp32_gemv_enabled()
+            && std::env::var_os("EXLLAMA_GEMM_5120X1024_GRID").is_none()
             && !state.is_paged()
             && (!weights.cfg.recurrent_fp16
                 || (_graph_decode
@@ -2013,7 +2014,7 @@ impl GpuRunner {
                     )));
         #[cfg(feature = "gpu-cuda")]
         if _graph_decode && !_graph_eligible {
-            eprintln!("[gpu] CUDA graph replay unavailable for this KV/recurrent layout, CPU embedding, or experimental GEMV; using eager decode");
+            eprintln!("[gpu] CUDA graph replay unavailable for this KV/recurrent layout, CPU embedding, or experimental GEMV/GEMM policy; using eager decode");
         }
         let runner = Self {
             weights,
@@ -2691,6 +2692,7 @@ impl GpuRunner {
             && self.mtp_profile.is_none()
             && crate::fused::mtp_verify_graph_enabled()
             && self.weights.host_embedding.is_none()
+            && std::env::var_os("EXLLAMA_GEMM_5120X1024_GRID").is_none()
         {
             self.score_verify_tail_graphed(&x, tile)
         } else {
@@ -5301,6 +5303,7 @@ impl GpuRunner {
         let extent = cfg.context_size.min(256);
         if cfg.recurrent_fp16
             || self.weights.host_embedding.is_some()
+            || std::env::var_os("EXLLAMA_GEMM_5120X1024_GRID").is_some()
             || self.state.is_paged()
             || self.kv_cache_mode != KvCacheMode::Fp16
             || crate::fused::mtp_target_graph_mode() == 0

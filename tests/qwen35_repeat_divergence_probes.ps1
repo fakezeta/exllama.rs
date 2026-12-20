@@ -11,7 +11,8 @@ param(
     [switch]$LogGemmTune,
     [int]$StageLayer = 0,
     [int]$GemvCfg = -1,
-    [int]$ProbeGemmGrid = 0
+    [int]$ProbeGemmGrid = 0,
+    [int]$FixedGemmGrid = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -46,9 +47,14 @@ try {
     $env:MATCHED_PROBE_REPLAY = if ($ReplayHistory) { '1' } else { '0' }
     $env:MATCHED_PROBE_TRACE = if ($Trace) { '1' } else { '0' }
     if ($LogGemmTune) { $env:MATCHED_PROBE_GEMM_TUNE_LOG = '1' }
+    if ($ProbeGemmGrid -ne 0 -and $FixedGemmGrid -ne 0) { throw 'Choose one grid override' }
     if ($ProbeGemmGrid -ne 0) {
         if ($ProbeGemmGrid -ne 32 -and $ProbeGemmGrid -ne 36) { throw 'ProbeGemmGrid must be 32 or 36' }
         $env:MATCHED_PROBE_GEMM_GRID = [string]$ProbeGemmGrid
+    }
+    if ($FixedGemmGrid -ne 0) {
+        if ($FixedGemmGrid -ne 32 -and $FixedGemmGrid -ne 36) { throw 'FixedGemmGrid must be 32 or 36' }
+        $env:EXLLAMA_GEMM_5120X1024_GRID = [string]$FixedGemmGrid
     }
     $env:MATCHED_STAGE_LAYER = [string]$StageLayer
     $env:MATCHED_SERVING_JSON = Join-Path $Artifacts 'probe-input.json'
