@@ -5509,6 +5509,98 @@ fn cuda_upstream_fp32_gemv4_pair_concurrent_streams() {
     }
 }
 
+/// Long-K rehearsal must keep workspaces separate across queued CUDA streams.
+#[cfg(all(test, feature = "gpu-cuda"))]
+#[test]
+fn cuda_upstream_fp32_gemv4_long_k_concurrent_streams() {
+    use std::sync::{Arc, Barrier};
+    let layout = PackedLayout {
+        k: 17408,
+        n: 128,
+        tiles_k: 1088,
+        tiles_n: 8,
+        words_per_tile: 64,
+        k_bits_int: 4,
+        k_half: false,
+    };
+    let mut seed = 0xbaf1_7482_a010_9191u64;
+    let words: Vec<u32> = (0..layout.tiles_k * layout.tiles_n * layout.words_per_tile / 2)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u32
+        })
+        .collect();
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for lane in 0..4usize {
+        let words = words.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let dev = candle_core::Device::new_cuda(0).expect("CUDA device required");
+            let x: Vec<f32> = (0..layout.k)
+                .map(|i| (((i * 7 + lane * 11) % 31) as f32 - 15.0) / 32.0)
+                .collect();
+            let x = Tensor::from_vec(x, layout.k, &dev)
+                .unwrap()
+                .to_dtype(if lane % 2 == 0 {
+                    DType::F16
+                } else {
+                    DType::F32
+                })
+                .unwrap();
+            let alternate = x.neg().unwrap();
+            let wt = Tensor::from_slice(&words, words.len(), &dev).unwrap();
+            let sf = Tensor::ones(layout.k, DType::F16, &dev).unwrap();
+            let vf = Tensor::ones(layout.n, DType::F16, &dev).unwrap();
+            let splits = [3, 4, 8, 16];
+            let run = |input: &Tensor, split| {
+                crate::gpu::upstream_fp32_gemv::try_gemv_split_long_k_for_test(
+                    &wt, input, &sf, &vf, layout, 2, split,
+                )
+                .unwrap()
+                .unwrap()
+            };
+            let values = |value: Tensor| {
+                value
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap()
+            };
+            let expected: Vec<_> = splits
+                .into_iter()
+                .map(|split| [values(run(&x, split)), values(run(&alternate, split))])
+                .collect();
+            barrier.wait();
+            let mut pending = Vec::new();
+            for i in 0..64 {
+                let which = (i / splits.len()) % 2;
+                pending.push((
+                    i % splits.len(),
+                    which,
+                    run(
+                        if which == 0 { &x } else { &alternate },
+                        splits[i % splits.len()],
+                    ),
+                ));
+            }
+            for (index, which, output) in pending {
+                assert_eq!(
+                    values(output),
+                    expected[index][which],
+                    "lane={lane} split={} input={which}",
+                    splits[index]
+                );
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("CUDA lane failed");
+    }
+}
+
 /// Independent CUDA streams must never share split counters or partials.
 #[cfg(all(test, feature = "gpu-cuda"))]
 #[test]

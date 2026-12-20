@@ -967,9 +967,50 @@ known-good fallback until each replacement passes its gates.
   `3af770b79856ba1bb17771d8abc9368a6b37e773eb994aeab1a3cdca1a17bedc`
   and upstream fixture SHA-256
   `e536634f34fb8f250f86e2f57207a5db07c86dc702d50f15345916b6d353c6a3`.
-  Do not enable long K in serving
-  without additional shape, concurrency, lifetime, upstream parity, matched
-  serving throughput/output and VRAM gates; no production dispatch changed.
+  At this stage no production dispatch changed.
+
+  **Narrow long-K serving experiment:** `EXLLAMA_UPSTREAM_FP32_GEMV_LONG_K=1`
+  now additionally opts in only the 17408→5120 4-bpw MUL1 geometry, and only
+  when the selected split fits the 64-chunk limit (3 or more for this shape).
+  It also requires `EXLLAMA_UPSTREAM_FP32_GEMV=1`; normal defaults, other
+  geometries and unsupported splits retain existing dispatch. Graph restrictions
+  from the original import remain. Four independent CUDA streams queued 64
+  launches each across splits 3/4/8/16 and alternating inputs; all matched
+  isolated references. The concurrent synthetic memcheck reported 0 errors;
+  split 1/2 real-shape opt-in probes verified fallback, and split 4 matched
+  the test-only rehearsal. The serial native CUDA suite passed 55 / 17 ignored.
+
+  All 37 eligible real 27B down projections were compared on the same fixed
+  FP16 input against pinned upstream FP32 GEMV: 189,440 values, maximum
+  absolute error 0.0004883 and combined RMS 0.00000894. The upstream FP32
+  kernel dispatch was profiler-confirmed on the first projection; this is
+  operation parity for one input, not full-model accuracy.
+
+  Alternating matched HTTP A/B (two fresh processes per leg, three prompts,
+  96 greedy tokens, one warmup, FP16 state/activations, graphs off) measured:
+
+  | model | default tok/s | imported split-4 | imported split-4 + long K | sampled peak MiB |
+  |---|---:|---:|---:|---:|
+  | 2B | 42.19 | 41.95 | 40.95 | 2245 all |
+  | 27B | 20.46 | 21.12 | 21.47 | 15367 all |
+
+  Long K actually dispatched on 27B but not 2B; the 2B rate spread is noise,
+  not evidence of a candidate effect. The 27B long-K mean was 1.65% above
+  the existing imported split-4 mean in this small sample. Five of six long-K
+  output ID sequences matched the corresponding import leg; one differed at
+  prompt 2/token 29, and the long-K repeats themselves differed there. This is
+  not full-logit parity or proof of a fault. A separate two-independent-lane
+  27B test (two fresh processes/leg, two 128-token requests each) gave aggregate
+  21.09–21.13 tok/s imported vs 21.40–21.41 long K (+1.41% mean), with all
+  request IDs matching their controls. Sampled whole-GPU peaks were
+  15527–15559 MiB imported vs 15527–15623 MiB long K; retained whole-device
+  samples overlap and do not establish allocator-owned or transient costs.
+  These short tests do not establish long-context, grouped batch, MTP,
+  multimodal, error-recovery, other-device, or general repeatability coverage.
+  Keep both imports experimental and defaults unchanged. Artifacts
+  `long-k-serving-ab`, analyzers `tests/qwen35_long_k_serving_summary.py` and
+  `tests/qwen35_long_k_all_summary.py`; measured server SHA-256
+  `0a1d4c5a05e921b2b49ee8090acaf3391c25744f1f8a4f9bcbf7a9c19a32acf3`.
 - **Promotion decision:** require reproducible supported-shape numerical and
   state-isolation tests; characterized drift and repeatability across workloads;
   graph capture/recapture or an explicit acceptable fallback policy; and

@@ -145,7 +145,12 @@ per 128 output columns per split, with FP16 input and
 FP16 or FP32 output; no Python, PyTorch or nvcc is needed at build or runtime.
 The Candle adapter is `src/gpu/upstream_fp32_gemv.rs`. It rejects unsupported
 layouts, devices, shapes and storage offsets before launch, falling back to the
-existing implementation. The checked-in PTX uses PTX ISA 9.0, so these
+existing implementation. An additional presence-based experimental flag,
+`EXLLAMA_UPSTREAM_FP32_GEMV_LONG_K=1`, admits only 17408×5120 4-bpw MUL1
+projections when the chosen split keeps each slice at 64 or fewer 128-element
+chunks (split 3 or higher for that shape). Without both opt-ins, or with an
+unsupported split, the original 8192-element input limit and fallback remain.
+This does not change grouped, batched, graph, or pair dispatch. The checked-in PTX uses PTX ISA 9.0, so these
 experimental imports require an NVIDIA driver capable of JIT-compiling that
 version; a CUDA 12 runtime alone does not provide that driver support. A
 module-load failure is returned as an error, not treated as a layout fallback. `EXLLAMA_UPSTREAM_FP32_GEMV=1` opts in; it disables

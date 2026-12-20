@@ -18,7 +18,30 @@ pub(crate) fn try_gemv(
     codebook: usize,
 ) -> Result<Option<Tensor>> {
     let requested = requested_split()?;
-    try_gemv_split(trellis, input, suh, svh, layout, codebook, requested)
+    // Narrow opt-in rehearsal for the 27B MLP down-projection geometry.
+    // Other wide-K shapes and unsafe per-slice shared-memory sizes keep the
+    // original fallback; split 1/2 for this geometry are also ineligible.
+    static LONG_K: crate::fused::EnvBool =
+        crate::fused::EnvBool::new("EXLLAMA_UPSTREAM_FP32_GEMV_LONG_K");
+    let allow_long_k = LONG_K.is_set() && layout.k == 17408 && layout.n == 5120;
+    let result = try_gemv_split_inner(
+        trellis,
+        input,
+        suh,
+        svh,
+        layout,
+        codebook,
+        requested,
+        None,
+        allow_long_k,
+    )?;
+    if allow_long_k && result.is_some() {
+        static REPORTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if REPORTED.set(()).is_ok() {
+            eprintln!("[gpu] experimental long-K FP32 GEMV 17408x5120 enabled (split={requested})");
+        }
+    }
+    Ok(result)
 }
 
 pub(crate) fn requested_split() -> Result<usize> {
@@ -41,6 +64,7 @@ pub(crate) fn requested_split() -> Result<usize> {
     Ok(requested)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_gemv_split(
     trellis: &Tensor,

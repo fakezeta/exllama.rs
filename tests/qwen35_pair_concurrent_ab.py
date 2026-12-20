@@ -52,9 +52,11 @@ for model,path in models.items():
     if model not in selected: continue
     embedding_ab=os.environ.get('MATCHED_EMBEDDING_AB')=='1'
     four_way=os.environ.get('MATCHED_FOUR_WAY')=='1'
-    if embedding_ab and four_way: raise SystemExit('choose one A/B')
+    long_k_ab=os.environ.get('MATCHED_LONG_K_AB')=='1'
+    if sum((embedding_ab,four_way,long_k_ab)) > 1: raise SystemExit('choose one A/B')
     for rep in range(repeats):
-        initial=(('baseline','cpu-embed','pair','combined') if four_way else
+        initial=(('import','long-k') if long_k_ab else
+                 ('baseline','cpu-embed','pair','combined') if four_way else
                  ('gpu-embed','cpu-embed') if embedding_ab else ('import','pair'))
         modes=initial if rep%2==0 else initial[::-1]
         for mode in modes:
@@ -63,7 +65,7 @@ for model,path in models.items():
                      EXLLAMA_PACKED_FP16_ACTIVATIONS='1',EXLLAMA_UPSTREAM_FP32_GEMV='1',
                      EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT='4')
             # Keep unrelated opt-in kernels from changing either leg.
-            for key in ('EXLLAMA_UPSTREAM_PAIR_GEMV','EXLLAMA_GPU_EMBEDDING_CPU','EXLLAMA_PACKED_EXACT','EXLLAMA_PACKED_INT8',
+            for key in ('EXLLAMA_UPSTREAM_PAIR_GEMV','EXLLAMA_UPSTREAM_FP32_GEMV_LONG_K','EXLLAMA_GPU_EMBEDDING_CPU','EXLLAMA_PACKED_EXACT','EXLLAMA_PACKED_INT8',
                         'EXLLAMA_PACKED_F16','EXLLAMA_PACKED_DP4A','EXLLAMA_DISABLE_FUSED'):
                 env.pop(key,None)
             if embedding_ab or four_way:
@@ -72,6 +74,7 @@ for model,path in models.items():
                 if mode in ('cpu-embed','combined'):env['EXLLAMA_GPU_EMBEDDING_CPU']='1'
                 if mode in ('pair','combined'):env['EXLLAMA_UPSTREAM_PAIR_GEMV']='1'
             elif mode=='pair': env['EXLLAMA_UPSTREAM_PAIR_GEMV']='1'
+            elif mode=='long-k': env['EXLLAMA_UPSTREAM_FP32_GEMV_LONG_K']='1'
             peak=[0]; stop=threading.Event()
             def monitor():
                 while not stop.is_set():

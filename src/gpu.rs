@@ -9424,7 +9424,7 @@ mod tests {
             )
             .unwrap()
             .is_none(),
-            "serving dispatch must remain unchanged"
+            "ordinary explicit-split adapter must retain its long-K fallback"
         );
         for split in [0, 3, 4, 8, 16] {
             for _ in 0..4 {
@@ -9450,6 +9450,28 @@ mod tests {
             .unwrap()
             .to_vec1::<f32>()
             .unwrap();
+        if std::env::var_os("EXLLAMA_UPSTREAM_FP32_GEMV_LONG_K").is_some() {
+            let split = upstream_fp32_gemv::requested_split().unwrap();
+            let production =
+                upstream_fp32_gemv::try_gemv(trellis, &x, suh_f16, svh_f16, *layout, codebook.id())
+                    .unwrap();
+            if split < 3 {
+                assert!(production.is_none(), "unsafe split must fall back");
+            } else {
+                let production = production
+                    .expect("long-K opt-in must dispatch")
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                let expected = run(split)
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                assert_eq!(production, expected, "opt-in disagrees with rehearsal");
+            }
+        }
         let mut results = Vec::new();
         for (index, split) in splits.into_iter().enumerate() {
             let y = run(split)
@@ -9477,6 +9499,109 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+    }
+
+    /// Compare all affected real 27B down projections on the same fixed input.
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    #[ignore = "requires EXLLAMA_TEST_PACKED_MTP_MODEL, MATCHED_LONG_K_ALL_OUTPUT and long-K split-4 opt-in; exclusive CUDA device"]
+    fn cuda_real_long_k_all_down_projections() {
+        let dir = std::env::var("EXLLAMA_TEST_PACKED_MTP_MODEL").expect("model path");
+        let output = std::env::var("MATCHED_LONG_K_ALL_OUTPUT").expect("output path");
+        assert_eq!(
+            std::env::var("EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT").as_deref(),
+            Ok("4")
+        );
+        assert!(std::env::var_os("EXLLAMA_UPSTREAM_FP32_GEMV_LONG_K").is_some());
+        assert_eq!(crate::compute::init("gpu", 4), crate::compute::Backend::Gpu);
+        let mut model = crate::model::load(
+            &dir,
+            128,
+            4,
+            "packed",
+            crate::model::GpuWeightMode::Packed,
+            None,
+            crate::vision::Mode::Off,
+        )
+        .unwrap();
+        let runner = (&mut *model.decoder as &mut dyn std::any::Any)
+            .downcast_mut::<crate::model::qwen35::Qwen35>()
+            .unwrap()
+            .cuda_runner_for_test();
+        let w = &runner.weights;
+        let x: Vec<f32> = (0..17408)
+            .map(|i| (((i * 13) % 31) as f32 - 15.0) / 32.0)
+            .collect();
+        let x = Tensor::from_vec(x, 17408, &w.device)
+            .unwrap()
+            .to_dtype(DType::F16)
+            .unwrap();
+        let mut results = Vec::new();
+        for layer in 0..64 {
+            let name = format!("layers.{layer}.mlp.down_proj");
+            let Some(QuantWeight::Packed {
+                trellis,
+                lut,
+                suh,
+                svh,
+                suh_f16,
+                svh_f16,
+                codebook,
+                layout,
+                ..
+            }) = w.q(&name)
+            else {
+                continue;
+            };
+            if (
+                layout.k,
+                layout.n,
+                layout.k_bits_int,
+                layout.k_half,
+                codebook.id(),
+            ) != (17408, 5120, 4, false, 2)
+            {
+                continue;
+            }
+            let baseline = crate::fused::exllama_gemv(
+                trellis,
+                &x,
+                suh,
+                svh,
+                suh_f16,
+                svh_f16,
+                lut,
+                codebook.id(),
+                *layout,
+            )
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+            let candidate =
+                upstream_fp32_gemv::try_gemv(trellis, &x, suh_f16, svh_f16, *layout, codebook.id())
+                    .unwrap()
+                    .expect("long-K production opt-in must dispatch")
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+            let max = candidate
+                .iter()
+                .zip(&baseline)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max < 0.02, "{name}: baseline max delta {max}");
+            results.push(serde_json::json!({"name":name,"baseline_max":max,"output":candidate}));
+        }
+        assert_eq!(results.len(), 37, "checkpoint inventory changed");
+        std::fs::write(
+            output,
+            serde_json::to_vec(&serde_json::json!({"k":17408,"n":5120,"results":results})).unwrap(),
+        )
+        .unwrap();
+        eprintln!("LONG_K_ALL_DOWN completed=37");
     }
 
     /// Same real weights and fixed FP16 inputs as qwen35_projection_shapes.py.

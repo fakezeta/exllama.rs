@@ -64,8 +64,10 @@ for model, path in models.items():
     ptx_arch_ab = os.environ.get('MATCHED_PTX_ARCH_AB') == '1'
     baseline_only = os.environ.get('MATCHED_BASELINE_ONLY') == '1'
     grid_ab = os.environ.get('MATCHED_FIXED_GRID_AB') == '1'
-    if sum((pair_ab,embedding_ab,four_way,ptx_arch_ab,baseline_only,grid_ab)) > 1: raise SystemExit('choose one A/B')
-    modes = (['baseline','grid-32','grid-36'] if grid_ab else
+    long_k_ab = os.environ.get('MATCHED_LONG_K_AB') == '1'
+    if sum((pair_ab,embedding_ab,four_way,ptx_arch_ab,baseline_only,grid_ab,long_k_ab)) > 1: raise SystemExit('choose one A/B')
+    modes = (['baseline','import-s4','long-k-s4'] if long_k_ab else
+             ['baseline','grid-32','grid-36'] if grid_ab else
              ['baseline'] if baseline_only else
              ['ptx-sm80','ptx-sm120'] if ptx_arch_ab else
              ['baseline','cpu-embed','pair','combined'] if four_way else
@@ -81,11 +83,12 @@ for model, path in models.items():
             env.pop('EXLLAMA_UPSTREAM_FP32_GEMV', None)
             env.pop('EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT', None)
             env.pop('EXLLAMA_UPSTREAM_PAIR_GEMV', None)
+            env.pop('EXLLAMA_UPSTREAM_FP32_GEMV_LONG_K', None)
             env.pop('EXLLAMA_GPU_EMBEDDING_CPU', None)
             env.pop('EXLLAMA_GEMM_5120X1024_GRID', None)
             if grid_ab and mode.startswith('grid-'):
                 env['EXLLAMA_GEMM_5120X1024_GRID'] = mode.split('-')[1]
-            if four_way or ptx_arch_ab or baseline_only or grid_ab:
+            if four_way or ptx_arch_ab or baseline_only or grid_ab or long_k_ab:
                 for key in ('EXLLAMA_PACKED_EXACT','EXLLAMA_PACKED_INT8','EXLLAMA_PACKED_F16',
                             'EXLLAMA_PACKED_DP4A','EXLLAMA_DISABLE_FUSED'):
                     env.pop(key,None)
@@ -97,6 +100,8 @@ for model, path in models.items():
                     '1' if mode == 'import' else mode.split('-s', 1)[1])
                 if mode.startswith('pair') or mode == 'combined':
                     env['EXLLAMA_UPSTREAM_PAIR_GEMV'] = '1'
+                if mode == 'long-k-s4':
+                    env['EXLLAMA_UPSTREAM_FP32_GEMV_LONG_K'] = '1'
             peak = [0]
             host_peak = {'working_set':0,'private':0}
             p = None
