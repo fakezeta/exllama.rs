@@ -404,6 +404,13 @@ impl AdaptiveMtp {
                 0
             };
             if self.offered == 1 || self.poor_rounds >= 2 {
+                static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *TRACE.get_or_init(|| std::env::var_os("EXLLAMA_MTP_POLICY_TRACE").is_some()) {
+                    eprintln!(
+                        "[mtp-policy] cooldown accepted={} offered={} poor_rounds={} steps={}",
+                        self.accepted, self.offered, self.poor_rounds, self.next_cooldown
+                    );
+                }
                 self.width = 1;
                 self.cooldown = self.next_cooldown;
                 self.next_cooldown = (2 * self.next_cooldown).min(Self::MAX_COOLDOWN);

@@ -1124,6 +1124,17 @@ known-good fallback until each replacement passes its gates.
   `mtp-patience-ab/{adaptive,patient,fixed}-{0,1}`; measured server SHA-256
   `0a67ae0e143d3d9669ad626e89a398a4e63b147311f8328e998db0c3f15eafd2`.
 
+  A subsequent one-process opt-in cooldown trace (`EXLLAMA_MTP_POLICY_TRACE=1`)
+  showed why the prior high-acceptance case needs more than a single policy
+  adjustment: this time it accepted 94/99 proposals with **zero** cooldown
+  steps and ran at 25.59 tok/s, unlike the earlier 68/75 with 32 cooldown
+  steps. Medium and low cases traced cooldowns after consecutive poor rounds
+  and one-token misses, respectively. The trace and process-level numerical
+  variability can affect the path; this one run does not attribute the earlier
+  cooldown or establish a performance change. No default policy changed.
+  Artifact `mtp-policy-trace/serving`; server SHA-256
+  `d48dae210d5530ad8b69e9a8c80b98eacb59c1282bed4991b7a372b74e397d36`.
+
   **Guard-bypassed MTP follow-up:** with explicit operator authorization,
   `EXLLAMA_MTP_WDDM_PROTECTION=0` bypassed the Windows admission check, so
   packed MTP ran with GPU-resident embeddings as well. Two fresh processes

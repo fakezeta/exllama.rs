@@ -158,6 +158,8 @@ for model, path in models.items():
                     env['EXLLAMA_MTP_WDDM_PROTECTION'] = '0'
                 if os.environ.get('MATCHED_MTP_PROFILE') == '1':
                     env['EXLLAMA_MTP_PROFILE'] = '1'
+                if os.environ.get('MATCHED_MTP_POLICY_TRACE') == '1':
+                    env['EXLLAMA_MTP_POLICY_TRACE'] = '1'
                 if os.environ.get('MATCHED_MTP_FIXED_DRAFT') == '1':
                     env['EXLLAMA_MTP_ADAPTIVE'] = '0'
             if grid_ab and mode.startswith('grid-'):
