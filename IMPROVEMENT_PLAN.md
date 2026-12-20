@@ -1110,6 +1110,20 @@ known-good fallback until each replacement passes its gates.
   sacrificing the low-acceptance protection. No broad speed or parity claim.
   Artifact `mtp-adaptive-fixed/{off,adaptive,fixed}-{0,1}`; same server hash.
 
+  **Isolated-miss patience candidate: rejected.** A test-only A/B tolerated
+  one isolated one-token miss before cooldown, but retained cooldown after
+  consecutive poor rounds. On the same 27B CPU-embedding workload, two fresh
+  processes per leg, high-acceptance adaptive/patient rates were 23.18–23.29 /
+  23.09–23.14 tok/s with identical 32 cooldown steps; the low-acceptance rates
+  were 20.20–20.26 / 19.57–19.69 with 106 vs 90 cooldown steps. Medium rates
+  were 20.73–21.01 / 20.17–20.60. Adaptive and patient ID sequences differed
+  on two prompts, so samples are not identical work. Fixed-three controls
+  again improved high-acceptance throughput but worsened low-acceptance
+  throughput. The patience candidate did not address the high-acceptance
+  cooldown and was reverted; default policy unchanged. Artifact
+  `mtp-patience-ab/{adaptive,patient,fixed}-{0,1}`; measured server SHA-256
+  `0a67ae0e143d3d9669ad626e89a398a4e63b147311f8328e998db0c3f15eafd2`.
+
   **Guard-bypassed MTP follow-up:** with explicit operator authorization,
   `EXLLAMA_MTP_WDDM_PROTECTION=0` bypassed the Windows admission check, so
   packed MTP ran with GPU-resident embeddings as well. Two fresh processes
