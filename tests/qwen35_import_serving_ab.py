@@ -160,6 +160,11 @@ for model, path in models.items():
                     env['EXLLAMA_MTP_PROFILE'] = '1'
                 if os.environ.get('MATCHED_MTP_POLICY_TRACE') == '1':
                     env['EXLLAMA_MTP_POLICY_TRACE'] = '1'
+                tile = os.environ.get('MATCHED_MTP_TILE')
+                if tile:
+                    if tile not in ('auto', 'gemm-auto', 'gemv', '1', '2', '3', '4', '5'):
+                        raise ValueError(f'invalid MATCHED_MTP_TILE: {tile}')
+                    env['EXLLAMA_MTP_PACKED_TILE'] = tile
                 if os.environ.get('MATCHED_MTP_FIXED_DRAFT') == '1':
                     env['EXLLAMA_MTP_ADAPTIVE'] = '0'
             if grid_ab and mode.startswith('grid-'):
@@ -243,6 +248,7 @@ for model, path in models.items():
                         current_host = host_memory(p) if embedding_ab or four_way or ptx_arch_ab or long_pair_embed_ab else None
                         (out / (name+'.json')).write_text(json.dumps({'model':path, 'mtp':mtp,
                             'mtp_verification':mtp_verification if mtp else None, 'mtp_wddm_bypass':mtp_wddm_bypass,
+                            'mtp_tile':os.environ.get('MATCHED_MTP_TILE', 'auto') if mtp else None,
                             'context_size':context_size, 'long_context':long_context, 'image_input':image_input,
                             'warm':warm, 'results':results,'peak_mib':peak[0],
                             'host_sampled_peak':host_peak if embedding_ab or four_way or ptx_arch_ab or long_pair_embed_ab or memory_trace else None,

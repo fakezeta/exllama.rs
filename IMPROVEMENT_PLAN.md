@@ -1151,6 +1151,18 @@ known-good fallback until each replacement passes its gates.
   Artifact `mtp-verify-combined-profile/serving`; same server hash as the
   preceding trace.
 
+  **27B verification-dispatch screen:** guarded CPU-embedding MTP, two fresh
+  processes per leg in alternating order, three 128-token prompts, FP16
+  state/activations and graphs off. Auto QTIP/GEMM, GEMM-only autotuning and
+  fixed shape 4 averaged 21.31, 20.99 and 21.18 tok/s respectively; all
+  sampled whole-GPU peaks were 13229 MiB. Acceptance/cooldown counts matched
+  across the six processes; one GEMM-only completion differed from its
+  paired auto run at token 122. The setting was verified, but per-kernel
+  dispatch was not traced; two processes and variable timings do not justify
+  a dispatch change or a kernel-speed claim. Artifact `mtp-tile-screen`,
+  measured server SHA-256
+  `b90b27ea4e72c55b7152812bfb1422a0cd64c7970eaaf352e8fa5d681cc7f690`.
+
   **Guard-bypassed MTP follow-up:** with explicit operator authorization,
   `EXLLAMA_MTP_WDDM_PROTECTION=0` bypassed the Windows admission check, so
   packed MTP ran with GPU-resident embeddings as well. Two fresh processes
