@@ -119,9 +119,12 @@ for model, path in models.items():
     long_pair_ab = os.environ.get('MATCHED_LONG_PAIR_AB') == '1'
     long_pair_embed_ab = os.environ.get('MATCHED_LONG_PAIR_EMBED_AB') == '1'
     mtp_cpu_only = os.environ.get('MATCHED_MTP_CPU_ONLY') == '1'
+    cpu_only = os.environ.get('MATCHED_CPU_EMBED_ONLY') == '1'
     if mtp_cpu_only and not (mtp and long_pair_embed_ab): raise SystemExit('MATCHED_MTP_CPU_ONLY requires MTP and long-pair embedding A/B')
+    if cpu_only and not long_pair_embed_ab: raise SystemExit('MATCHED_CPU_EMBED_ONLY requires long-pair embedding A/B')
     if sum((pair_ab,embedding_ab,four_way,ptx_arch_ab,baseline_only,grid_ab,long_k_ab,long_pair_ab,long_pair_embed_ab)) > 1: raise SystemExit('choose one A/B')
-    modes = (['cpu-embed','long-pair-cpu-s4'] if mtp_cpu_only else
+    modes = (['cpu-embed'] if cpu_only else
+             ['cpu-embed','long-pair-cpu-s4'] if mtp_cpu_only else
              ['baseline','cpu-embed','long-pair-s4','long-pair-cpu-s4'] if long_pair_embed_ab else
              ['baseline','import-s4','pair-s4','long-k-s4','long-pair-s4'] if long_pair_ab else
              ['baseline','import-s4','long-k-s4'] if long_k_ab else

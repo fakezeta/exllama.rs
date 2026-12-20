@@ -1077,6 +1077,24 @@ known-good fallback until each replacement passes its gates.
   `long-pair-mtp-ab/{serving,serving-cpu,serving-cpu-eager}`, analyzer
   `tests/qwen35_mtp_combo_summary.py`; same measured server hash as above.
 
+  **Matched MTP phase screen:** CPU embeddings, default kernels, two fresh
+  processes per leg, alternating MTP off/on/profile order, three 128-token
+  prompts, FP16 state/activations, graphs off and debug on in all legs. The
+  nonprofiled off/on mean rates were 20.47/21.33 tok/s, but per-prompt MTP
+  rates ranged 19.49–23.44 tok/s and two prompts differed in IDs from MTP-off
+  at tokens 37 and 26. Packed verification was admitted and actually ran.
+  Synchronized host phase profiling gave mean 21.22 tok/s; one profiled prompt
+  differed from its unprofiled MTP control, so timing and parity boundaries are
+  not identical. For the high-acceptance prompt, profiled verification layers
+  consumed 3.19–3.22 s per completion, eager layers 1.65–1.66 s, and draft
+  layers plus head 0.23 s. For the low-acceptance prompt, eager layers consumed
+  4.24–5.01 s, with 86–106 cooldown steps; verification layers used 0.88–1.82 s.
+  These synchronized wall spans are not exclusive kernel timings; warmup is
+  excluded. They prioritize verification-layer costs and adaptive cooldown
+  attribution, not an unconditional speedup claim. Artifacts
+  `mtp-profile-matched/{off,mtp,profile}-{0,1}`, measured server SHA-256
+  `b90b27ea4e72c55b7152812bfb1422a0cd64c7970eaaf352e8fa5d681cc7f690`.
+
   **Guard-bypassed MTP follow-up:** with explicit operator authorization,
   `EXLLAMA_MTP_WDDM_PROTECTION=0` bypassed the Windows admission check, so
   packed MTP ran with GPU-resident embeddings as well. Two fresh processes
