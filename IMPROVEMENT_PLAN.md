@@ -1076,6 +1076,81 @@ known-good fallback until each replacement passes its gates.
   blocking independent decode-throughput work. Artifacts
   `long-pair-mtp-ab/{serving,serving-cpu,serving-cpu-eager}`, analyzer
   `tests/qwen35_mtp_combo_summary.py`; same measured server hash as above.
+
+  **Guard-bypassed MTP follow-up:** with explicit operator authorization,
+  `EXLLAMA_MTP_WDDM_PROTECTION=0` bypassed the Windows admission check, so
+  packed MTP ran with GPU-resident embeddings as well. Two fresh processes
+  per leg, three 128-token prompts, debug statistics enabled and graphs off,
+  measured mean default/CPU-embedding/combined-kernels/combined-plus-CPU
+  20.94/21.24/21.65/21.63 tok/s; sampled whole-GPU peaks were 15629,
+  13197–13229, 15629 and 13229 MiB. All legs confirmed actual drafts and target
+  batches; acceptance and cooldown varied by prompt and process, and results
+  are short instrumented, unmatched-workload samples. At least 50633 MiB
+  (about 49.4 GiB) host physical memory remained available in the 250-ms
+  samples; GPU-to-host paging
+  was not measured and cannot be ruled out. Bypassing admission does not prove
+  the normal guarded path admits safely. All four MTP legs differed from their
+  non-MTP counterparts at prompt 2/token 26, with substantially different top
+  logits as above; outputs also differed between some MTP legs/repeats. This
+  does not establish a specific fault or MTP parity. Artifact
+  `mtp-wddm-bypass-ab/{smoke,serving}`; analyzer
+  `tests/qwen35_mtp_combo_summary.py --all-embeddings --wddm-bypass`.
+
+  **Long-prompt text gate:** with MTP off, two fresh processes per leg, one
+  1,886-token prompt / 128-token completion at context 4,096, mean decode was
+  default/CPU-embedding/combined-kernels/triple 19.49/19.36/20.65/20.62 tok/s.
+  The triple leg was +5.80% vs default in this sample. Sampled whole-GPU peaks
+  were 15751 / 13159–13319 / 15751 / 13255–13257 MiB; prefill times ranged
+  7.67–8.02 s, and sampled minimum available host physical memory remained at
+  least 49 GiB. Every completion ID sequence matched the default and its own
+  repeat, although some logprob-entry sequences varied across repeats. This is
+  one repetitive long prompt, not a broad long-context or full-logit gate;
+  host/GPU paging and transient allocator peaks were not measured. Artifact
+  `long-context-optins-ab/serving`, analyzer
+  `tests/qwen35_long_context_summary.py`; same measured server hash as above.
+
+  **Grouped-decode smoke:** two concurrent 128-token requests, two fresh
+  processes per leg, `--decode-batch-size 2`, FP16 recurrent state/activations,
+  graphs off. Diagnostic `EXLLAMA_TRACE_DECODE_BATCH=1` confirmed at least one
+  successful two-lane batch in each process; the fraction of grouped steps is
+  unknown. Default/CPU-embedding/combined-kernels/triple mean aggregate rates
+  were 20.82/20.86/21.00/21.03 tok/s, with sampled GPU peaks
+  15623 / 13095–13159 / 15527–15623 / 13127 MiB. Single-row imported kernels
+  also dispatched during each experimental server's warmup, but grouped
+  projections use the batched path; the small rate differences are not proof
+  of a grouped-kernel gain. Each leg repeated its IDs in this sample. The
+  triple leg differed from both grouped default and its earlier independent-lane
+  control at request 1/token 49 in both runs; other legs matched their
+  corresponding controls. The independent control used the earlier binary
+  without this trace hook, so this does not isolate a cause. Grouped parity
+  for the combination is not established, independent of the MTP findings. Artifact
+  `grouped-optins-ab/serving`, analyzer `tests/qwen35_grouped_optins_summary.py`;
+  measured server SHA-256
+  `e04a0c35e70bf9f48bdee47c0baca0658599ba516da991acf5f58ddd6eddaff4`.
+
+  **Real CPU-vision smoke:** the same 27B checkpoint's real CPU vision tower
+  processed a deterministic synthetic 56×56 PNG (SHA-256
+  `ccf1079776192169fea4c31e75d3a4ca7d8dd858e6899c34377166e7b1f9d584`),
+  followed by 64 decoded tokens in two fresh processes per leg (MTP off).
+  The image prompt used 87
+  tokens. Default/CPU-embedding/combined-kernels/triple mean decode rates were
+  20.57/20.41/21.77/21.73 tok/s; sampled GPU peaks were 15367/12967/15367/
+  12967 MiB. All generated IDs matched default and repeats, but logprob entries
+  varied across repeats. These are decode-only rates; vision preprocessing and
+  tower latency are not included. One synthetic image is not broad vision
+  parity or a GPU-vision/MTP-image test. Artifact `vision-optins-ab/serving`;
+  analyzer `tests/qwen35_vision_optins_summary.py`; same measured server hash
+  as the grouped-decode smoke.
+
+  **Decision for this evaluation:** retain all three options as experimental;
+  do not promote the combination or change serving defaults. Long-prompt and
+  single-image ID checks passed in these narrow samples, but grouped and packed
+  MTP output parity did not. The guard-bypassed MTP run does not demonstrate
+  safe normal WDDM admission. Broader images, cold/pressured host memory,
+  longer replay, other GPUs and MTP-image interaction remain unvalidated.
+  Revisit them only for a specific promotion decision; the current result is
+  sufficient to close this evaluation as opt-in, not a reason to block other
+  performance work.
 - **Promotion decision:** require reproducible supported-shape numerical and
   state-isolation tests; characterized drift and repeatability across workloads;
   graph capture/recapture or an explicit acceptable fallback policy; and

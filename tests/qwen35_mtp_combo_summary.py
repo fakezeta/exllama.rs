@@ -40,10 +40,13 @@ def main():
     parser.add_argument("--other-mtp", type=Path)
     parser.add_argument("--repeats", type=int, default=2)
     parser.add_argument("--verify", choices=("packed", "eager"), default="packed")
+    parser.add_argument("--all-embeddings", action="store_true")
+    parser.add_argument("--wddm-bypass", action="store_true")
     args = parser.parse_args()
     root = args.directory
     captured, means = {}, {}
-    modes = ("cpu-embed", "long-pair-cpu-s4")
+    modes = (("baseline", "cpu-embed", "long-pair-s4", "long-pair-cpu-s4")
+             if args.all_embeddings else ("cpu-embed", "long-pair-cpu-s4"))
     for mode in modes:
         rates, captured[mode] = [], []
         for run in range(args.repeats):
@@ -56,24 +59,36 @@ def main():
                 raise ValueError(f"{path}: expected GPU MTP warmup and three timed requests")
             if "[init] MTP enabled on GPU" not in log:
                 raise ValueError(f"{path}: GPU MTP not confirmed")
-            if args.verify == "packed" and ("packed verification admitted" not in log or "packed verification deferred" in log):
+            bypass_logged = "[mtp-memory] WDDM protection disabled" in log
+            if bool(data.get("mtp_wddm_bypass")) != args.wddm_bypass or bypass_logged != args.wddm_bypass:
+                raise ValueError(f"{path}: WDDM bypass mismatch")
+            if args.verify == "packed" and not args.wddm_bypass and ("packed verification admitted" not in log or "packed verification deferred" in log):
                 raise ValueError(f"{path}: packed verification admission not confirmed")
             if any(proposed <= 0 or (batches <= 0 if args.verify == "packed" else batches != 0) for _, proposed, batches, _ in stats):
                 raise ValueError(f"{path}: unexpected draft/verification work")
             pair = "experimental paired gate/up GEMV dispatched" in log
             long_k = "experimental long-K FP32 GEMV 17408x5120 enabled (split=4)" in log
-            if "experimental CPU embedding active" not in log or pair != (mode != "cpu-embed") or long_k != pair:
+            cpu = "experimental CPU embedding active" in log
+            if cpu != (mode in ("cpu-embed", "long-pair-cpu-s4")) or pair != (mode in ("long-pair-s4", "long-pair-cpu-s4")) or long_k != pair:
                 raise ValueError(f"{path}: unexpected dispatch flags")
+            samples = data.get("memory_samples") or []
+            systems = [sample['host_system'] for sample in samples if sample.get('host_system')]
+            if args.wddm_bypass and (not systems or not any(sample.get('host_process') for sample in samples)):
+                raise ValueError(f"{path}: missing memory trace")
+            min_free = min((sample['available_phys'] for sample in systems), default=None)
             captured[mode].append(data["results"])
             rates.extend(timings[1:])
-            print(f"RUN {mode} {run} rates={timings[1:]} peak_mib={data['peak_mib']} mtp_stats={stats[1:]}")
+            print(f"RUN {mode} {run} rates={timings[1:]} peak_mib={data['peak_mib']} host_min_available_mib={None if min_free is None else round(min_free/1048576)} memory_samples={len(samples)} mtp_stats={stats[1:]}")
         means[mode] = statistics.mean(rates)
         print(f"TOTAL {mode} mean={means[mode]:.3f} median={statistics.median(rates):.3f}")
         for run in range(1, args.repeats):
             print(f"REPEAT {mode} 0:{run} mismatches={mismatches(captured[mode][0], captured[mode][run])}")
-    print(f"COMBINED_VS_CPU_MTP mean_change_pct={(means[modes[1]]/means[modes[0]]-1)*100:.3f}")
+    candidate = "long-pair-cpu-s4"
+    print(f"COMBINED_VS_CPU_MTP mean_change_pct={(means[candidate]/means['cpu-embed']-1)*100:.3f}")
     for run in range(args.repeats):
-        print(f"COMPARE MTP cpu:combined run={run} mismatches={mismatches(captured[modes[0]][run], captured[modes[1]][run])}")
+        for mode in modes:
+            if mode != candidate:
+                print(f"COMPARE MTP {mode}:combined run={run} mismatches={mismatches(captured[mode][run], captured[candidate][run])}")
         if args.non_mtp:
             for mode in modes:
                 control = json.loads((args.non_mtp / f"27B-{mode}-{run}.json").read_text(encoding="utf-8"))

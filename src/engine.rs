@@ -622,7 +622,17 @@ impl DecodeBatcher {
                 self.grouped_steps.fetch_add(1, Ordering::Relaxed);
                 let mut lanes: Vec<_> = guards.iter_mut().map(|guard| &mut ***guard).collect();
                 let tokens: Vec<_> = jobs.iter().map(|job| job.token).collect();
-                crate::model::advance_decode_batch(&mut lanes, &tokens)
+                let result = crate::model::advance_decode_batch(&mut lanes, &tokens);
+                static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                static REPORTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                if result.is_ok()
+                    && *TRACE
+                        .get_or_init(|| std::env::var_os("EXLLAMA_TRACE_DECODE_BATCH").is_some())
+                    && REPORTED.set(()).is_ok()
+                {
+                    eprintln!("[batch] completed grouped decode lanes={}", jobs.len());
+                }
+                result
             }
         };
         match logits {

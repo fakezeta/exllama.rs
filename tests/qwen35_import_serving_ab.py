@@ -4,15 +4,18 @@
 Set G5A_MODEL_2B and G5A_MODEL_27B, run from the CUDA scratch source tree;
 MATCHED_OUTPUT selects the artifact directory. The server must already be built.
 """
+import base64
 import ctypes
 from ctypes import wintypes
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import threading
 import time
 import urllib.request
+import zlib
 
 out = Path(os.environ.get('MATCHED_OUTPUT', '../upstream-gemv4-serving'))
 out.mkdir(parents=True, exist_ok=True)
@@ -23,6 +26,19 @@ class ProcessMemory(ctypes.Structure):
     _fields_ = [('cb',wintypes.DWORD),('faults',wintypes.DWORD)] + [(n,ctypes.c_size_t) for n in (
         'peak_working_set','working_set','peak_paged_pool','paged_pool','peak_nonpaged_pool',
         'nonpaged_pool','pagefile','peak_pagefile','private')]
+
+class SystemMemory(ctypes.Structure):
+    _fields_ = [('length',wintypes.DWORD),('load',wintypes.DWORD)] + [(n,ctypes.c_uint64) for n in (
+        'total_phys','available_phys','total_pagefile','available_pagefile',
+        'total_virtual','available_virtual','available_extended_virtual')]
+
+def system_memory():
+    if os.name != 'nt': return None
+    info=SystemMemory(); info.length=ctypes.sizeof(info)
+    get=ctypes.windll.kernel32.GlobalMemoryStatusEx
+    get.argtypes=[ctypes.POINTER(SystemMemory)]; get.restype=wintypes.BOOL
+    if not get(ctypes.byref(info)): return None
+    return {'available_phys':info.available_phys,'available_pagefile':info.available_pagefile}
 
 def host_memory(process):
     if process is None or process.poll() is not None or os.name != 'nt': return None
@@ -36,8 +52,23 @@ def req(path, body=None):
     payload = None if body is None else json.dumps(body).encode()
     return json.load(urllib.request.urlopen(urllib.request.Request(url + path, payload, {'Content-Type':'application/json'}), timeout=600))
 
-def chat(prompt, n):
-    response = req('/v1/chat/completions', {'messages':[{'role':'user','content':prompt}], 'max_tokens':n,
+def synthetic_image_url():
+    width = height = 56
+    pixels = bytearray()
+    for y in range(height):
+        pixels.append(0)
+        for x in range(width):
+            pixels.extend((220, 40, 40) if x < width // 2 else ((40, 80, 220) if y < height // 2 else (40, 180, 80)))
+    def chunk(kind, payload):
+        return struct.pack('>I',len(payload)) + kind + payload + struct.pack('>I',zlib.crc32(kind + payload) & 0xffffffff)
+    png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR',struct.pack('>IIBBBBB',width,height,8,2,0,0,0))
+           + chunk(b'IDAT',zlib.compress(bytes(pixels))) + chunk(b'IEND',b''))
+    return 'data:image/png;base64,' + base64.b64encode(png).decode('ascii')
+
+def chat(prompt, n, image=False):
+    content = ([{'type':'text','text':prompt}, {'type':'image_url','image_url':{'url':synthetic_image_url()}}]
+               if image else prompt)
+    response = req('/v1/chat/completions', {'messages':[{'role':'user','content':content}], 'max_tokens':n,
                    'temperature':0, 'seed':42, 'enable_thinking':False, 'logprobs':True,
                    'top_logprobs':int(os.environ.get('MATCHED_TOP_LOGPROBS', '1'))})
     entries = response['choices'][0]['logprobs']['content']
@@ -47,17 +78,33 @@ def chat(prompt, n):
 prompts = ['List the integers from one to one hundred, spelled out in English, with a comma between them.',
            'Explain how a bicycle works, describing the roles of its components.',
            'Describe the history of lighthouses and how their design changed.']
+long_context = os.environ.get('MATCHED_LONG_CONTEXT') == '1'
+image_input = os.environ.get('MATCHED_IMAGE_INPUT') == '1'
+if long_context and image_input:
+    raise SystemExit('choose long text or image input, not both')
+if image_input:
+    prompts = ['Describe the colors and shapes in this image.']
+if long_context:
+    prompts = ['\n'.join(f'Record {i:03d}: The field team checked the water level, inspected the bridge, and logged a routine safety report before returning to the station.' for i in range(60))
+               + '\nSummarize the recurring observations and explain why these checks are useful.']
 selected = set(os.environ.get('MATCHED_MODELS', '2B,27B').split(','))
-prompt_indices = [int(i) for i in os.environ.get('MATCHED_PROMPTS', '0,1,2').split(',')]
+prompt_indices = [int(i) for i in os.environ.get('MATCHED_PROMPTS', '0' if long_context or image_input else '0,1,2').split(',')]
 repeats = int(os.environ.get('MATCHED_REPEATS', '2'))
 request_repeats = int(os.environ.get('MATCHED_REQUEST_REPEATS', '1'))
 tokens = int(os.environ.get('MATCHED_TOKENS', '64'))
+context_size = int(os.environ.get('MATCHED_CONTEXT_SIZE', '1024'))
 mtp = os.environ.get('MATCHED_MTP') == '1'
+mtp_wddm_bypass = os.environ.get('MATCHED_MTP_WDDM_BYPASS') == '1'
+memory_trace = os.environ.get('MATCHED_MEMORY_TRACE') == '1'
+if mtp_wddm_bypass and not mtp:
+    raise SystemExit('MATCHED_MTP_WDDM_BYPASS requires MATCHED_MTP=1')
+if mtp and image_input:
+    raise SystemExit('image MTP is not part of this comparison')
 mtp_verification = os.environ.get('MATCHED_MTP_VERIFY', 'packed')
 if mtp_verification not in ('packed', 'eager'):
     raise SystemExit('MATCHED_MTP_VERIFY must be packed or eager')
 splits = [int(i) for i in os.environ.get('MATCHED_IMPORT_SPLITS', '1').split(',')]
-if selected - models.keys() or repeats < 1 or request_repeats < 1 or not 1 <= tokens <= 512 or any(i < 0 or i >= len(prompts) for i in prompt_indices) or any(i < 1 or i > 16 for i in splits) or len(set(splits)) != len(splits):
+if selected - models.keys() or repeats < 1 or request_repeats < 1 or not 1 <= tokens <= 512 or context_size < tokens or (long_context and context_size < 4096) or any(i < 0 or i >= len(prompts) for i in prompt_indices) or any(i < 1 or i > 16 for i in splits) or len(set(splits)) != len(splits):
     raise SystemExit('invalid MATCHED_MODELS, MATCHED_PROMPTS, or MATCHED_REPEATS')
 for model, path in models.items():
     if model not in selected:
@@ -102,6 +149,8 @@ for model, path in models.items():
                 env.update(EXLLAMA_DEBUG='1', EXLLAMA_MTP_BATCHED_VERIFY=verification,
                            EXLLAMA_MTP_PACKED_VERIFY=verification, EXLLAMA_MTP_VERIFY_GRAPH='0',
                            EXLLAMA_MTP_VERIFY_TARGET_GRAPH='0')
+                if mtp_wddm_bypass:
+                    env['EXLLAMA_MTP_WDDM_PROTECTION'] = '0'
             if grid_ab and mode.startswith('grid-'):
                 env['EXLLAMA_GEMM_5120X1024_GRID'] = mode.split('-')[1]
             if four_way or ptx_arch_ab or baseline_only or grid_ab or long_k_ab or long_pair_ab or long_pair_embed_ab:
@@ -120,19 +169,29 @@ for model, path in models.items():
                     env['EXLLAMA_UPSTREAM_FP32_GEMV_LONG_K'] = '1'
             peak = [0]
             host_peak = {'working_set':0,'private':0}
+            memory_samples = []
             p = None
             stop = threading.Event()
             def monitor():
                 while not stop.is_set():
+                    gpu_mib = None
                     try:
                         value = subprocess.check_output(['nvidia-smi','--query-gpu=memory.used','--format=csv,noheader,nounits'], text=True, timeout=5)
-                        peak[0] = max(peak[0], int(value.strip().splitlines()[0]))
+                        gpu_mib = int(value.strip().splitlines()[0])
+                        peak[0] = max(peak[0], gpu_mib)
                     except Exception:
                         pass
-                    if embedding_ab or four_way or ptx_arch_ab or long_pair_embed_ab:
-                        info=host_memory(p)
-                        if info:
-                            for key in host_peak: host_peak[key]=max(host_peak[key],info[key])
+                    info = host_memory(p) if embedding_ab or four_way or ptx_arch_ab or long_pair_embed_ab or memory_trace else None
+                    if info:
+                        for key in host_peak: host_peak[key]=max(host_peak[key],info[key])
+                    if memory_trace:
+                        system = system_memory()
+                        memory_samples.append({'monotonic':time.monotonic(), 'gpu_used_mib':gpu_mib,
+                                               'host_process':info, 'host_system':system})
+                        if system and system['available_phys'] < 4 * 1024**3 and p and p.poll() is None:
+                            print(f'ABORT {name}: host available physical memory below 4 GiB', flush=True)
+                            p.terminate()
+                            stop.set()
                     stop.wait(.25)
             thread = threading.Thread(target=monitor)
             thread.start()
@@ -143,9 +202,11 @@ for model, path in models.items():
                                   if ptx_arch_ab else r'target\release\exllama-server.exe')
                     command = [executable,'--host','127.0.0.1','--port','18092',
                                '--model',path,'--gpu-weight-mode','packed','--recurrent-state-dtype','fp16',
-                               '--instances','1','--context-size','1024','--prefill-batch-size','32','--max-tokens',str(tokens)]
+                               '--instances','1','--context-size',str(context_size),'--prefill-batch-size','32','--max-tokens',str(tokens)]
                     if mtp:
                         command += ['--mtp','--draft-tokens','3']
+                    if image_input:
+                        command += ['--vision','cpu','--threads','4']
                     p = subprocess.Popen(command, stdout=log,stderr=log,env=env)
                     try:
                         for _ in range(300):
@@ -163,12 +224,18 @@ for model, path in models.items():
                             startup = (out / (name+'.log')).read_text(encoding='utf-8',errors='replace')
                             if '[init] MTP enabled on GPU' not in startup or '[mtp] accepted ' not in startup:
                                 raise RuntimeError(f'{name}: GPU MTP drafting was not confirmed in warmup')
-                        results = [chat(prompts[i],tokens) for _ in range(request_repeats) for i in prompt_indices]
+                            if mtp_wddm_bypass and '[mtp-memory] WDDM protection disabled' not in startup:
+                                raise RuntimeError(f'{name}: WDDM admission bypass was not confirmed')
+                        results = [chat(prompts[i],tokens,image_input) for _ in range(request_repeats) for i in prompt_indices]
+                        if long_context and any(result['usage']['prompt_tokens'] < 1000 for result in results):
+                            raise RuntimeError(f'{name}: long-context prompt unexpectedly short')
                         current_host = host_memory(p) if embedding_ab or four_way or ptx_arch_ab or long_pair_embed_ab else None
                         (out / (name+'.json')).write_text(json.dumps({'model':path, 'mtp':mtp,
-                            'mtp_verification':mtp_verification if mtp else None,
+                            'mtp_verification':mtp_verification if mtp else None, 'mtp_wddm_bypass':mtp_wddm_bypass,
+                            'context_size':context_size, 'long_context':long_context, 'image_input':image_input,
                             'warm':warm, 'results':results,'peak_mib':peak[0],
-                            'host_sampled_peak':host_peak if embedding_ab or four_way or ptx_arch_ab or long_pair_embed_ab else None,'host_after_requests':current_host}))
+                            'host_sampled_peak':host_peak if embedding_ab or four_way or ptx_arch_ab or long_pair_embed_ab or memory_trace else None,
+                            'host_after_requests':current_host, 'memory_samples':memory_samples if memory_trace else None}))
                     finally:
                         p.terminate()
                         p.wait(timeout=30)

@@ -24,6 +24,7 @@ models={'2B':os.environ['G5A_MODEL_2B'],'27B':os.environ['G5A_MODEL_27B']}
 selected=set(os.environ.get('MATCHED_MODELS','2B,27B').split(','))
 repeats=int(os.environ.get('MATCHED_REPEATS','2'))
 tokens=int(os.environ.get('MATCHED_TOKENS','128'))
+grouped=os.environ.get('MATCHED_GROUPED')=='1'
 if selected-models.keys() or repeats<1 or tokens<1 or tokens>512:
     raise SystemExit('invalid MATCHED_MODELS, MATCHED_REPEATS or MATCHED_TOKENS')
 url='http://127.0.0.1:18092'
@@ -68,6 +69,8 @@ for model,path in models.items():
             env=dict(os.environ,EXLLAMA_CUDA_GRAPH='0',EXLLAMA_BATCHED_PREFILL='1',
                      EXLLAMA_PACKED_FP16_ACTIVATIONS='1',EXLLAMA_UPSTREAM_FP32_GEMV='1',
                      EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT='4')
+            env.pop('EXLLAMA_TRACE_DECODE_BATCH',None)
+            if grouped: env['EXLLAMA_TRACE_DECODE_BATCH']='1'
             # Keep unrelated opt-in kernels from changing either leg.
             for key in ('EXLLAMA_UPSTREAM_PAIR_GEMV','EXLLAMA_UPSTREAM_FP32_GEMV_LONG_K','EXLLAMA_GPU_EMBEDDING_CPU','EXLLAMA_PACKED_EXACT','EXLLAMA_PACKED_INT8',
                         'EXLLAMA_PACKED_F16','EXLLAMA_PACKED_DP4A','EXLLAMA_DISABLE_FUSED'):
@@ -95,10 +98,11 @@ for model,path in models.items():
             print('START',name,flush=True)
             try:
                 with (root/(name+'.log')).open('wb') as log:
-                    p=subprocess.Popen([r'target\release\exllama-server.exe','--host','127.0.0.1','--port','18092',
+                    command=[r'target\release\exllama-server.exe','--host','127.0.0.1','--port','18092',
                         '--model',path,'--gpu-weight-mode','packed','--recurrent-state-dtype','fp16',
-                        '--instances','2','--independent-concurrency','--context-size','1024',
-                        '--prefill-batch-size','32','--max-tokens',str(tokens)],stdout=log,stderr=log,env=env)
+                        '--instances','2','--context-size','1024','--prefill-batch-size','32','--max-tokens',str(tokens)]
+                    command += ['--decode-batch-size','2'] if grouped else ['--independent-concurrency']
+                    p=subprocess.Popen(command,stdout=log,stderr=log,env=env)
                     try:
                         for _ in range(300):
                             if p.poll() is not None: raise RuntimeError(f'{name}: server exited {p.returncode}')
@@ -117,7 +121,7 @@ for model,path in models.items():
                         # remains alive; not an allocator-owned-byte measurement.
                         time.sleep(.5)
                         retained=int(subprocess.check_output(['nvidia-smi','--query-gpu=memory.used','--format=csv,noheader,nounits'],text=True,timeout=5).strip().splitlines()[0])
-                        result={'model':path,'warm':warm,'results':results,'wall_seconds':wall,'peak_mib':peak[0],
+                        result={'model':path,'grouped_requested':grouped,'warm':warm,'results':results,'wall_seconds':wall,'peak_mib':peak[0],
                                 'retained_mib':retained, 'host_after_requests':host_memory(p),
                                 'tokens_per_second':sum(r['usage']['completion_tokens'] for r in results)/wall}
                         (root/(name+'.json')).write_text(json.dumps(result))

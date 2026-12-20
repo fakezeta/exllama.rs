@@ -228,7 +228,9 @@ budget (default 32). Repeat with `EXLLAMA_BENCH_COMPUTE=auto` for the default
 CPU policy. On CUDA, add `--features gpu-cuda` and use `EXLLAMA_BENCH_COMPUTE=gpu`
 with `EXLLAMA_BENCH_GPU_WEIGHT_MODE=packed` (default `f16`). Disable graph
 replay for the batching arm. A run with zero grouped steps does not measure a
-batched forward.
+batched forward. For a server smoke, `EXLLAMA_TRACE_DECODE_BATCH=1` logs the
+first successful grouped forward with its lane count. That one-time log proves
+at least one grouped step, not the fraction of tokens batched.
 
 ### CPU prefill A/B
 
