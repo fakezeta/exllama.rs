@@ -1259,6 +1259,22 @@ known-good fallback until each replacement passes its gates.
   verification rounds at the block boundary, among other numerical differences.
   Artifact `mtp-fixed-history/result-final.json`. Preserve MTP parity gate.
 
+  **Fixed-history dtype matrix:** four fresh 27B processes ran that diagnostic
+  with FP16/FP32 recurrent storage crossed with FP16/FP32 eager activations.
+  Within each cell, starting target linear/KV state and forced drafts matched;
+  starting states across cells differ, so this is not a single-input causal
+  substitution. FP16-state/FP16-activation eager vs packed top IDs were
+  3566/20434; the other three cells both chose 20434. Full-logit max differences
+  for FP16/FP16, FP16/FP32, FP32/FP16, FP32/FP32 were respectively
+  0.02982, 0.01343, 0.01530, 0.00815; maximum post-block GDN-state element
+  differences were 0.078125, 0.03125, 0.005867, 0.001657. Thus storage and
+  activation choices both correlate with this fixture's near-tie, but neither
+  isolates a unique defective operation or justifies changing production defaults.
+  Host readback may perturb timing and only host logits were compared. One
+  process per cell, one fixture; no throughput measurement or global parity
+  claim. Artifacts `mtp-history-dtype`, analyzer
+  `tests/qwen35_mtp_history_dtype_summary.py`.
+
   **Core CUDA-event split:** level 3 plus event profiling separates preparation
   (convolution, gates and convolution-state update) from per-row recurrence,
   output assembly and recurrent state/checkpoint handling. In two 27B

@@ -8895,6 +8895,7 @@ mod tests {
             .collect();
         assert!(ids.len() >= 37);
         assert_eq!(crate::compute::init("gpu", 4), crate::compute::Backend::Gpu);
+        let compact = std::env::var("MATCHED_MTP_PROBE_FP32_STATE").as_deref() != Ok("1");
         let mut model = crate::model::load_with_kv(
             &dir,
             128,
@@ -8907,7 +8908,7 @@ mod tests {
             Some(3),
             crate::vision::Mode::Off,
             None,
-            true,
+            compact,
         )
         .unwrap();
         let tokenizer =
@@ -8927,7 +8928,17 @@ mod tests {
             .downcast_mut::<crate::model::qwen35::Qwen35>()
             .unwrap()
             .cuda_runner_for_test();
-        assert_eq!(r.activation_dtype, DType::F16);
+        let expected_activation =
+            if std::env::var("EXLLAMA_PACKED_FP16_ACTIVATIONS").as_deref() == Ok("0") {
+                DType::F32
+            } else {
+                DType::F16
+            };
+        assert_eq!(r.activation_dtype, expected_activation);
+        assert_eq!(
+            r.state.linear[0].2.dtype(),
+            if compact { DType::F16 } else { DType::F32 }
+        );
         let mut results = Vec::new();
         let mut eager_states = Vec::new();
         let mut eager_logits = Vec::new();
@@ -9083,7 +9094,7 @@ mod tests {
             };
             results.push(serde_json::json!({"mode":if packed {"packed"}else{"eager"},"start_position":start,"initial_linear_state_max_abs":initial_state_max,"initial_kv_max_abs":initial_kv_max,"drafts":drafts,"block":&ids[33..37],"top":top,"candidate_3566":logits[3566],"candidate_20434":logits[20434],"logits_max_abs":logits_max,"linear_state_differences":layers}));
         }
-        std::fs::write(output, serde_json::to_vec_pretty(&serde_json::json!({"prompt_tokens":prompt.len(),"history":&ids[..37],"results":results})).unwrap()).unwrap();
+        std::fs::write(output, serde_json::to_vec_pretty(&serde_json::json!({"prompt_tokens":prompt.len(),"history":&ids[..37],"recurrent_state":if compact {"fp16"} else {"fp32"},"eager_activations":format!("{:?}",r.activation_dtype),"results":results})).unwrap()).unwrap();
         eprintln!("MTP_FIXED_HISTORY_COMPLETE layers={}", eager_states.len());
     }
 
