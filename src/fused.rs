@@ -6779,6 +6779,33 @@ impl CustomOp2 for FusedExllamaGemm {
                 let (_, tk, tn, _, _, _) = GEMM_SHAPES[s - 1];
                 (s, ((k / tk) * (n / tn)).min(sms).max(1))
             });
+            #[cfg(test)]
+            let chosen = if k == 5120 && n == 1024 && bits == 5 && !half && self.f16_out {
+                match std::env::var("MATCHED_PROBE_GEMM_GRID").as_deref() {
+                    Ok("32") => (2, 32),
+                    Ok("36") => (2, 36),
+                    Ok(value) => {
+                        return Err(candle_core::Error::Msg(format!(
+                            "invalid MATCHED_PROBE_GEMM_GRID: {value}"
+                        )));
+                    }
+                    Err(_) => chosen,
+                }
+            } else {
+                chosen
+            };
+            #[cfg(test)]
+            if std::env::var_os("MATCHED_PROBE_GEMM_TUNE_LOG").is_some()
+                && k == 5120
+                && n == 1024
+                && bits == 5
+                && !half
+            {
+                eprintln!(
+                    "GEMM_PROBE_TUNE k={k} n={n} bits={bits} half={half} fp32={} sms={sms} shape={} grid={}",
+                    !self.f16_out, chosen.0, chosen.1
+                );
+            }
             tune_map
                 .lock()
                 .map_err(|e| candle_core::Error::Msg(format!("gemm tune lock poisoned: {e}")))?

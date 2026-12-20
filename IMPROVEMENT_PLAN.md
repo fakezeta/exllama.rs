@@ -1269,8 +1269,20 @@ packed replay is not production-validated.
   outputs, then propagated through attention, o_proj, and MLP. This localizes the
   numerical separation to the K/V projection dispatch/launch, but does not yet
   identify a faulty kernel or establish which output is more accurate. Per-repeat
-  Cargo logs and opt-in `-PackedExact`/`-GemvCfg` probe controls were added for
-  the next dispatch A/B; no serving default changed.
+  Cargo logs and opt-in `-PackedExact`/`-GemvCfg` probe controls were added.
+  The 27B layer-27 Q/K/V weights are 5-bpw MUL1 and use the autotuned packed
+  GEMM rather than those GEMV controls. In 16 logged fresh-process replays,
+  shape 2/grid 36 corresponded to stable logits in 12 runs; shape 2/grid 32
+  reproduced the exact flip in two; shape 3/grid 32 and 36 each produced a
+  different logit variant. A test-only override for the 5120x1024 5-bpw FP16
+  output shape then forced shape 2/grid 32 and grid 36: each reproduced its
+  respective full-logit outcome in all three fresh processes (3/3 vs 3/3),
+  with no reported fused fallback. This establishes that the selected grid can
+  change this replay outcome, not that either result is more accurate or that
+  a kernel is faulty. The override applies to every matching projection and
+  the entire replay history; it does not isolate a single layer or token.
+  Artifacts: host `baseline-repeatability-sm80/trace-p1-tune27` and
+  `trace-p1-tune-grid{32,36}`. No serving default changed.
 
   An explicit multi-split experiment now supports `ksplit=1..16` (clamped to
   input chunks) with per-call zeroed workspace; this is **not** upstream's

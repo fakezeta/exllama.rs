@@ -8,8 +8,10 @@ param(
     [switch]$ReplayHistory,
     [switch]$Trace,
     [switch]$PackedExact,
+    [switch]$LogGemmTune,
     [int]$StageLayer = 0,
-    [int]$GemvCfg = -1
+    [int]$GemvCfg = -1,
+    [int]$ProbeGemmGrid = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -43,6 +45,11 @@ try {
     }
     $env:MATCHED_PROBE_REPLAY = if ($ReplayHistory) { '1' } else { '0' }
     $env:MATCHED_PROBE_TRACE = if ($Trace) { '1' } else { '0' }
+    if ($LogGemmTune) { $env:MATCHED_PROBE_GEMM_TUNE_LOG = '1' }
+    if ($ProbeGemmGrid -ne 0) {
+        if ($ProbeGemmGrid -ne 32 -and $ProbeGemmGrid -ne 36) { throw 'ProbeGemmGrid must be 32 or 36' }
+        $env:MATCHED_PROBE_GEMM_GRID = [string]$ProbeGemmGrid
+    }
     $env:MATCHED_STAGE_LAYER = [string]$StageLayer
     $env:MATCHED_SERVING_JSON = Join-Path $Artifacts 'probe-input.json'
     $python = 'C:\Users\fakez\exllama-ab\venv\Scripts\python.exe'
