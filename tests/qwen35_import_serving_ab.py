@@ -144,6 +144,8 @@ for model, path in models.items():
             env.pop('EXLLAMA_UPSTREAM_FP32_GEMV_LONG_K', None)
             env.pop('EXLLAMA_GPU_EMBEDDING_CPU', None)
             env.pop('EXLLAMA_GEMM_5120X1024_GRID', None)
+            if os.environ.get('MATCHED_DEBUG') == '1':
+                env['EXLLAMA_DEBUG'] = '1'
             if mtp:
                 verification = '1' if mtp_verification == 'packed' else '0'
                 env.update(EXLLAMA_DEBUG='1', EXLLAMA_MTP_BATCHED_VERIFY=verification,
@@ -151,6 +153,8 @@ for model, path in models.items():
                            EXLLAMA_MTP_VERIFY_TARGET_GRAPH='0')
                 if mtp_wddm_bypass:
                     env['EXLLAMA_MTP_WDDM_PROTECTION'] = '0'
+                if os.environ.get('MATCHED_MTP_PROFILE') == '1':
+                    env['EXLLAMA_MTP_PROFILE'] = '1'
             if grid_ab and mode.startswith('grid-'):
                 env['EXLLAMA_GEMM_5120X1024_GRID'] = mode.split('-')[1]
             if four_way or ptx_arch_ab or baseline_only or grid_ab or long_k_ab or long_pair_ab or long_pair_embed_ab:
