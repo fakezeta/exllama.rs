@@ -48,8 +48,9 @@ try {
             $env:MATCHED_PROBE_TARGET = [string]$target
             $env:MATCHED_SERVING_PROBE_OUTPUT = Join-Path $Artifacts "probe-p$promptIndex-r$repeat.json"
             Write-Output "START prompt=$promptIndex target=$target repeat=$repeat"
-            & cargo test --release --features gpu-cuda cuda_real_serving_divergence_probe -- --ignored --test-threads=1 --no-capture
-            if ($LASTEXITCODE -ne 0) { throw "Probe failed with exit code $LASTEXITCODE" }
+            $cargoLog = Join-Path $Artifacts "probe-p$promptIndex-r$repeat-cargo.log"
+            & cargo test --release --features gpu-cuda cuda_real_serving_divergence_probe -- --ignored --test-threads=1 --no-capture > $cargoLog 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "Probe failed with exit code $LASTEXITCODE; see $cargoLog" }
             if (-not (Test-Path $env:MATCHED_SERVING_PROBE_OUTPUT)) {
                 throw "Probe exited successfully but did not produce $($env:MATCHED_SERVING_PROBE_OUTPUT)"
             }
