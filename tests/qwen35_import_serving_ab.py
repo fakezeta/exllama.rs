@@ -158,6 +158,8 @@ for model, path in models.items():
                     env['EXLLAMA_MTP_WDDM_PROTECTION'] = '0'
                 if os.environ.get('MATCHED_MTP_PROFILE') == '1':
                     env['EXLLAMA_MTP_PROFILE'] = '1'
+                if os.environ.get('MATCHED_MTP_FIXED_DRAFT') == '1':
+                    env['EXLLAMA_MTP_ADAPTIVE'] = '0'
             if grid_ab and mode.startswith('grid-'):
                 env['EXLLAMA_GEMM_5120X1024_GRID'] = mode.split('-')[1]
             if four_way or ptx_arch_ab or baseline_only or grid_ab or long_k_ab or long_pair_ab or long_pair_embed_ab:

@@ -1095,6 +1095,21 @@ known-good fallback until each replacement passes its gates.
   `mtp-profile-matched/{off,mtp,profile}-{0,1}`, measured server SHA-256
   `b90b27ea4e72c55b7152812bfb1422a0cd64c7970eaaf352e8fa5d681cc7f690`.
 
+  **Adaptive vs fixed-three-draft screen:** same 27B CPU-embedding setup,
+  debug enabled, packed verification admitted, two alternating fresh processes
+  per leg and three 128-token prompts. MTP-off rates were 20.39–20.52 tok/s.
+  Adaptive rates by prompt were 22.69–23.49 / 20.21–20.70 / 20.21–20.22;
+  fixed-three rates were 25.63–25.98 / 19.97–20.28 / 16.70–16.95 tok/s.
+  Fixed drafting improved the high-acceptance case but significantly worsened
+  the low-acceptance case, which proposed 158 tokens and accepted 74 versus
+  adaptive's 20 proposals / 12 accepted with 106 cooldown steps. Adaptive and
+  fixed generated different IDs on two prompts (first at tokens 93 and 24),
+  so these are not identical-work comparisons. Sampled GPU peaks were
+  12935–12967 MiB off, 13197–13229 adaptive and 13261 fixed. Keep adaptive
+  defaults; investigate high-acceptance policy and verification cost without
+  sacrificing the low-acceptance protection. No broad speed or parity claim.
+  Artifact `mtp-adaptive-fixed/{off,adaptive,fixed}-{0,1}`; same server hash.
+
   **Guard-bypassed MTP follow-up:** with explicit operator authorization,
   `EXLLAMA_MTP_WDDM_PROTECTION=0` bypassed the Windows admission check, so
   packed MTP ran with GPU-resident embeddings as well. Two fresh processes
