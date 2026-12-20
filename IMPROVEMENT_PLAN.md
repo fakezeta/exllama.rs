@@ -1135,6 +1135,22 @@ known-good fallback until each replacement passes its gates.
   Artifact `mtp-policy-trace/serving`; server SHA-256
   `d48dae210d5530ad8b69e9a8c80b98eacb59c1282bed4991b7a372b74e397d36`.
 
+  **Combined-opt-in verification profile:** two fresh processes per leg, CPU
+  embeddings, same three 128-token MTP prompts and synchronized phase profiler,
+  default vs paired/long-K kernels. For the high-acceptance prompt, 26
+  verification-layer batches took 3.26–3.27 s in both legs; 36 eager-layer
+  calls took 1.65–1.66 s default vs 1.55–1.56 s combined. The low-acceptance
+  prompt had 109 eager calls taking 5.01–5.05 s default vs 4.69–4.71 s
+  combined, and seven verification batches taking 0.82–0.86 s in either leg.
+  Verification uses the batched path, while these opt-ins target eager
+  single-row projections; the sample supports profiling verification's own
+  batched dispatch next, not claiming the eager opt-ins accelerate it. Mean
+  profiled rates were 21.41 vs 21.88 tok/s; one prompt differed between legs
+  in both runs and within each leg, so these are not exact-output benchmarks.
+  Synchronized host spans are not exclusive kernel timings; warmup excluded.
+  Artifact `mtp-verify-combined-profile/serving`; same server hash as the
+  preceding trace.
+
   **Guard-bypassed MTP follow-up:** with explicit operator authorization,
   `EXLLAMA_MTP_WDDM_PROTECTION=0` bypassed the Windows admission check, so
   packed MTP ran with GPU-resident embeddings as well. Two fresh processes
