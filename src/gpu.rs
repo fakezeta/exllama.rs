@@ -578,6 +578,27 @@ impl GpuWeights {
     }
 
     #[cfg(feature = "gpu-cuda")]
+    fn mcg6_head_gemm_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var("EXLLAMA_MCG6_HEAD_GEMM").as_deref() == Ok("1"))
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    fn mcg6_head_gemm_eligible(layout: PackedLayout, cb: usize, dtype: DType) -> bool {
+        (
+            layout.k,
+            layout.n,
+            layout.tiles_k,
+            layout.tiles_n,
+            layout.words_per_tile,
+            layout.k_bits_int,
+            layout.k_half,
+            cb,
+            dtype,
+        ) == (2048, 248320, 128, 15520, 96, 6, false, 1, DType::F16)
+    }
+
+    #[cfg(feature = "gpu-cuda")]
     fn upstream_pair_gemv_enabled() -> bool {
         static ENABLED: crate::fused::EnvBool =
             crate::fused::EnvBool::new("EXLLAMA_UPSTREAM_PAIR_GEMV");
@@ -795,6 +816,70 @@ impl GpuWeights {
             return Self::matmul_w(w, x);
         }
         if let Some(q) = self.q(name) {
+            #[cfg(feature = "gpu-cuda")]
+            if name == "lm_head.weight"
+                && self.device.is_cuda()
+                && Self::mcg6_head_gemm_enabled()
+                && !MCG_HEAD_GEMM_FAILED.load(std::sync::atomic::Ordering::Relaxed)
+                && !Self::exact_packed()
+                && !Self::int8_packed()
+                && std::env::var_os("EXLLAMA_DISABLE_FUSED").is_none()
+            {
+                if let QuantWeight::Packed {
+                    trellis,
+                    suh_f16,
+                    svh_f16,
+                    codebook,
+                    layout,
+                    ..
+                } = q
+                {
+                    if Self::mcg6_head_gemm_eligible(*layout, codebook.id(), x.dtype())
+                        && x.dims() == [layout.k]
+                    {
+                        let dispatch = || {
+                            crate::fused::exllama_gemm_batch(
+                                trellis,
+                                &x.unsqueeze(0).ce()?,
+                                suh_f16,
+                                svh_f16,
+                                *layout,
+                                codebook.id(),
+                                Some(3),
+                            )
+                        };
+                        #[cfg(test)]
+                        let attempt =
+                            if std::env::var("MATCHED_MCG_HEAD_FORCE_FAIL").as_deref() == Ok("1") {
+                                Err("injected MCG head diagnostic failure".to_string())
+                            } else {
+                                dispatch()
+                            };
+                        #[cfg(not(test))]
+                        let attempt = dispatch();
+                        match attempt {
+                            Ok(y) => {
+                                static FIRST: std::sync::Once = std::sync::Once::new();
+                                FIRST.call_once(|| {
+                                    eprintln!(
+                                        "[gpu] experimental MCG 6-bpw output-head GEMM dispatched"
+                                    )
+                                });
+                                #[cfg(test)]
+                                MCG_HEAD_TEST_CALLS
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                return y.squeeze(0).ce()?.to_dtype(x.dtype()).ce();
+                            }
+                            Err(error) => {
+                                MCG_HEAD_GEMM_FAILED
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                                static FIRST_FAILURE: std::sync::Once = std::sync::Once::new();
+                                FIRST_FAILURE.call_once(|| eprintln!("[gpu] experimental MCG output-head GEMM failed ({error}); using existing fallback"));
+                            }
+                        }
+                    }
+                }
+            }
             return match q {
                 QuantWeight::Dense(w) => Self::matmul_w(w, x),
                 QuantWeight::Packed {
@@ -1357,6 +1442,18 @@ impl GpuState {
     }
 }
 
+#[cfg(feature = "gpu-cuda")]
+static MCG_HEAD_GEMM_FAILED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(test, feature = "gpu-cuda"))]
+static MCG_HEAD_TEST_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(all(test, feature = "gpu-cuda"))]
+pub(crate) fn mcg_head_test_calls() -> usize {
+    MCG_HEAD_TEST_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// One initial DeltaNet state and compact recurrence updates for a short
 /// verification block. Retaining full states per row scales poorly on 27B.
 #[cfg_attr(feature = "gpu-cuda", derive(Clone))]
@@ -1611,6 +1708,8 @@ pub(crate) struct GpuRunner {
     decode_profile: Option<[(usize, Duration); 3]>,
     #[cfg(all(test, feature = "gpu-cuda"))]
     decode_event_profile: Option<GpuDecodeEvents>,
+    #[cfg(all(test, feature = "gpu-cuda"))]
+    lm_head_inputs: Option<Vec<Tensor>>,
     mtp_profile: Option<MtpProfile>,
     /// Per-instance image prompt (multimodal requests). Forces the eager
     /// per-token path: batched prefill and CUDA graphs assume plain text.
@@ -2039,6 +2138,7 @@ impl GpuRunner {
         let _graph_eligible = !quantized
             && weights.host_embedding.is_none()
             && !GpuWeights::upstream_fp32_gemv_enabled()
+            && !GpuWeights::mcg6_head_gemm_enabled()
             && std::env::var_os("EXLLAMA_GEMM_5120X1024_GRID").is_none()
             && !state.is_paged()
             && (!weights.cfg.recurrent_fp16
@@ -2085,6 +2185,8 @@ impl GpuRunner {
             decode_profile: None,
             #[cfg(all(test, feature = "gpu-cuda"))]
             decode_event_profile: None,
+            #[cfg(all(test, feature = "gpu-cuda"))]
+            lm_head_inputs: None,
             mtp_profile: None,
             visual_prompt: None,
             #[cfg(feature = "gpu-cuda")]
@@ -2785,6 +2887,7 @@ impl GpuRunner {
             && self.mtp_profile.is_none()
             && crate::fused::mtp_verify_graph_enabled()
             && self.weights.host_embedding.is_none()
+            && !GpuWeights::mcg6_head_gemm_enabled()
             && std::env::var_os("EXLLAMA_GEMM_5120X1024_GRID").is_none()
         {
             self.score_verify_tail_graphed(&x, tile)
@@ -4515,6 +4618,15 @@ impl GpuRunner {
             .contiguous()
             .ce()?;
 
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        if checkpoints.is_some()
+            && std::env::var("MATCHED_GDN_REAL_CAPTURE").as_deref() == Ok("1")
+            && matches!(layer, 0 | 32 | 60)
+        {
+            gdn_scan::compare_real_prototype(layer, sstate, &conv_out, &g_all, &beta_all, nkh, nvh)
+                .ce()?;
+        }
+
         // As upstream does for chunked prefill, widen this layer's state
         // once and keep it FP32 until the entire pass has finished.
         let mut work_state = sstate.clone();
@@ -4872,6 +4984,10 @@ impl GpuRunner {
             return Ok(None);
         }
         let time = self.mtp_profile_start()?;
+        #[cfg(all(test, feature = "gpu-cuda"))]
+        if let Some(inputs) = &mut self.lm_head_inputs {
+            inputs.push(xf.clone());
+        }
         let logits = w.linear("lm_head.weight", &xf)?.to_dtype(DType::F32).ce()?;
         if logits.dim(0).ce()? != cfg.vocab_size {
             return Err(format!(
@@ -5506,6 +5622,7 @@ impl GpuRunner {
         let extent = cfg.context_size.min(256);
         if cfg.recurrent_fp16
             || self.weights.host_embedding.is_some()
+            || GpuWeights::mcg6_head_gemm_enabled()
             || std::env::var_os("EXLLAMA_GEMM_5120X1024_GRID").is_some()
             || self.state.is_paged()
             || self.kv_cache_mode != KvCacheMode::Fp16
@@ -5789,6 +5906,7 @@ impl GpuRunner {
     ) -> Option<(Tensor, Tensor)> {
         if self.verify_tail_failed
             || self.graph_decode
+            || GpuWeights::mcg6_head_gemm_enabled()
             || x.dtype() != DType::F32
             || x.dim(0).ok()? != 4
             || x.elem_count() > 128 * 1024
@@ -8884,6 +9002,10 @@ mod tests {
         let dir = std::env::var("EXLLAMA_TEST_PACKED_MTP_MODEL").expect("model path");
         let fixture = std::env::var("MATCHED_MTP_FIXED_HISTORY").expect("serving JSON");
         let output = std::env::var("MATCHED_MTP_FIXED_OUTPUT").expect("output path");
+        let capture_real = std::env::var("MATCHED_GDN_REAL_CAPTURE").as_deref() == Ok("1");
+        if capture_real {
+            gdn_scan::PROTOTYPE_REAL_METRICS.lock().unwrap().clear();
+        }
         let data: serde_json::Value =
             serde_json::from_slice(&std::fs::read(fixture).unwrap()).unwrap();
         assert_eq!(data["mtp"], false, "expected MTP-off fixture");
@@ -9096,6 +9218,28 @@ mod tests {
         }
         std::fs::write(output, serde_json::to_vec_pretty(&serde_json::json!({"prompt_tokens":prompt.len(),"history":&ids[..37],"recurrent_state":if compact {"fp16"} else {"fp32"},"eager_activations":format!("{:?}",r.activation_dtype),"results":results})).unwrap()).unwrap();
         eprintln!("MTP_FIXED_HISTORY_COMPLETE layers={}", eager_states.len());
+        if capture_real {
+            let metrics = gdn_scan::PROTOTYPE_REAL_METRICS.lock().unwrap();
+            assert_eq!(metrics.len(), 3, "expected three captured GDN layers");
+            assert_eq!(
+                metrics.iter().map(|m| m.layer).collect::<Vec<_>>(),
+                [0, 32, 60]
+            );
+            for m in metrics.iter() {
+                let max = m
+                    .output
+                    .max(m.state)
+                    .max(m.replay)
+                    .max(m.replacement_output)
+                    .max(m.replacement_state);
+                assert!(
+                    max <= 0.001,
+                    "real prototype screening failed at layer {}: {m:?}",
+                    m.layer
+                );
+            }
+            eprintln!("GDN_REAL_PROTOTYPE_COMPLETE layers=3");
+        }
     }
 
     /// Localize the real 27B near-tie without conflating it with a different
@@ -10066,6 +10210,356 @@ mod tests {
         )
         .unwrap();
         eprintln!("LONG_K_ALL_DOWN completed=37");
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_mcg6_head_eligibility_is_narrow() {
+        let mut layout = PackedLayout {
+            k: 2048,
+            n: 248320,
+            tiles_k: 128,
+            tiles_n: 15520,
+            words_per_tile: 96,
+            k_bits_int: 6,
+            k_half: false,
+        };
+        assert!(GpuWeights::mcg6_head_gemm_eligible(layout, 1, DType::F16));
+        assert!(!GpuWeights::mcg6_head_gemm_eligible(layout, 2, DType::F16));
+        assert!(!GpuWeights::mcg6_head_gemm_eligible(layout, 1, DType::F32));
+        layout.k_half = true;
+        assert!(!GpuWeights::mcg6_head_gemm_eligible(layout, 1, DType::F16));
+        layout.k_half = false;
+        layout.words_per_tile = 64;
+        assert!(!GpuWeights::mcg6_head_gemm_eligible(layout, 1, DType::F16));
+        layout.words_per_tile = 96;
+        layout.tiles_n -= 1;
+        assert!(!GpuWeights::mcg6_head_gemm_eligible(layout, 1, DType::F16));
+        layout.tiles_n += 1;
+        layout.n -= 128;
+        assert!(!GpuWeights::mcg6_head_gemm_eligible(layout, 1, DType::F16));
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    #[ignore = "requires CUDA, EXLLAMA_MCG6_HEAD_GEMM=1 and EXLLAMA_CUDA_GRAPH=1"]
+    fn cuda_mcg6_head_graph_and_fallback_policy() {
+        assert!(GpuWeights::mcg6_head_gemm_enabled());
+        assert_eq!(std::env::var("EXLLAMA_CUDA_GRAPH").as_deref(), Ok("1"));
+        let dev = Device::new_cuda(0).unwrap();
+        let mut r = GpuRunner::new(tiny_packed_weights(&dev, 32)).unwrap();
+        assert!(
+            !r.graph_decode,
+            "head opt-in must disable whole-forward graphs"
+        );
+        assert!(r.verify_target_extent(4, Some(3)).is_none());
+        let x = Tensor::zeros((4, r.weights.cfg.hidden_size), DType::F32, &dev).unwrap();
+        assert!(r.score_verify_tail_graphed(&x, Some(3)).is_none());
+        let before = mcg_head_test_calls();
+        r.forward(&[1, 2]).unwrap();
+        assert_eq!(
+            mcg_head_test_calls(),
+            before,
+            "unsupported synthetic shapes must fall back"
+        );
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    #[ignore = "requires 2B MCG model, EXLLAMA_MCG6_HEAD_GEMM=1 and MATCHED_MCG_HEAD_FORCE_FAIL=1"]
+    fn cuda_real_mcg_head_injected_fallback() {
+        assert!(GpuWeights::mcg6_head_gemm_enabled());
+        assert_eq!(
+            std::env::var("MATCHED_MCG_HEAD_FORCE_FAIL").as_deref(),
+            Ok("1")
+        );
+        let dir = std::env::var("EXLLAMA_TEST_PACKED_MTP_MODEL").expect("model path");
+        assert_eq!(crate::compute::init("gpu", 4), crate::compute::Backend::Gpu);
+        let mut model = crate::model::load(
+            &dir,
+            128,
+            4,
+            "packed",
+            crate::model::GpuWeightMode::Packed,
+            None,
+            crate::vision::Mode::Off,
+        )
+        .unwrap();
+        let r = (&mut *model.decoder as &mut dyn std::any::Any)
+            .downcast_mut::<crate::model::qwen35::Qwen35>()
+            .unwrap()
+            .cuda_runner_for_test();
+        let w = &r.weights;
+        let QuantWeight::Packed {
+            trellis,
+            lut,
+            lut_i8,
+            w_scale,
+            suh,
+            svh,
+            suh_f16,
+            svh_f16,
+            codebook,
+            layout,
+        } = w.q("lm_head.weight").unwrap()
+        else {
+            panic!("packed head required")
+        };
+        assert!(GpuWeights::mcg6_head_gemm_eligible(
+            *layout,
+            codebook.id(),
+            DType::F16
+        ));
+        let x = Tensor::ones(layout.k, DType::F16, &w.device).unwrap();
+        let expected = GpuWeights::packed_linear(
+            trellis, lut, lut_i8, *w_scale, suh, svh, suh_f16, svh_f16, *codebook, *layout, &x,
+        )
+        .unwrap()
+        .to_vec1::<f16>()
+        .unwrap();
+        let first = w
+            .linear("lm_head.weight", &x)
+            .unwrap()
+            .to_vec1::<f16>()
+            .unwrap();
+        assert!(MCG_HEAD_GEMM_FAILED.load(std::sync::atomic::Ordering::Relaxed));
+        let second = w
+            .linear("lm_head.weight", &x)
+            .unwrap()
+            .to_vec1::<f16>()
+            .unwrap();
+        assert_eq!(first, expected);
+        assert_eq!(second, expected);
+        assert_eq!(mcg_head_test_calls(), 0);
+        eprintln!("MCG_HEAD_INJECTED_FALLBACK_COMPLETE");
+    }
+
+    /// Compare the real 2B MCG output head's existing fallback and the
+    /// already-vendored batched GEMM route. Diagnostic only; no dispatch change.
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    #[ignore = "requires EXLLAMA_TEST_PACKED_MTP_MODEL and MATCHED_LM_HEAD_OUTPUT"]
+    fn cuda_real_mcg_lm_head_screen() {
+        use candle_core::cuda_backend::cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT;
+        assert!(
+            !GpuWeights::mcg6_head_gemm_enabled(),
+            "screen requires fallback baseline"
+        );
+        let dir = std::env::var("EXLLAMA_TEST_PACKED_MTP_MODEL").expect("model path");
+        let output = std::env::var("MATCHED_LM_HEAD_OUTPUT").expect("output path");
+        assert_eq!(crate::compute::init("gpu", 4), crate::compute::Backend::Gpu);
+        let mut model = crate::model::load(
+            &dir,
+            128,
+            4,
+            "packed",
+            crate::model::GpuWeightMode::Packed,
+            None,
+            crate::vision::Mode::Off,
+        )
+        .unwrap();
+        let runner = (&mut *model.decoder as &mut dyn std::any::Any)
+            .downcast_mut::<crate::model::qwen35::Qwen35>()
+            .unwrap()
+            .cuda_runner_for_test();
+        let w = &runner.weights;
+        let QuantWeight::Packed {
+            trellis,
+            suh_f16,
+            svh_f16,
+            codebook,
+            layout,
+            ..
+        } = w.q("lm_head.weight").expect("packed lm_head")
+        else {
+            panic!("expected packed head")
+        };
+        assert_eq!(
+            (
+                layout.k,
+                layout.n,
+                layout.k_bits_int,
+                layout.k_half,
+                codebook.id()
+            ),
+            (2048, 248320, 6, false, 1),
+            "unexpected head geometry"
+        );
+        let x: Vec<f32> = (0..layout.k)
+            .map(|i| (((i * 13) % 31) as f32 - 15.0) / 32.0)
+            .collect();
+        let x = Tensor::from_vec(x, (layout.k,), &w.device)
+            .unwrap()
+            .to_dtype(DType::F16)
+            .unwrap();
+        let xrow = x.unsqueeze(0).unwrap();
+        let run = |candidate: bool| {
+            if candidate {
+                crate::fused::exllama_gemm_batch(
+                    trellis,
+                    &xrow,
+                    suh_f16,
+                    svh_f16,
+                    *layout,
+                    codebook.id(),
+                    Some(3),
+                )
+                .unwrap()
+                .squeeze(0)
+                .unwrap()
+                .to_dtype(DType::F16)
+                .unwrap()
+            } else {
+                w.linear("lm_head.weight", &x).unwrap()
+            }
+        };
+        let Device::Cuda(device) = &w.device else {
+            panic!("CUDA model required")
+        };
+        let stream = device.cuda_stream();
+        for _ in 0..4 {
+            run(false);
+            run(true);
+        }
+        stream.synchronize().unwrap();
+        let mut times = vec![Vec::<f64>::new(); 2];
+        for rep in 0..5 {
+            for offset in 0..2 {
+                let which = (rep + offset) % 2;
+                let start = stream.record_event(Some(CU_EVENT_DEFAULT)).unwrap();
+                for _ in 0..8 {
+                    run(which == 1);
+                }
+                let end = stream.record_event(Some(CU_EVENT_DEFAULT)).unwrap();
+                times[which].push(f64::from(start.elapsed_ms(&end).unwrap()) * 1000.0 / 8.0);
+            }
+        }
+        let fallback = run(false)
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let candidate = run(true)
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert!(fallback.iter().chain(&candidate).all(|x| x.is_finite()));
+        std::fs::write(output,serde_json::to_vec(&serde_json::json!({"k":layout.k,"n":layout.n,"bits":layout.k_bits_int,"codebook":codebook.id(),"fallback_times_us":times[0],"candidate_times_us":times[1],"fallback":fallback,"candidate":candidate})).unwrap()).unwrap();
+        eprintln!("MCG_LM_HEAD_SCREEN_COMPLETE n={}", layout.n);
+    }
+
+    /// Compare the head candidate on actual forced-history decoder activations.
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    #[ignore = "requires 2B MCG model and MATCHED_LM_HEAD_HISTORY_OUTPUT"]
+    fn cuda_real_mcg_lm_head_forced_history() {
+        assert!(
+            !GpuWeights::mcg6_head_gemm_enabled(),
+            "history diagnostic requires fallback baseline"
+        );
+        let dir = std::env::var("EXLLAMA_TEST_PACKED_MTP_MODEL").expect("model path");
+        let output = std::env::var("MATCHED_LM_HEAD_HISTORY_OUTPUT").expect("output path");
+        assert_eq!(crate::compute::init("gpu", 4), crate::compute::Backend::Gpu);
+        let mut model = crate::model::load_with_kv(
+            &dir,
+            1024,
+            4,
+            "packed",
+            crate::model::GpuWeightMode::Packed,
+            crate::kv_cache_quant::Mode::Fp16,
+            None,
+            false,
+            None,
+            crate::vision::Mode::Off,
+            None,
+            true,
+        )
+        .unwrap();
+        let r = (&mut *model.decoder as &mut dyn std::any::Any)
+            .downcast_mut::<crate::model::qwen35::Qwen35>()
+            .unwrap()
+            .cuda_runner_for_test();
+        assert_eq!(r.activation_dtype, DType::F16);
+        let prompt = [9419, 11, 1814, 0, 198, 64, 65, 66].repeat(4);
+        r.forward_chunk(&prompt, true).unwrap();
+        r.lm_head_inputs = Some(Vec::new());
+        let mut logits = Vec::new();
+        for i in 0..32 {
+            r.forward_logits(&[prompt[i % 8]], true).unwrap();
+            logits.push(r.state.logits.as_ref().unwrap().clone());
+        }
+        let inputs = r.lm_head_inputs.take().unwrap();
+        assert_eq!(inputs.len(), 32);
+        let w = &r.weights;
+        let QuantWeight::Packed {
+            trellis,
+            suh_f16,
+            svh_f16,
+            codebook,
+            layout,
+            ..
+        } = w.q("lm_head.weight").unwrap()
+        else {
+            panic!("expected packed head")
+        };
+        assert_eq!(
+            (
+                layout.k,
+                layout.n,
+                layout.k_bits_int,
+                layout.k_half,
+                codebook.id()
+            ),
+            (2048, 248320, 6, false, 1)
+        );
+        let mut results = Vec::new();
+        for (i, (x, expected)) in inputs.iter().zip(&logits).enumerate() {
+            let y = crate::fused::exllama_gemm_batch(
+                trellis,
+                &x.unsqueeze(0).unwrap(),
+                suh_f16,
+                svh_f16,
+                *layout,
+                codebook.id(),
+                Some(3),
+            )
+            .unwrap()
+            .squeeze(0)
+            .unwrap()
+            .to_dtype(DType::F16)
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+            let expected = expected.to_vec1::<f32>().unwrap();
+            let mut max = 0.0f32;
+            let mut sq = 0.0f64;
+            let mut different = 0usize;
+            for (&a, &b) in y.iter().zip(&expected) {
+                assert!(a.is_finite() && b.is_finite());
+                let d = (a - b).abs();
+                max = max.max(d);
+                sq += f64::from(d).powi(2);
+                different += usize::from(a != b);
+            }
+            let top = |v: &[f32]| {
+                let mut idx: Vec<usize> = (0..v.len()).collect();
+                idx.sort_unstable_by(|&a, &b| v[b].total_cmp(&v[a]));
+                (idx[0], v[idx[0]] - v[idx[1]])
+            };
+            let (candidate_id, candidate_margin) = top(&y);
+            let (baseline_id, baseline_margin) = top(&expected);
+            results.push(serde_json::json!({"step":i,"max_abs":max,"rms":(sq/y.len() as f64).sqrt(),"different":different,"candidate_id":candidate_id,"baseline_id":baseline_id,"candidate_margin":candidate_margin,"baseline_margin":baseline_margin}));
+        }
+        std::fs::write(
+            output,
+            serde_json::to_vec_pretty(&serde_json::json!({"prompt":prompt,"steps":results}))
+                .unwrap(),
+        )
+        .unwrap();
+        eprintln!("MCG_LM_HEAD_HISTORY_COMPLETE steps=32");
     }
 
     /// Same real weights and fixed FP16 inputs as qwen35_projection_shapes.py.

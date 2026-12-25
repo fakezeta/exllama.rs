@@ -6,6 +6,7 @@ Run alongside the Rust `cuda_matched_decode_benchmark` opt-in test. Both use
 FP16 recurrent state/KV, 1024 cache tokens, identical teacher-forced token
 IDs and host argmax, synchronizing and transferring full logits every step.
 """
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -41,9 +42,23 @@ prompt = [9419, 11, 1814, 0, 198, 64, 65, 66] * 4
 profile = os.environ.get('MATCHED_DECODE_PROFILE') == '1'
 event_profile = os.environ.get('MATCHED_GPU_EVENT_PROFILE') == '1'
 kernel_trace = os.environ.get('MATCHED_KERNEL_TRACE') == '1'
-if sum((profile, event_profile, kernel_trace)) > 1:
+cupti_dll = os.environ.get('MATCHED_CUPTI_DLL')
+cupti = None
+if cupti_dll:
+    cupti_output = Path(os.environ['MATCHED_CUPTI_OUTPUT'])
+    if cupti_output.exists():
+        raise ValueError('CUPTI output already exists')
+    if os.name == 'nt':
+        # Python's DLL loader does not reliably search PATH for dependencies.
+        cupti_dependency_dir = os.add_dll_directory(os.environ['MATCHED_CUPTI_DEPENDENCIES'])
+    cupti = ctypes.CDLL(cupti_dll)
+    cupti.cupti_probe_start.argtypes = [ctypes.c_char_p]
+    cupti.cupti_probe_start.restype = ctypes.c_int
+    cupti.cupti_probe_stop.argtypes = []
+    cupti.cupti_probe_stop.restype = ctypes.c_int
+if sum((profile, event_profile, kernel_trace, cupti is not None)) > 1:
     raise ValueError('choose one profiler')
-if (profile or event_profile or kernel_trace) and (os.environ.get('MATCHED_LAYER_TRACE_INDEX') or os.environ.get('MATCHED_INJECT_MODE')):
+if (profile or event_profile or kernel_trace or cupti is not None) and (os.environ.get('MATCHED_LAYER_TRACE_INDEX') or os.environ.get('MATCHED_INJECT_MODE')):
     raise ValueError('profile cannot be combined with tracing or injection')
 profile_active = [False]
 profile_stats = {'gdn':[0,0.0], 'attention':[0,0.0], 'mlp':[0,0.0]}
@@ -327,6 +342,9 @@ with torch.inference_mode():
     kernel_profiler = None
     kernel_summary = None
     for i in range(64):
+        if cupti is not None and i == 8:
+            if cupti.cupti_probe_start(os.fsencode(cupti_output)) != 0:
+                raise RuntimeError('CUPTI start failed')
         if kernel_trace and i == 8:
             kernel_profiler = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA])
             kernel_profiler.start()
@@ -346,6 +364,9 @@ with torch.inference_mode():
                 event_stats[phase][1] += begin.elapsed_time(end)
             pending_events.clear()
         step_seconds.append(time.perf_counter() - step_start)
+        if cupti is not None and i == 15:
+            if cupti.cupti_probe_stop() != 0:
+                raise RuntimeError('CUPTI stop or record collection failed')
         if kernel_trace and i == 15:
             kernel_profiler.stop()
             summary = {}

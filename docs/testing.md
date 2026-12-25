@@ -140,6 +140,53 @@ comparisons.
 
 #### Packed MTP rollback on CUDA
 
+The standalone rollback-scan prototype is development-only; it is not linked
+into the server. With CUDA and a C++ toolchain installed, generate the source
+under `tests/` so its relative includes resolve, then run the synthetic prefix
+checks (the generated `.cu` and binaries are disposable):
+
+```sh
+python3 tests/gdn_rollback_scan_extract.py tests/gdn_rollback_scan_generated.cu
+nvcc -std=c++17 -arch=sm_80 -O3 tests/gdn_rollback_scan_generated.cu -o /tmp/gdn_rollback_scan
+/tmp/gdn_rollback_scan
+nvcc -std=c++17 -arch=compute_80 -O3 -ptx tests/gdn_rollback_scan_generated.cu -o /tmp/gdn_rollback_scan.ptx
+ptxas -arch=sm_80 /tmp/gdn_rollback_scan.ptx -o /tmp/gdn_rollback_scan.cubin
+compute-sanitizer --tool memcheck --error-exitcode 99 /tmp/gdn_rollback_scan
+compute-sanitizer --tool racecheck --error-exitcode 99 /tmp/gdn_rollback_scan
+rm tests/gdn_rollback_scan_generated.cu
+```
+
+The standalone program checks candidate-owned rollback against its own prefix
+states and the existing fused scan on synthetic inputs. To compare the same
+prototype with the packed verification recurrence on synthetic inputs, use
+the generated PTX with the opt-in Rust CUDA test:
+
+```sh
+MATCHED_GDN_PROTOTYPE_PTX=/tmp/gdn_rollback_scan.ptx \
+  cargo test --release --locked --features gpu-cuda cuda_gdn_prototype_matches_packed_recurrence \
+  -- --ignored --nocapture --test-threads=1
+```
+
+For the real 27B layer-input screen, additionally set
+`MATCHED_GDN_REAL_CAPTURE=1`, `MATCHED_GDN_PROTOTYPE_PTX` as above,
+`EXLLAMA_TEST_PACKED_MTP_MODEL`, `MATCHED_MTP_FIXED_HISTORY` to an MTP-off
+serving JSON fixture, and `MATCHED_MTP_FIXED_OUTPUT` to an output path; run
+`cuda_real_mtp_fixed_history_compare -- --ignored --nocapture --test-threads=1`.
+Set `MATCHED_GDN_CAPTURE_DIR` to an existing empty directory to save each
+captured layer's input and state as safetensors (existing captures are not
+overwritten). The current prototype is **expected to fail** the predeclared
+0.001 real-input screen. To replay saved inputs without the model, set
+`MATCHED_GDN_INPUT_DIR` to that directory and run either
+`cuda_gdn_prototype_captured_real_inputs` (the same failing screen) or
+`cuda_gdn_prototype_real_precision_attribution` (diagnostic beta/output and
+state-precision variants), or `cuda_gdn_prototype_real_boundary_attribution`
+(element counts and comparison with packed-update replay), each with
+`--ignored`. The captured-input screen accepts
+`MATCHED_GDN_PROTOTYPE_VARIANT=both-f32` or `both-f32-state` for the
+FP32-beta/output candidates; their numerical gate is also expected to fail.
+These are operation-level diagnostics, not full-decoder parity or a serving
+benchmark.
+
 ```sh
 cargo test --release --locked --features gpu-cuda cuda_packed_mtp_forced_prefix_parity \
   -- --test-threads=1

@@ -34,7 +34,7 @@ models = {'2B': base['G5A_MODEL_2B'], '27B': base['G5A_MODEL_27B']}
 selected_models = set(base.get('MATCHED_MODELS', '2B,27B').split(','))
 modes = base.get('MATCHED_MODES', 'upstream,upstream-no-bc,rust-eager,rust-graph').split(',')
 repeats = int(base.get('MATCHED_REPEATS', '2'))
-if selected_models - models.keys() or set(modes) - {'upstream', 'upstream-no-bc', 'rust-eager', 'rust-graph', 'rust-upstream4', 'rust-cpu-embed', 'rust-paired', 'rust-combined'} or repeats < 1:
+if selected_models - models.keys() or set(modes) - {'upstream', 'upstream-no-bc', 'rust-eager', 'rust-graph', 'rust-upstream4', 'rust-cpu-embed', 'rust-paired', 'rust-combined', 'rust-mcg-head-probe'} or repeats < 1:
     raise SystemExit('invalid MATCHED_MODELS, MATCHED_MODES, or MATCHED_REPEATS')
 for label, model in models.items():
     if label not in selected_models:
@@ -43,12 +43,19 @@ for label, model in models.items():
         for mode in (modes if repeat % 2 == 0 else list(reversed(modes))):
             name=f'{label}-{mode}-{repeat}'
             env=dict(base)
+            env.pop('MATCHED_MCG_HEAD_TEST_ONLY', None)
+            env.pop('EXLLAMA_MCG6_HEAD_GEMM', None)
             result=(out/(name+'.json')).resolve()
             if mode.startswith('upstream'):
                 if mode == 'upstream-no-bc':
                     env.update(EXL3_BC_GDN='0', EXL3_BC_ATTN='0')
                 cmd=[sys.executable, 'tests/qwen35_upstream_decode_bench.py',model,str(result)]
             else:
+                if mode == 'rust-mcg-head-probe':
+                    if label != '2B':
+                        raise ValueError('MCG output-head probe is limited to the 2B fixture')
+                    env['MATCHED_MCG_HEAD_TEST_ONLY'] = '1'
+                    env['EXLLAMA_MCG6_HEAD_GEMM'] = '1'
                 if mode in ('rust-cpu-embed','rust-combined'):
                     env['EXLLAMA_GPU_EMBEDDING_CPU'] = '1'
                 if mode in ('rust-upstream4','rust-paired','rust-combined'):

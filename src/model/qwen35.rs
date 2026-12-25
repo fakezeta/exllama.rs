@@ -17,6 +17,10 @@ use crate::json::Json;
 use crate::tensor::{dot, matmul_t, F16Matrix, Matrix};
 use crate::vision::{self, PromptToken};
 
+#[cfg(all(test, feature = "gpu-cuda", target_os = "windows"))]
+#[path = "cupti_test.rs"]
+mod cupti_test;
+
 pub struct Qwen35Config {
     pub num_layers: usize,
     pub hidden_size: usize,
@@ -3155,6 +3159,20 @@ mod tests {
                     && std::env::var("EXLLAMA_CUDA_GRAPH").as_deref() == Ok("0")),
             "profile requires untraced eager mode"
         );
+        #[cfg(target_os = "windows")]
+        let cupti = super::cupti_test::Probe::from_env();
+        #[cfg(target_os = "windows")]
+        if cupti.is_some() {
+            assert!(
+                !profile && !event_profile && trace_index.is_none() && inject.is_none(),
+                "CUPTI needs untraced decode"
+            );
+            assert_eq!(
+                std::env::var("EXLLAMA_CUDA_GRAPH").as_deref(),
+                Ok("0"),
+                "CUPTI requires eager decode"
+            );
+        }
         let memory_profile = std::env::var("MATCHED_GPU_MEMORY_PROFILE").as_deref() == Ok("1");
         let mut memory_snapshots = Vec::new();
         if memory_profile {
@@ -3167,6 +3185,12 @@ mod tests {
         let mut step_seconds = Vec::new();
         let start = std::time::Instant::now();
         for i in 0..64 {
+            #[cfg(target_os = "windows")]
+            if i == 8 {
+                if let Some(probe) = &cupti {
+                    probe.start();
+                }
+            }
             if profile && i == 8 {
                 model.gpu.as_mut().unwrap().begin_decode_profile_for_test();
             }
@@ -3226,8 +3250,22 @@ mod tests {
             }
             token = argmax(&logits);
             step_seconds.push(step_start.elapsed().as_secs_f64());
+            #[cfg(target_os = "windows")]
+            if i == 15 {
+                if let Some(probe) = &cupti {
+                    probe.stop();
+                }
+            }
         }
         let elapsed = start.elapsed().as_secs_f64();
+        if std::env::var("MATCHED_MCG_HEAD_TEST_ONLY").as_deref() == Ok("1") {
+            let calls = crate::gpu::mcg_head_test_calls();
+            assert!(
+                calls >= 64,
+                "expected candidate output-head dispatch on decode"
+            );
+            eprintln!("MCG_HEAD_TEST_DISPATCH calls={calls}");
+        }
         let decode_profile = if profile {
             model.gpu.as_mut().unwrap().take_decode_profile_for_test()
         } else {

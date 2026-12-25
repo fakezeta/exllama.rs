@@ -4739,6 +4739,44 @@ impl CustomOp2 for FusedExllamaGemv {
             };
             match launched {
                 Ok(_) => {
+                    #[cfg(test)]
+                    if std::env::var_os("MATCHED_GEMV_DISPATCH_TRACE").is_some() {
+                        static SEEN: std::sync::OnceLock<
+                            std::sync::Mutex<
+                                std::collections::HashSet<(
+                                    usize,
+                                    usize,
+                                    usize,
+                                    usize,
+                                    usize,
+                                    u32,
+                                    bool,
+                                )>,
+                            >,
+                        > = std::sync::OnceLock::new();
+                        let key = (
+                            self.layout.k,
+                            self.layout.n,
+                            self.layout.k_bits_int,
+                            self.cb,
+                            self.cfg,
+                            grid,
+                            self.half_out,
+                        );
+                        if SEEN
+                            .get_or_init(Default::default)
+                            .lock()
+                            .unwrap()
+                            .insert(key)
+                        {
+                            let actual_entry = if self.half_out {
+                                entry.replacen("ELb1E", "ELb0E", 1)
+                            } else {
+                                entry.to_string()
+                            };
+                            eprintln!("EAGER_GEMV_DISPATCH k={} n={} bits={} cb={} cfg={} grid={} threads={} coop={} half_out={} entry={}",self.layout.k,self.layout.n,self.layout.k_bits_int,self.cb,self.cfg,grid,threads,coop,self.half_out,actual_entry);
+                        }
+                    }
                     return Ok((out, (self.layout.n,).into()));
                 }
                 Err(e) => {
@@ -7386,6 +7424,65 @@ fn check_cuda_packed_batch_tiles(verify: bool) {
                     "shape={shape} cb={cb:?} bits={bits} half={half} rows={rows} n={n} value {i}: got {g}, expected {e}");
             }
         }
+    }
+}
+
+/// Verify independent 6-bpw MCG GEMM scratch under concurrent streams.
+#[cfg(all(test, feature = "gpu-cuda"))]
+#[test]
+fn cuda_mcg6_gemm_concurrent_streams() {
+    use std::sync::{Arc, Barrier};
+    let layout = PackedLayout {
+        k: 256,
+        n: 512,
+        tiles_k: 16,
+        tiles_n: 32,
+        words_per_tile: 96,
+        k_bits_int: 6,
+        k_half: false,
+    };
+    let words: Vec<u32> = (0..layout.tiles_k * layout.tiles_n * layout.words_per_tile / 2)
+        .map(|i| (i as u32).wrapping_mul(0x9e3779b9).rotate_left(11))
+        .collect();
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for lane in 0..4 {
+        let words = words.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let device = candle_core::Device::new_cuda(0).expect("CUDA device");
+            let trellis = Tensor::from_vec(
+                words,
+                layout.tiles_k * layout.tiles_n * layout.words_per_tile / 2,
+                &device,
+            )
+            .unwrap();
+            let x: Vec<f32> = (0..layout.k)
+                .map(|i| (((i * 13 + lane * 7) % 31) as f32 - 15.0) / 32.0)
+                .collect();
+            let x = Tensor::from_vec(x, (1, layout.k), &device)
+                .unwrap()
+                .to_dtype(DType::F16)
+                .unwrap();
+            let suh = Tensor::ones(layout.k, DType::F16, &device).unwrap();
+            let svh = Tensor::ones(layout.n, DType::F16, &device).unwrap();
+            let values = |x: Tensor| x.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let expected =
+                values(exllama_gemm_batch(&trellis, &x, &suh, &svh, layout, 1, Some(3)).unwrap());
+            barrier.wait();
+            let mut pending = Vec::new();
+            for _ in 0..24 {
+                pending.push(
+                    exllama_gemm_batch(&trellis, &x, &suh, &svh, layout, 1, Some(3)).unwrap(),
+                );
+            }
+            for output in pending {
+                assert_eq!(values(output), expected, "lane {lane} output mismatch");
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
     }
 }
 

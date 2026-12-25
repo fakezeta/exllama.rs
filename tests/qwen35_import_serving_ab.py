@@ -118,12 +118,14 @@ for model, path in models.items():
     long_k_ab = os.environ.get('MATCHED_LONG_K_AB') == '1'
     long_pair_ab = os.environ.get('MATCHED_LONG_PAIR_AB') == '1'
     long_pair_embed_ab = os.environ.get('MATCHED_LONG_PAIR_EMBED_AB') == '1'
+    mcg_head_ab = os.environ.get('MATCHED_MCG_HEAD_AB') == '1'
     mtp_cpu_only = os.environ.get('MATCHED_MTP_CPU_ONLY') == '1'
     cpu_only = os.environ.get('MATCHED_CPU_EMBED_ONLY') == '1'
     if mtp_cpu_only and not (mtp and long_pair_embed_ab): raise SystemExit('MATCHED_MTP_CPU_ONLY requires MTP and long-pair embedding A/B')
     if cpu_only and not long_pair_embed_ab: raise SystemExit('MATCHED_CPU_EMBED_ONLY requires long-pair embedding A/B')
-    if sum((pair_ab,embedding_ab,four_way,ptx_arch_ab,baseline_only,grid_ab,long_k_ab,long_pair_ab,long_pair_embed_ab)) > 1: raise SystemExit('choose one A/B')
-    modes = (['cpu-embed'] if cpu_only else
+    if sum((pair_ab,embedding_ab,four_way,ptx_arch_ab,baseline_only,grid_ab,long_k_ab,long_pair_ab,long_pair_embed_ab,mcg_head_ab)) > 1: raise SystemExit('choose one A/B')
+    modes = (['baseline','mcg-head'] if mcg_head_ab else
+             ['cpu-embed'] if cpu_only else
              ['cpu-embed','long-pair-cpu-s4'] if mtp_cpu_only else
              ['baseline','cpu-embed','long-pair-s4','long-pair-cpu-s4'] if long_pair_embed_ab else
              ['baseline','import-s4','pair-s4','long-k-s4','long-pair-s4'] if long_pair_ab else
@@ -147,6 +149,9 @@ for model, path in models.items():
             env.pop('EXLLAMA_UPSTREAM_FP32_GEMV_LONG_K', None)
             env.pop('EXLLAMA_GPU_EMBEDDING_CPU', None)
             env.pop('EXLLAMA_GEMM_5120X1024_GRID', None)
+            env.pop('EXLLAMA_MCG6_HEAD_GEMM', None)
+            if mode == 'mcg-head':
+                env['EXLLAMA_MCG6_HEAD_GEMM'] = '1'
             if os.environ.get('MATCHED_DEBUG') == '1':
                 env['EXLLAMA_DEBUG'] = '1'
             if mtp:
@@ -173,13 +178,13 @@ for model, path in models.items():
                     env['EXLLAMA_MTP_ADAPTIVE'] = '0'
             if grid_ab and mode.startswith('grid-'):
                 env['EXLLAMA_GEMM_5120X1024_GRID'] = mode.split('-')[1]
-            if four_way or ptx_arch_ab or baseline_only or grid_ab or long_k_ab or long_pair_ab or long_pair_embed_ab:
+            if four_way or ptx_arch_ab or baseline_only or grid_ab or long_k_ab or long_pair_ab or long_pair_embed_ab or mcg_head_ab:
                 for key in ('EXLLAMA_PACKED_EXACT','EXLLAMA_PACKED_INT8','EXLLAMA_PACKED_F16',
                             'EXLLAMA_PACKED_DP4A','EXLLAMA_DISABLE_FUSED'):
                     env.pop(key,None)
             if mode in ('cpu-embed','combined','long-pair-cpu-s4'):
                 env['EXLLAMA_GPU_EMBEDDING_CPU'] = '1'
-            if mode not in ('baseline','cpu-embed','ptx-sm80','ptx-sm120','grid-32','grid-36'):
+            if mode not in ('baseline','cpu-embed','ptx-sm80','ptx-sm120','grid-32','grid-36','mcg-head'):
                 env['EXLLAMA_UPSTREAM_FP32_GEMV'] = '1'
                 env['EXLLAMA_UPSTREAM_FP32_GEMV_KSPLIT'] = ('4' if mode in ('pair','combined') else
                     '1' if mode == 'import' else mode.split('-s', 1)[1])

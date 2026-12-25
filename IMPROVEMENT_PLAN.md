@@ -1,100 +1,180 @@
 # Improvement Plan — exllama.rs
 
-This is the source of truth for open priorities and acceptance criteria.
-For implementation details, see the [architecture guide](docs/architecture.md);
-for the historical checklist, see the [archive](docs/archive/todo.md).
-
-> **Status (v0.21.0):** Adds opt-in CPU-resident CUDA embeddings and
-> experimental pinned-upstream FP32 and paired gate/up GEMV paths; defaults
-> remain unchanged. Graph replay and Qwen4 production dispatch remain gated.
-> Matched four-way benchmarks and open parity/VRAM limits are recorded below.
->
-> **Status (v0.20.0):** Adds YaRN/RoPE context extension and FP16/BF16
-> recurrent-state storage, with the FP16 default on GPU and the matched
-> 9B/27B and long-context YaRN measurements. See the [G6 record](#g6--decoder-math-and-state-parity-m).
->
-> **Status (v0.19.0):** Adds opt-in prompt lookup, experimental confidence
-> gates for MTP drafting, streaming loop-detection metadata, and external
-> dense Qwen3.5 drafting. Existing defaults are unchanged. See the
-> [G4 results](#g4--speculation-breadth-and-generation-guards-l).
->
-> **Status (v0.18.0):** CUDA KV supports quantized 2–8-bit K/V widths
-> with MTP, opt-in shared paging and replay eviction, and RAM/SSD text
-> offload. Defaults remain FP16 KV and unchanged scheduling.
->
-> **Status (v0.17.0):** Dense Qwen3.5 supports still-image chat through a
-> config-driven Qwen-vision-family tower with deepstack taps and the
-> image-prefill reset fix, plus GPU-first MTP with CPU fallback. Eligible
-> explicit CUDA `--mtp` runs default to guarded packed verification and target
-> graphs, with eager verification opt-out. Official builds retain Hugging Face
-> tokenization and checkpoint chat templates. Text-only CPU F32 prefill batches
-> projections when eligible; supported backends batch decode by default with
-> multiple instances. CUDA packed prefill and eager FP16 remain the defaults
-> for eligible text paths; graph replay is experimental.
-> Eligible CUDA text prefill defaults to FlashAttention 2 for full attention
-> and [Flash Linear Attention](#flash-linear-attention-for-cuda-text-prefill)
-> for all dense Qwen3.5 Gated DeltaNet layouts. The packed 2B and 9B prompt
-> suites matched greedy tokens in all 13 cases each, and the packed 27B
-> measured 2.88× faster prefill at 1,401 tokens with matched greedy output.
-> Eligible GPU MTP text prompts now use batched prefill. The CLI exposes
-> separate prompt chunk and cross-request decode batch sizes. The CUDA server
-> uses an explicit stream across request threads to keep GPU work ordered. The
-> opt-in `grammar` feature adds llguidance-backed constrained decoding:
-> `response_format: json_schema` guarantees schema-valid output, and strict
-> tool-argument values are masked against their schemas by a host-side state
-> machine around the Qwen `<tool_call>` protocol.
+exllama.rs is a native Rust inference server for Qwen3.5 EXL3 checkpoints.
+CPU is the default build; CUDA is opt-in. We use pinned upstream ExLlamaV3
+as a reference for behavior and performance, not as a runtime dependency.
+This document owns priorities, acceptance criteria, and benchmark evidence.
+See the [README](README.md) for usage, [testing guide](docs/testing.md) for
+validation, [architecture guide](docs/architecture.md) for internals, and
+[release notes](docs/archive/release-notes.md) for what shipped.
 
 ## Current state
 
-- Branch `main`, release version `0.21.0`.
-- v0.15.1 layout validation: default features **152 passed / 12 ignored**;
-  `gpu` (Candle CPU device) **201 / 12**. The native Windows build on the
-  RTX 5060 Ti passed layout dispatch and both targeted CUDA FLA tests across
-  all four bundles. The broader v0.15.0 validation passed **158 / 14** with
-  both HF features and **25 / 5** in the serial CUDA suite. Building a
-  release archive does not exercise a real device.
-- Earlier CUDA measurements: the 0c CUDA A/B
-  passed on both 2B checkpoints and the packed 27B. The serial `cuda_` suite
-  passed **15/15** on the RTX 5060 Ti (14 device tests and the decode-policy
-  test), including both 0c parity tests. The v0.11.0 Windows release build
-  with `gpu-cuda,hf-tokenizer,hf-chat-template` also passed **15/15** serial
-  CUDA tests and one packed chat smoke on each 2B checkpoint (25 prompt /
-  16 generated tokens, checkpoint templates loaded). These smoke runs are
-  not throughput benchmarks or upstream output comparisons.
-- **CUDA-graph decode is opt-in** (`EXLLAMA_CUDA_GRAPH=1`). The single-token
-  forward is captured with a persistent `GraphCtx` + kept
-  intermediates + default-pool `RELEASE_THRESHOLD=u64::MAX`
-  + `disable_event_tracking()`, and replayed per token (see the completed-work
-  entry below). Packed graph replay is experimental; see the acceptance
-  criteria below. Formatting and Clippy are verified on the default and
-  `gpu` builds; `gpu-cuda` requires the CUDA host.
-- GPU host: `192.168.178.46`, user `fakez`, Windows, RTX 5060 Ti 16 GB (sm_120),
-  CUDA 13 toolkit with `ptxas`. Use the real toolchain binaries:
-  `C:\Users\fakez\.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin\cargo.exe`
-  with `RUSTC` set to the matching `rustc.exe`; put MSVC `bin\Hostx64\x64`
-  ahead of `Hostx86\x86` in `PATH`. Test model:
-  `D:\Apps\AI\llama-swap\exllama.rs\qwen3.8_2` (2B, 8 bpw, MCG, tied embeddings).
-  Scratch build: `C:\Users\fakez\exllama-ab`.
-
----
+- **Released:** v0.21.0. FP16 recurrent state is the GPU default; FP32 is a
+  diagnostic option. The imported FP32 projection kernels, paired gate/up
+  projections, CPU embedding placement, and narrow 6-bpw MCG output-head GEMM
+  are experimental opt-ins.
+- **MTP:** multi-token prediction drafts tokens and verifies them with the
+  target model. It is explicitly enabled via `--mtp`; eligible CUDA runs
+  can verify a block together, subject to memory admission, with eager
+  verification as a fallback. After v0.21.0, `main` fixed a CUDA replay error
+  when keeping only the first token of a block. Synthetic and 27B
+  fixed-prefix regressions support the fix. Packed versus eager output
+  parity remains open: one earlier non-tied serving divergence stopped
+  reproducing at that token, but the fixed-history bicycle near-tie remains.
+- **Graphs:** ordinary single-token CUDA graph decode remains opt-in. MTP
+  verification graphs are a separate feature with layout and admission gates;
+  the compact FP16 recurrent layout does not use target-layer replay.
+- **Qwen4 MoE:** approved correctness pilot only. Real-weight expert and
+  n-gram checks have passed on limited fixtures; the complete decoder is
+  not yet enabled for production.
 
 ## Open priorities
 
-**Execution order:** The G5a compact correctness gate and the model-owned
-runtime boundary have landed; graphs remain opt-in. The matched upstream
-benchmark below makes **closing the upstream-aligned Qwen3.5 decode and VRAM
-performance gap the next priority**, alongside the approved Qwen4 correctness
-pilot. Focus on matched-boundary projection/fusion, launch and allocation
-attribution, then benchmark justified changes with output parity and memory
-measurements. The first FP32 GEMV import stays experimental; its performance
-and parity limits remain promotion gates, not a reason to block unrelated
-performance work. A baseline near-tie was traced to autotuned GEMM grid
-selection, but no faulty kernel or link to the throughput gap was established.
-Treat that as a bounded reproducibility finding, not a normal-inference blocker;
-defer further fixed-grid promotion and broad determinism work unless needed for
-a specific benchmark or required parity gate. Retain the opt-in grid policy
-for now; its maintenance value can be decided separately. G5b batch scaling,
-G5c quantized-KV/MTP and graph correctness gates remain open.
+| Workstream | Next step | What would justify moving forward |
+| --- | --- | --- |
+| [Qwen3.5 decode and VRAM](#upstream-aligned-qwen35-decode-benchmark-driven-port-plan) | **Main performance priority.** Measure projections, launch gaps, and allocations against pinned upstream with matched boundaries. Keep non-MTP work independent. | Reproducible decode gain with output checks and GPU/host memory accounting; no promotion based on a hot-weight microbenchmark alone. |
+| [Qwen4 decoder pilot](#upstream-aligned-architecture-and-import-roadmap) | In parallel, integrate and validate the missing decoder components against pinned upstream. | Real-weight operation and end-to-end parity, including continuation, before production dispatch. |
+| [Packed MTP verification](#mtp-scan-prototype--on-hold) | **Prototype on hold:** the test-only recurrent scan failed its predeclared real-input state gate. Avoid further near-tie investigation without a concrete hypothesis. | Prefix/state correctness first; matched performance and broader packed/eager parity before changing defaults. |
+| [CUDA runtime gates (G5)](#g5--decode-graphs-batch-scale-and-aot-attention-l) | Continue long graph replay and recapture, VRAM-guarded batch scaling, AOT attention, and quantized KV/MTP validation. | Correct outputs and state across replay/recapture, with measured throughput and memory limits. |
+
+Do not reopen broad dtype, dispatch, or determinism sweeps without a specific
+hypothesis. Ordinary decode's autotuned-grid near-tie is a reproducibility
+finding, not a proven faulty kernel or a blocker for unrelated optimization.
+
+### MTP scan prototype — on hold
+
+Queued CUDA-event measurements on the 27B fixture put recurrence, output
+assembly, and checkpoint handling at about **1.10 s** across 31 verification
+batches, versus **0.74 s** for convolution and gate preparation. These are
+stream intervals, not kernel-only timings. Forced QTIP improved some isolated
+projections but did not improve serving. Recurrence was therefore selected for
+a test-only scan prototype, but it failed the real-input correctness gate;
+the measurements do not establish a serving speedup.
+
+1. **Correctness first.** Keep the candidate test-only. A standalone CUDA
+   prototype now emits compact rollback updates from its own Gated DeltaNet
+   (GDN) scan. On one synthetic fixture, widths 2–4 and all 12 prefix lengths
+   passed candidate-owned rollback and rejected-suffix replacement checks;
+   max state error was 0.0000153 under a predetermined 0.001 limit. Its
+   forward state and outputs matched the existing fused scan bitwise for that
+   fixture. `sm_80` PTX assembly, Compute Sanitizer memcheck and racecheck
+   passed (zero errors/hazards). An opt-in Rust/CUDA operation-level screen
+   additionally compared the prototype against today's packed per-position
+   recurrence from identical synthetic inputs and states: 27 nonzero-prefix
+   cases across head layouts (2,4), (4,16), and (16,48), widths 2–4, plus
+   immediate-rejection and rejected-suffix replacement continuations. All
+   outputs were finite and below the predetermined 0.001 absolute screening
+   bound; observed maxima were 0.0001203 for prefix state, 0.0000846 for
+   output, 0.0000306 for candidate-owned replay, and 0.0001619 for a
+   replacement state. The latter test also passed memcheck. These were not a
+   promotion tolerance, realistic-state validation, or full-decoder parity.
+
+   **Real-model gate failed; do not benchmark or promote this prototype.** A
+   fixed-history 27B run captured the real four-row input and initial state at
+   GDN layers 0, 32, and 60, and compared the candidate with the current packed
+   recurrence using the same inputs. The predetermined 0.001 absolute screen
+   failed: layer 0 max output/state/replacement-output/replacement-state
+   differences were 0.02008/0.02359/0.03021/0.02548; layer 60 state and
+   replacement state also exceeded the bound (0.00110 and 0.00135). Layer 32
+   stayed below the bound. Candidate-owned replay max error was 0.0000611,
+   so that check passed on these captures, but it does not establish parity
+   with the current packed path. The candidate uses BF16 gate/output values
+   whereas the current recurrence uses FP32; arithmetic and rounding also
+   differ. These are hypotheses, not an attribution. Diagnose the numerical
+   difference using saved/reproducible real inputs and an explicit reference;
+   do not relax the gate after observing these results. The test deliberately
+   failed after recording all three layers. Artifacts `gdn-prototype-real`;
+   synthetic artifacts `gdn-rollback-prototype` and `gdn-prototype-packed`.
+
+   **Real-input precision attribution:** captured layer 0/32/60 inputs are
+   now saved as separate safetensors under `gdn-prototype-real-captures`; an
+   offline test reproduces the failed original gate without loading the model.
+   Four test-only scan variants changed beta input and output precision
+   independently on those identical tensors. At layer 0, original
+   BF16-beta/BF16-output versus FP32 packed recurrence had max output/state
+   differences 0.02008/0.02359. FP32 beta with BF16 output gave
+   0.02008/0.00765; BF16 beta with FP32 output gave 0.001144/0.02359; both
+   FP32 gave 0.000000954/0.00765. The scan stores the state in FP16 while the
+   packed reference retains FP32 internally; comparing the two-FP32 variant
+   against the reference rounded to FP16 gives max state difference 0.001953
+   at layer 0, not zero. Thus output precision explains most of this fixture's
+   output difference, while beta precision and state rounding matter for
+   state; no single variant has passed the original gate or full rollback and
+   continuation tests. `sm_80` assembly and attribution memcheck passed;
+   attribution is diagnostic, not a parity test. Artifacts
+   `gdn-prototype-precision`.
+
+   **Real-input replay/continuation gate: still failed.** The FP32-beta,
+   FP32-output candidate passed its own replay bound but failed the original
+   unmodified-reference bound at layer 0: state 0.007650, replacement state
+   0.009060. A further diagnostic variant kept the scan's *output* state in
+   FP32 (input state remains compact FP16): raw prefix state error dropped to
+   0.00000572, but the committed FP16 replay versus packed reference rounded
+   to FP16 differed by 0.001953, and the post-replacement state differed by
+   0.001953. From exactly the same rounded starting state, replacement state
+   differed by only 0.00000382. Candidate-own replay max error was 0.0000611.
+   These results localize this captured failure to differences present at the
+   rollback boundary, not the replacement operation from an identical state;
+   they do not justify weakening the 0.001 gate. The FP32-state variant is
+   test-only and does not establish a safe production representation. PTX
+   assembly and memcheck passed; memcheck's test process still failed the
+   numerical gate as expected. Artifacts `gdn-prototype-both-f32-gate` and
+   `gdn-prototype-statef32`. Do not benchmark or integrate until the stated
+   correctness checks pass.
+
+   **Boundary attribution and FMA screen:** on the three saved 27B layer
+   captures, all four prefixes were compared elementwise against the current
+   packed prefix rounded to FP16. Each state has 786,432 elements. At layer 0,
+   the candidate's committed replay had 92/147/183/250 differing elements for
+   prefixes 1/2/3/4; only one element each at prefixes 1 and 3 exceeded 0.001,
+   by exactly one FP16 step (0.001953125). At the prefix-1 maximum, packed and
+   candidate FP32 values were 3.401367188 and 3.401366949, straddling a
+   rounding midpoint; the rounded values were 3.402343750 and 3.400390625.
+   Replaying the **current packed updates** through the same replay kernel
+   gave no elements over 0.001 in those four prefixes. On these captures,
+   layers 32 and 60 also had no elements above 0.001. The earlier continuation
+   comparison found the replacement operation agrees closely when started
+   from the identical rounded state, but this does not establish the impact
+   of a boundary difference on a complete decoder.
+
+   Compiling the candidate with `--fmad=false` was a targeted operation-order
+   screen, not a new default: it still failed the 0.001 gate, and candidate
+   replay versus its own rounded prefix also reached 0.001953. This builds
+   only the candidate PTX with contraction disabled; replay still uses the
+   existing checked-in kernel. A further fixed-input operand comparison showed
+   that differences already exist on the first row, before recurrent paths can
+   accumulate: at layer 0, max decay/key/delta deltas were approximately
+   1.19e-7 / 1.49e-7 / 5.01e-6; all three captured layers showed differences
+   in each operand. Later rows also depend on different preceding states. This
+   does not establish a unique operation to change, nor does it justify
+   assuming either implementation is universally more accurate.
+
+   **Decision:** stop the scan prototype here rather than chase a single
+   rounding-midpoint element. It has not passed the predetermined 0.001
+   packed-parity screen, has not been benchmarked, and remains test-only; do
+   not promote or silently relax the gate. Resume only with a specific
+   numerical approach and additional captures, or an explicitly approved
+   alternative acceptance criterion. Continue the independent non-MTP decode
+   performance work and Qwen4 pilot. Artifacts
+   `gdn-prototype-boundary-attribution`, `gdn-prototype-no-fma`, and
+   `gdn-prototype-operand-attribution`.
+   Driver, generation, and test instructions are in
+   [the testing guide](docs/testing.md#packed-mtp-rollback-on-cuda). The first
+   synthetic validation wrapper falsely rejected racecheck's different
+   zero-hazard summary format; its saved log confirmed completion and zero
+   hazards.
+2. **Measure fixed work, then serving.** Compare identical verification blocks
+   without detailed profiling. If faster, run a matched, unprofiled serving
+   comparison on high-, medium-, and low-acceptance prompts. Record decode
+   latency and throughput, GPU and host memory, output IDs, and acceptance and
+   cooldown counts. Stop if the gain disappears in serving or low-acceptance
+   performance regresses.
+3. **Keep the promotion gate separate.** A passing scan prototype is not
+   packed/eager serving parity. Before changing defaults, extend fixed-history
+   and serving coverage and distinguish near-tie flips from disagreements
+   where the reference has a clear logit lead. Keep the bicycle fixture as a
+   regression probe, not a requirement to explain every near-tie.
 
 ### Upstream-aligned architecture and import roadmap
 
@@ -389,6 +469,106 @@ known-good fallback until each replacement passes its gates.
   output parity and peak/transient VRAM. Keep unsupported devices, shapes and
   memory conditions on the existing path. Do not silently make a fixed split
   or the current experimental kernel the default.
+- **2B MCG projection dispatch screen (new):** on the 2B 4-bpw MCG
+  checkpoint, two interleaved fresh processes per implementation compared four
+  real weights with the same FP16 inputs. All four Rust outputs matched pinned
+  upstream elementwise in both paired runs (JSON values; signed-zero bits were
+  not checked). Upstream reported dispatch 90
+  (QTIP); a separate CUDA activity trace confirmed its actual GEMV kernel and
+  grid. A separate Rust diagnostic confirmed CFG 0, cooperative launch,
+  512 threads, and the same grids: 72 blocks for 2048→6144 and 64 blocks for
+  2048→2048 and 6144→2048. The symbols differ because the vendored Rust
+  kernel has an extra `COOP` template parameter; both selected the bounded
+  narrow instance. This is projection-level evidence, not proof of identical
+  full-forward behavior. The repeated event medians changed direction between
+  processes: for example, 2048→6144 upstream allocated-output/Rust was
+  23.9/33.3 µs in one run and 30.3/25.6 µs in the other. Upstream reuses
+  input scratch while Rust allocates it; weights are hot and event spans can
+  include host-submission and allocator effects. There is no defensible
+  kernel-speed or serving-speed claim from this sample. The initial upstream
+  attempt failed before running because the prebuilt extension was absent
+  from `PYTHONPATH`; its log is retained, and subsequent runs explicitly used
+  pinned extension SHA-256
+  `c231080685ca439a93c35bc4ce2f8996ce43ccf21450534f9aa7d743fe2b7def`.
+  Artifacts `mcg-2b-projection-screen` and `mcg-2b-upstream-kernel-trace`;
+  diagnostic `tests/qwen35_mcg_dispatch_trace.py`.
+
+  **2B whole-forward CUPTI and head candidate:** a development-only CUPTI DLL
+  captured the same eight teacher-forced decode steps in pinned upstream and
+  Rust, with FP16 state/activations and graphs disabled. Profiled IDs and
+  position-6 logits matched each implementation's unprofiled control; the
+  controls' 64 host argmax IDs also matched across implementations. One
+  process per case: profile/control ms per token were upstream 7.62/6.00 and
+  Rust 28.99/21.99, so instrumentation substantially perturbs timing. The
+  trace recorded upstream/Rust 2,192/5,048 GPU kernel activities, and
+  22,496/203,120 CUDA driver/runtime API activities over eight steps; Rust
+  included 6,728 async allocations and 13,456 event creations. Upstream
+  reported no driver allocation records in this warm window; that is not
+  evidence of zero PyTorch allocator activity or equal buffer ownership.
+  Activity durations may overlap. The Rust trace contained one
+  `exl3_packed_single` kernel per token, grid 970, totaling 106.6 ms over
+  eight steps. Checkpoint metadata identified the 2048→248320 LM head as
+  6-bpw MCG; the 970-block grid matches its output width. The default Rust
+  eager GEMM dispatcher excludes MCG 6-bpw, so this head takes the generic
+  packed fallback; upstream activity showed one specialized 6-bpw MCG GEMM
+  per token. This makes the output head, not ordinary MCG QTIP dispatch, a
+  concrete optimization target for this checkpoint. The collector's zero-drop
+  summary was verified; traces are not serving throughput or exclusive costs.
+  Artifact `decode-cupti-2b`, analyzer `tests/qwen35_cupti_summary.py`.
+
+  A **test-only**, shape-restricted candidate routes that head through the
+  existing FP32-output, shape-3 batched GEMM and casts to FP16; no runtime
+  dispatch changed. Two real-weight hot-input runs showed fallback/candidate
+  medians 13.40–13.41/0.977–0.978 ms; upstream F16 was 0.961–0.963 ms.
+  Candidate and upstream argmax matched on that input; max absolute difference
+  was 0.0004883 and 63,445 output values differed. Event spans have unmatched
+  scratch lifetimes and do not establish serving speed. On 32 captured real
+  decoder activations from fixed token history, all candidate/fallback host
+  argmax IDs matched in both processes, but full logits differed (max 0.015625,
+  max RMS 0.001170). A separate unprofiled matched 64-step teacher-forced
+  whole-decode screen (two processes per leg, same test binary, graphs off,
+  FP16 state/activations) measured last-56 means **41.00 vs 87.29 tok/s**;
+  all 64 host argmax IDs matched, while the position-6 full-logit snapshot
+  differed at 126,226 entries (max 0.0078125, RMS 0.000915). Sampled GPU
+  peaks were 2213 vs 2219 MiB, not allocator high-water marks. Candidate
+  dispatch was verified 65 times per process. This is a fixed teacher-forced
+  direct benchmark, not autoregressive serving or a default-promotion result.
+  Artifacts `mcg-2b-lm-head-screen`, `mcg-2b-lm-head-history`, and
+  `mcg-head-whole-decode-ab`; analyzers `tests/qwen35_mcg_lm_head_summary.py`
+  and `tests/qwen35_mcg_head_decode_summary.py`. Test binary SHA-256
+  `bfcd7760e075b5de4c3f741bd6a4b7853ab825465c1ec04a9aa6d7ec8ce5040f`.
+  An experimental production opt-in, `EXLLAMA_MCG6_HEAD_GEMM=1`, now routes
+  only the measured FP16 CUDA 2048→248320 6-bpw MCG head through that GEMM.
+  Dense heads, other geometries/dtypes and explicit exact/INT8 overrides
+  retain their previous paths. An immediate dispatch failure disables the
+  candidate process-wide and uses the existing fallback; asynchronous CUDA
+  errors remain errors. The flag conservatively disables whole-decode and MTP
+  verification graphs, including on unsupported layouts. The existing generic
+  fallback is unchanged when unset. CUDA tests cover narrow eligibility,
+  injected-failure fallback, graph policy, and 96 queued synthetic GEMMs across
+  four streams (memcheck zero errors); the serial CUDA suite passed 58 with
+  28 ignored.
+
+  On the same 2B model, unprofiled autoregressive serving with two fresh
+  processes per leg and three 128-token prompts averaged **41.42 vs 92.28
+  tok/s**; all six paired token-ID sequences matched. Sampled whole-GPU peaks
+  were 2245 vs 2251 MiB. Sampled process private peaks were 3242 vs
+  3267–3286 MiB; working-set samples varied 892–1091 MiB baseline vs 927–938
+  MiB candidate. These are whole-process samples, not allocator high-water
+  marks. Two independent concurrent requests, two processes per leg, averaged
+  **42.57 vs 93.07 aggregate tok/s**, all four paired ID sequences matched,
+  and sampled peaks/retained device usage were 2277 vs 2283 MiB. The one-call
+  dispatch marker proves the candidate ran, but not how many grouped steps
+  used it; the concurrent test explicitly used independent lanes, not grouped
+  decode. Artifact `mcg-head-optin/{serving-final,concurrent-final}`; analyzers
+  `tests/qwen35_mcg_head_serving_summary.py` and
+  `tests/qwen35_mcg_head_concurrent_summary.py`; server SHA-256
+  `b56db84b18194df0b23d236f300cd1f44dcabc5b69b08a1d97ec810492ac754b`.
+  The earlier test-only 32-activation comparison found logit differences.
+  These short one-checkpoint A/Bs justify an experimental option, not default
+  promotion: broader logits, prompts, contexts, devices, grouped decode and
+  memory lifetime/peak tests remain open. Original scratch binary and build
+  log restored.
 - **Investigate output and scratch reuse as a separate port.** The upstream
   projection microbenchmark reuses its output and temporary tensors; the Rust
   experiment allocates output per call and, for split > 1, a fresh zeroed
