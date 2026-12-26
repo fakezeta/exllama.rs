@@ -3370,6 +3370,116 @@ fn packed_linear_fallback(
     Tensor::from_vec(y, (layout.n,), trellis.device()).map_err(|e| e.to_string())
 }
 
+/// Serial-FMA head specialization, restricted by the caller to the exact
+/// supported 2048→248320 6-bpw MCG geometry.
+#[cfg(feature = "gpu-cuda")]
+pub(crate) const MCG6_EXACT_HEAD_PTX: &str = include_str!("mcg6_exact_head.ptx");
+
+#[cfg(feature = "gpu-cuda")]
+pub(crate) fn mcg6_exact_head(
+    trellis: &Tensor,
+    x: &Tensor,
+    lut: &Tensor,
+    suh: &Tensor,
+    svh: &Tensor,
+    ptx: &str,
+) -> Result<Tensor, String> {
+    if trellis.elem_count() != 128 * 15520 * 48
+        || x.elem_count() != 2048
+        || suh.elem_count() != 2048
+        || svh.elem_count() != 248320
+        || lut.elem_count() != 65536
+    {
+        return Err("MCG exact head: incompatible tensor dimensions".into());
+    }
+    let xr = input_hadamard(&x.to_dtype(DType::F32).map_err(|e| e.to_string())?, suh)?;
+    let op = Mcg6ExactHead {
+        lut: lut.clone(),
+        ptx,
+    };
+    let dot = trellis
+        .apply_op2_no_bwd(&xr, &op)
+        .map_err(|e| e.to_string())?;
+    output_hadamard(&dot, svh)?
+        .to_dtype(x.dtype())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "gpu-cuda")]
+struct Mcg6ExactHead<'a> {
+    lut: Tensor,
+    ptx: &'a str,
+}
+
+#[cfg(feature = "gpu-cuda")]
+impl CustomOp2 for Mcg6ExactHead<'_> {
+    fn name(&self) -> &'static str {
+        "mcg6_exact_head"
+    }
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> candle_core::Result<(CpuStorage, Shape)> {
+        Err(candle_core::Error::Msg(
+            "MCG exact head requires CUDA".into(),
+        ))
+    }
+    fn cuda_fwd(
+        &self,
+        s1: &candle_core::CudaStorage,
+        l1: &Layout,
+        s2: &candle_core::CudaStorage,
+        l2: &Layout,
+    ) -> candle_core::Result<(candle_core::CudaStorage, Shape)> {
+        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle_core::Storage;
+        let words = s1.as_cuda_slice::<u32>()?;
+        let x = s2.as_cuda_slice::<f32>()?;
+        let (ls, ll) = self.lut.storage_and_layout();
+        let Storage::Cuda(lc) = &*ls else {
+            return Err(candle_core::Error::Msg("CUDA LUT required".into()));
+        };
+        let lut = lc.as_cuda_slice::<f32>()?;
+        if !l1.is_contiguous()
+            || !l2.is_contiguous()
+            || !ll.is_contiguous()
+            || words.len().saturating_sub(l1.start_offset()) < 128 * 15520 * 48
+            || x.len().saturating_sub(l2.start_offset()) < 2048
+            || lut.len().saturating_sub(ll.start_offset()) < 65536
+        {
+            return Err(candle_core::Error::Msg(
+                "MCG exact head: invalid storage views".into(),
+            ));
+        }
+        let words = words.slice(l1.start_offset()..);
+        let x = x.slice(l2.start_offset()..);
+        let lut = lut.slice(ll.start_offset()..);
+        let func = s1.device.get_or_load_custom_func(
+            "mcg6_exact_head_dot",
+            "mcg6_exact_head",
+            self.ptx,
+        )?;
+        let out = unsafe { s1.device.alloc::<f32>(248320)? };
+        let mut args = func.builder();
+        args.arg(&words).arg(&x).arg(&lut).arg(&out);
+        unsafe {
+            args.launch(LaunchConfig {
+                grid_dim: (970, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+            .map_err(|e| candle_core::Error::Cuda(Box::new(e)))?
+        };
+        Ok((
+            candle_core::CudaStorage::wrap_cuda_slice(out, s1.device.clone()),
+            (248320,).into(),
+        ))
+    }
+}
+
 struct FusedPackedDotSplit {
     lut: Tensor,
     layout: PackedLayout,

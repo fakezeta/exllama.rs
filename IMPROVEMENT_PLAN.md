@@ -10,15 +10,18 @@ validation, [architecture guide](docs/architecture.md) for internals, and
 
 ## Current state
 
-- **Released:** v0.21.0. FP16 recurrent state is the GPU default; FP32 is a
-  diagnostic option. The imported FP32 projection kernels, paired gate/up
-  projections, CPU embedding placement, and narrow 6-bpw MCG output-head GEMM
-  are experimental opt-ins.
+- **Released:** v0.22.0. FP16 recurrent state is the GPU default; FP32 is a
+  diagnostic option. The serial-FMA specialization for the exact 2048→248320
+  6-bpw MCG CUDA head is default; `EXLLAMA_MCG6_EXACT_HEAD=0` restores the prior
+  fallback. Only an RTX 5060 Ti has been tested; the operator explicitly
+  accepted that portability limitation for promotion. The imported FP32
+  projection kernels, paired gate/up projections, CPU embedding placement,
+  and numerically different MCG output-head GEMM are experimental opt-ins.
 - **MTP:** multi-token prediction drafts tokens and verifies them with the
   target model. It is explicitly enabled via `--mtp`; eligible CUDA runs
   can verify a block together, subject to memory admission, with eager
-  verification as a fallback. After v0.21.0, `main` fixed a CUDA replay error
-  when keeping only the first token of a block. Synthetic and 27B
+  verification as a fallback. v0.22.0 fixed a CUDA replay error when keeping
+  only the first token of a block. Synthetic and 27B
   fixed-prefix regressions support the fix. Packed versus eager output
   parity remains open: one earlier non-tied serving divergence stopped
   reproducing at that token, but the fixed-history bicycle near-tie remains.
@@ -542,8 +545,9 @@ known-good fallback until each replacement passes its gates.
   Dense heads, other geometries/dtypes and explicit exact/INT8 overrides
   retain their previous paths. An immediate dispatch failure disables the
   candidate process-wide and uses the existing fallback; asynchronous CUDA
-  errors remain errors. The flag conservatively disables whole-decode and MTP
-  verification graphs, including on unsupported layouts. The existing generic
+  errors remain errors. When this head can dispatch, the flag conservatively
+  disables whole-decode and MTP verification graphs. Unsupported heads and
+  explicit exact/INT8 overrides no longer trigger that restriction. The existing generic
   fallback is unchanged when unset. CUDA tests cover narrow eligibility,
   injected-failure fallback, graph policy, and 96 queued synthetic GEMMs across
   four streams (memcheck zero errors); the serial CUDA suite passed 58 with
@@ -569,6 +573,202 @@ known-good fallback until each replacement passes its gates.
   promotion: broader logits, prompts, contexts, devices, grouped decode and
   memory lifetime/peak tests remain open. Original scratch binary and build
   log restored.
+
+  **Follow-up gates after `e7b1f8e`:** one 1,886-token prompt (context 4096,
+  two fresh processes per leg) averaged 42.22 vs 88.70 decode tok/s; both
+  paired 128-token ID sequences matched and sampled GPU peaks were 2309 vs
+  2315 MiB. Two grouped requests averaged 82.15 vs 85.70 aggregate tok/s in
+  two processes per leg, with all four paired sequences matching. At least one
+  two-lane grouped step was logged in each process; the fraction grouped is
+  unknown, and the head dispatch marker may be from warmup/eager work, so do
+  not attribute the grouped rate difference to this option. The grouped head
+  itself uses the existing batched path. Artifacts `mcg-head-next-gates`;
+  analyzer `tests/qwen35_mcg_head_gates_summary.py`.
+
+  A second 2B checkpoint, `qwen3.8_2` (8-bpw text weights), was initially
+  assumed unsupported, but metadata shows its head is the same eligible
+  2048→248320 6-bpw MCG layout. The outer validation wrapper therefore failed
+  its *incorrect* expectation of no candidate dispatch; the actual serving
+  runs completed and their logs were preserved. Dispatch was confirmed, all
+  six paired 128-token ID sequences matched, and mean decode was 36.76 vs
+  70.33 tok/s, sampled peaks 2885 vs 2891 MiB (two fresh processes per leg).
+  Artifact `mcg-head-unsupported-2b` (directory name reflects the mistaken
+  assumption), analyzed with `tests/qwen35_mcg_head_serving_summary.py`.
+  A genuinely unsupported 27B checkpoint showed no candidate dispatch or
+  failure in one process per leg, graphs off; sampled peaks were 15367 MiB.
+  Two of three 64-token ID sequences matched; the third differed at token 29,
+  a previously observed 27B baseline near tie. This single-run difference is
+  not evidence of candidate execution or of general parity. Artifact
+  `mcg-head-unsupported-27b`. Real-head opt-in tests also confirmed the exact,
+  INT8 and FP32-input overrides retain their original path and produce the
+  direct fallback result. Scratch server restored after every run. These are
+  still limited screening gates; no default promotion.
+
+  **Broader promotion screen — sampled parity blocks the GEMM default.** On
+  the RTX 5060 Ti, 12 diverse prompts and two fresh processes per leg on each
+  eligible checkpoint produced 48 paired greedy completions with matching IDs.
+  Mean single-request rates were 42.25→90.37 tok/s (4-bpw checkpoint) and
+  36.56→69.55 (8-bpw checkpoint). A 5,916-token prompt in context 8192,
+  two runs per leg, matched all four 128-token pairs and averaged 42.86→95.52
+  and 37.18→75.04 tok/s respectively. These are small, matched screens, not a
+  guarantee for all prompts. A separate trace counted at least 128 real
+  single-row head calls across warmup and two serving requests. Reconstructed
+  greedy histories yielded 702+719 full-vocabulary comparisons with no host
+  argmax changes; logits differed, max absolute 0.015625. On six captured
+  activations per model, pinned upstream FP16 GEMM and candidate agreed on
+  argmax, with max absolute 0.015625; candidate vs upstream FP32 output rounded
+  to FP16 maxed at 0.0078125. These comparisons do not establish bit parity.
+
+  At temperature 0.7 with seed 42, however, **4/12** and **2/12** prompt
+  sequences differed in both repeats on the 4- and 8-bpw checkpoints. Each
+  of the six first divergences was reproduced with the same device sampler,
+  same RNG draw, identical replayed baseline history and *only* the head
+  logits replaced; the baseline replay matched every prior sampled token.
+  Thus this is a demonstrated consequence of the GEMM's numerical change, not
+  merely a guessed near tie or evidence of an implementation error. The
+  current output-parity gate is not met; do not make this GEMM the default or
+  silently weaken the gate. Artifacts `mcg-head-promotion/{4bpw,8bpw}`,
+  `sampling-{4bpw,8bpw}`, `*-sampled-replay.json`, `*-histories.json`, and
+  `*-oracle.json`. The first fixture transfer failed before server startup;
+  its preserved `4bpw-driver-attempt1.log` is not a measurement. The first
+  sampled-replay compile likewise failed from a missing type annotation and is
+  preserved as `4bpw-sampled-replay-attempt1.log`.
+
+  The real 4-bpw head passed 32 queued launches across four independently created
+  CUDA streams against serial lane outputs; Compute Sanitizer reported zero
+  errors. In matched direct-decode pool snapshots, used bytes stabilized by
+  step 8; at step 64 the candidate retained 0.25 MiB more used bytes on both
+  checkpoints, while pool used/reserved high-water marks matched their baseline
+  in two fresh processes per leg. These are one-runner CUDA-pool checkpoints,
+  not whole-device peaks or long-duration leak proofs. The graph guard now
+  checks whether this model can actually dispatch the candidate. A 27B
+  unsupported-head graph A/B captured decode graphs in both legs and matched
+  two 64-token ID sequences; sampled peaks were 15859 MiB. Real eligible-head
+  and synthetic ineligible-head policy tests passed; the serial CUDA suite
+  passed 58 with 34 ignored. Scratch server and build log were restored.
+
+  **Separate exact-head experiment:** `src/mcg6_exact_head.cu` specializes the
+  generic 6-bpw MCG dot while preserving its serial FP32 FMA order. It matched
+  every FP16 output bit across 1,421 reconstructed-history activations on the
+  two checkpoints and preserved the baseline sample at all six replayed GEMM
+  divergence points. `sm_80` PTX assembly and real-weight Compute Sanitizer
+  memcheck passed. A single-column prototype screened at 13.41→11.43 ms per
+  head and 13.45→11.48 ms (hot weights, event spans, one process per model);
+  two/four columns and loop-unroll/shuffle variants were not clearly better.
+
+  This was first implemented as the **opt-in** `EXLLAMA_MCG6_EXACT_HEAD=1`
+  for the same narrow FP16 CUDA head geometry, using checked-in
+  `src/mcg6_exact_head.ptx`. If both head flags are set, exact takes priority;
+  an immediate exact-kernel failure disables that path process-wide and uses
+  the original fallback, not GEMM. Asynchronous CUDA failures remain errors.
+  Unsupported heads, FP32 inputs, exact/INT8 overrides and disabled fusion
+  retain their previous paths. An explicitly requested FP32 decode graph takes
+  precedence over this FP16-only head. MTP verification graphs retain their
+  existing eligibility: they use four-row target/tail operations, not this
+  one-row head. Real-weight checks covered six
+  captured inputs on each checkpoint, injected failure with both flags set,
+  exact/INT8/FP32 overrides, and eligible/ineligible graph policies. An A/B on
+  both checkpoints captured FP32 decode graphs with the option off and on;
+  all eight paired 128-token outputs matched and the exact head did not run.
+  This is a graph-priority screen, not proof of graph-long-replay safety. Four
+  independent streams queued 32 real-head launches, all bit-identical to
+  serial fallback references; nonzero-offset views of all five operands also
+  matched. A model-free full-size synthetic trellis and four input patterns
+  matched bitwise. Compute Sanitizer memcheck reported zero errors for all
+  three tests. The latest serial CUDA suite passed 58 with 39 ignored.
+  The first stream-test compile failed on an inferred integer type and is
+  preserved as `exact-real-streams-attempt1.log`.
+
+  In unprofiled serving at temperature 0.7 and seed 42, all 24 paired
+  completions from 12 prompts/two processes per leg matched on each checkpoint
+  (48 total comparisons across both); mean rates 41.04→45.20 tok/s and
+  36.27→38.98 tok/s. A separate trace confirmed at least 128 exact-head calls
+  during warmup plus two requests. For one 5,916-token prompt in context 8192,
+  all four paired 128-token completions matched, with 42.51→47.58 and
+  38.13→41.03 tok/s. A single generated PNG vision smoke on each checkpoint
+  matched in both repeats; the CPU vision tower was initialized. Two
+  independent concurrent 4-bpw requests matched all four pairs, aggregate
+  42.58→47.00 tok/s. Grouped decode was observed with matching IDs, but the
+  exact-head dispatch marker can be warmup/eager and does not establish a
+  grouped-path benefit; aggregate rates varied across the two runs.
+  Synchronized direct-decode default-pool used and reserved high-water marks
+  matched baseline in two processes per checkpoint. A separate 2,048-step
+  teacher-forced 4-bpw soak (context 4096, two fresh processes per leg)
+  retained 2063.61 MiB used and 2080 MiB reserved at steps 8 through 2048,
+  identically in all four processes; used/reserved high-water marks also
+  matched, as did all 2,048 host argmax IDs per pair. This is roughly 45–49 s
+  per process, not proof for all workloads or prolonged production serving.
+  A 27B unsupported-head A/B
+  captured graphs with and without the flag and matched two 64-token outputs.
+  Artifacts are under `mcg-head-promotion/{exact-sampling-*,exact-long-*,
+  exact-vision-*,exact-independent,exact-grouped,exact-pool-memory,
+  exact-unsupported-graph}`. Baseline binary and build log were restored.
+
+  **MTP interaction screen:** neither installed eligible 2B checkpoint has
+  draft weights, so a scratch-only mixed fixture hard-links the unchanged
+  4-bpw target checkpoint and adds a 39-tensor MTP shard extracted byte-for-byte
+  from `yeasah/Qwen3.5-2B-exl3` revision
+  `eb65bdf9b9db3a774b9a8a6ab45bcb80b9a233e2`. This is a mixed target/draft,
+  not a claim that the draft belongs to the target checkpoint; no weights were
+  requantized. Source LFS SHA-256
+  `3081101ece35f5e9128b064dfa98ae3613356b155cabf01499b15400ad1d538a`;
+  extracted shard SHA-256
+  `7c9575fa027ba79de5e809578edfaa507ceb80f5abc6e291bcf4e48121fcc0c1`.
+  Extraction used HTTP ranges, so the full source LFS hash was not independently
+  verified; the extracted payload and transfer hashes were recorded. The
+  opt-in extractor `tests/qwen35_extract_mtp_screen.py` reproduced the shard
+  hash. With normal WDDM admission (no bypass), two processes per leg, temperature 0.7,
+  12 prompts and 128 maximum tokens, all 24 paired completions **including
+  full returned logprob entries** matched. Each process accepted 329/493 draft
+  tokens across 174 packed target batches; mean 36.58→39.33 tok/s. A separate
+  traced greedy run confirmed more than 256 single-row exact-head calls amid
+  real GPU drafting and packed verification. With fixed-three drafting and
+  FP32 recurrent state, both arms captured the target and verification-tail
+  graphs, and all three paired 128-token completions/logprob entries matched
+  in one process per leg (45.54→50.60 tok/s). With the default FP16 recurrent
+  state, both captured the tail graph and matched three paired completions
+  (29.74→32.20 tok/s); the target graph is independently ineligible in that
+  state mode. These are short, mixed-checkpoint interaction screens, not
+  evidence of general MTP/non-MTP parity or long graph replay. Artifacts
+  `exact-mtp-mixed-{smoke,sampling,graphs,graphs-fp16}`; analyzer
+  `tests/qwen35_exact_mtp_summary.py`. Scratch fixture and logs retained.
+
+  **Promoted on the operator's explicit instruction:** the operator has only
+  the RTX 5060 Ti (SM 12.0) and accepted promotion without a second CUDA
+  architecture, provided the other gates passed. The exact specialization is
+  now the default for the narrow FP16 CUDA head; set
+  `EXLLAMA_MCG6_EXACT_HEAD=0` to restore the prior generic path. The distinct,
+  numerically different GEMM remains opt-in: setting
+  `EXLLAMA_MCG6_HEAD_GEMM=1` selects it unless exact is explicitly set to `1`.
+  Immediate exact-path dispatch failures fall back process-wide; asynchronous
+  CUDA errors still propagate. This approval does **not** establish portability
+  to untested architectures, general MTP/non-MTP parity, or long-running
+  production-serving stability.
+
+  A fresh default-versus-explicit-opt-out A/B on the 5060 Ti used the same
+  12 prompts, temperature 0.7 and two processes per leg on each 2B checkpoint:
+  all 48 paired outputs and returned logprob entries matched. Mean rates were
+  **41.10→45.12** and **35.87→39.03 tok/s**, with unchanged sampled GPU peaks
+  (2245 and 2885 MiB respectively). Default selection and opt-out were
+  confirmed independently; a real-weight default-path memcheck passed with
+  zero errors. On the mixed MTP fixture, all six sampled paired outputs and
+  logprob entries matched with admitted packed verification (35.55→38.23
+  tok/s); a separate one-run-per-leg target/tail graph screen matched all three
+  outputs and logprob entries (44.36→48.96 tok/s). Ordinary FP32 decode-graph
+  screens matched both prompts on the eligible 2B and unsupported 27B models,
+  with graph capture confirmed and no exact-head dispatch. The final serial
+  CUDA suite passed 58 with 41 ignored. Artifacts `mcg-head-default`; measured
+  server SHA-256
+  `86756fdafc7fa5201aac4bdf086ac7487edfa8e24599629d7468e8174ca81d99`.
+  The versioned Windows release build, SHA-256
+  `b6004c7a80718513a7daeff40137289dbd255ec3a10663543bbc10314fabb27f`,
+  passed a sampled default-versus-opt-out serving smoke. After normalizing PTX
+  line endings, `ptxas -arch=sm_80` produced a cubin bit-identical to the
+  pre-normalization assembly; real-head parity and memcheck were rerun. The
+  original scratch server and build log were restored. Test controls
+  include `cuda_real_mcg_exact_head_prototype` and
+  `cuda_real_mcg_exact_head_optin`; ordinary builds do not require nvcc or
+  Python.
 - **Investigate output and scratch reuse as a separate port.** The upstream
   projection microbenchmark reuses its output and temporary tensors; the Rust
   experiment allocates output per call and, for split > 1, a fresh zeroed

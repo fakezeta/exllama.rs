@@ -3053,9 +3053,15 @@ mod tests {
             matches!(recurrent.as_str(), "f16" | "f32"),
             "invalid MATCHED_RECURRENT_DTYPE"
         );
+        let steps: usize = std::env::var("MATCHED_DECODE_STEPS")
+            .unwrap_or_else(|_| "64".into())
+            .parse()
+            .expect("MATCHED_DECODE_STEPS");
+        assert!((1..=4096).contains(&steps), "invalid MATCHED_DECODE_STEPS");
+        let context = 1024usize.max(steps + 64).next_power_of_two();
         let loaded = crate::model::load_with_kv(
             &path,
-            1024,
+            context,
             4,
             "f32",
             crate::model::GpuWeightMode::Packed,
@@ -3103,8 +3109,8 @@ mod tests {
                         .expect("MATCHED_LAYER_TRACE_INDEX must be an integer")
                 });
         assert!(
-            trace_index.is_none_or(|i| (1..=64).contains(&i)),
-            "layer trace index must be 1..=64"
+            trace_index.is_none_or(|i| (1..=steps).contains(&i)),
+            "layer trace index must be within decode steps"
         );
         assert!(
             trace_index.is_none() || std::env::var("EXLLAMA_CUDA_GRAPH").as_deref() == Ok("0"),
@@ -3184,7 +3190,7 @@ mod tests {
         let mut ids = Vec::new();
         let mut step_seconds = Vec::new();
         let start = std::time::Instant::now();
-        for i in 0..64 {
+        for i in 0..steps {
             #[cfg(target_os = "windows")]
             if i == 8 {
                 if let Some(probe) = &cupti {
@@ -3234,7 +3240,7 @@ mod tests {
                 stage_trace = Some(stages);
             }
             let logits = model.gpu.as_ref().unwrap().read_logits().unwrap();
-            if memory_profile && [7, 15, 31, 63].contains(&i) {
+            if memory_profile && ((i + 1).is_power_of_two() && i >= 7 || i + 1 == steps) {
                 memory_snapshots.push(serde_json::json!({"step":i+1,"result":model.gpu.as_ref().unwrap().memory_snapshot_for_test()}));
             }
             if event_profile && i >= 8 {
@@ -3280,7 +3286,7 @@ mod tests {
         } else {
             None
         };
-        std::fs::write(output, serde_json::to_vec(&serde_json::json!({"prompt":prompt,"ids":ids,"prefill_s":prefill,"decode_s":elapsed,"decode_tokens":64,"step_seconds":step_seconds,"probe_index":probe_index,"probe_logits":probe_logits,"recurrent_dtype":recurrent,"layer_trace_index":trace_index,"layer_trace":layer_trace,"stage_trace":stage_trace,"stage_layer":stage_layer,"decode_profile":decode_profile,"decode_event_profile":decode_event_profile,"memory_snapshots":memory_snapshots})).unwrap()).unwrap();
+        std::fs::write(output, serde_json::to_vec(&serde_json::json!({"prompt":prompt,"ids":ids,"prefill_s":prefill,"decode_s":elapsed,"decode_tokens":steps,"step_seconds":step_seconds,"probe_index":probe_index,"probe_logits":probe_logits,"recurrent_dtype":recurrent,"layer_trace_index":trace_index,"layer_trace":layer_trace,"stage_trace":stage_trace,"stage_layer":stage_layer,"decode_profile":decode_profile,"decode_event_profile":decode_event_profile,"memory_snapshots":memory_snapshots})).unwrap()).unwrap();
         eprintln!(
             "MATCHED_DECODE elapsed={elapsed:.6} tok_per_s={:.3}",
             64.0 / elapsed

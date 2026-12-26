@@ -35,6 +35,21 @@ packed GEMV/GEMM/INT8 kernels, half-output variants, graph replay, radix
 selection and CDF-sampling parity, and `cuda_ragged_decode_batch_matches_eager`
 (dense and packed decode). For changes to PTX, also assemble the affected modules with `ptxas -arch=sm_80`; run the new kernel's parity test under `compute-sanitizer --tool memcheck`, then rerun the serial suite. See the [kernel guide](../third_party/exllamav3/README.md).
 
+The default exact MCG head specialization is generated from
+[`src/mcg6_exact_head.cu`](../src/mcg6_exact_head.cu), not the vendored upstream
+kernels. With CUDA 13 and the host compiler configured, regenerate and check it
+with `nvcc -O3 -std=c++17 --fmad=false --ptx -arch=compute_80
+src/mcg6_exact_head.cu -o src/mcg6_exact_head.ptx` followed by
+`ptxas -arch=sm_80 src/mcg6_exact_head.ptx -o <temporary-cubin>`.
+Real-weight checks `cuda_real_mcg_exact_head_optin`,
+`cuda_real_mcg_exact_head_concurrent` and `cuda_real_mcg_head_serving_histories`
+are ignored and require the paths specified in their test annotations. Tests
+that compare against the original fallback require `EXLLAMA_MCG6_EXACT_HEAD=0`.
+Run with `--ignored --test-threads=1` on an otherwise idle CUDA device, verify
+that tests actually ran and inspect the artifacts. The history test can use
+`MATCHED_MCG_EXACT_PTX` for a test-only PTX variant; serving uses checked-in
+PTX. See the [promotion evidence](../IMPROVEMENT_PLAN.md) for limitations.
+
 Use the `cuda_paged_kv_` filter for G3b's CUDA fixtures. They use synthetic
 weights to compare staged paged and contiguous FP16/packed KV across page
 boundaries, ragged decode, snapshot restoration, and MTP rollback with page

@@ -1,6 +1,44 @@
-# Release notes through v0.21.0
+# Release notes through v0.22.0
 
 Historical behavior and benchmark results. For current usage and limits, see the [README](../../README.md) and [improvement plan](../../IMPROVEMENT_PLAN.md).
+
+## v0.22.0 — Exact MCG output-head acceleration and MTP rollback fix
+
+- **Default exact CUDA output-head specialization:** eligible FP16 2048→248320
+  6-bpw MCG heads use a serial-FMA kernel that preserves the generic fallback's
+  accumulation order. `EXLLAMA_MCG6_EXACT_HEAD=0` restores the prior path;
+  unsupported layouts, FP32 inputs, and explicit exact/INT8 overrides retain
+  their existing paths. Immediate dispatch failures fall back process-wide;
+  asynchronous CUDA errors still propagate. Ordinary FP32 decode graphs and
+  eligible MTP verification graphs retain their existing policies.
+- **Matched serving screen:** on the RTX 5060 Ti, two fresh processes per leg
+  and 12 sampled prompts per checkpoint produced 48 paired completions with
+  matching IDs and returned logprob entries. Mean rates were 41.10→45.12
+  and 35.87→39.03 tok/s for two 2B checkpoints, with unchanged sampled GPU
+  peaks. These are bounded measurements, not general bit-parity or throughput
+  guarantees. Only one GPU architecture was available; the operator explicitly
+  accepted that portability limitation for default promotion.
+- **Experimental alternatives:** `EXLLAMA_MCG6_HEAD_GEMM=1` selects a faster
+  output-head GEMM, but its logits can alter sampled output and it remains
+  opt-in. The guarded upstream long-K FP32 GEMV and narrow fixed GEMM-grid
+  policy also remain opt-in. Consult the [improvement plan](../../IMPROVEMENT_PLAN.md)
+  for dispatch restrictions and workload-specific evidence.
+- **MTP rollback:** compact CUDA GDN replay now respects nonzero tensor-view
+  offsets. A real 27B same-forward prefix regression passed the existing
+  tolerance after the fix, but packed-MTP versus eager output parity remains
+  unresolved. A separate mixed-target/draft 2B interaction screen matched
+  sampled outputs and logprob entries with and without the exact head; it is
+  not a general MTP parity result.
+- **Scope:** ordinary CUDA decode graphs remain opt-in; Qwen4 production
+  decoder dispatch remains unsupported. CPU remains the default build and
+  no Python or CUDA toolkit is required to build or run it.
+
+Validation: default 213 passed / 19 ignored; `gpu` 280 / 19; combined
+`grammar,hf-tokenizer,hf-chat-template` 226 / 21; native serial CUDA 58 / 41.
+Formatting, default/GPU Clippy, `sm_80` PTX assembly, and real-weight,
+synthetic, offset-view and four-stream memchecks passed. A versioned Windows
+CUDA build also passed a sampled default-versus-opt-out serving smoke. The
+[testing guide](../testing.md) describes the opt-in CUDA fixtures.
 
 ## v0.21.0 — Experimental CUDA memory and projection paths
 
