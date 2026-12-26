@@ -41,7 +41,13 @@ impl Calibrator {
                 self.bins
                     .range((std::ops::Bound::Excluded(index), std::ops::Bound::Unbounded)),
             )
-            .find_map(|(_, &(tested, accepted))| (tested >= 8.0).then(|| accepted / tested))
+            .find_map(|(_, &(tested, accepted))| {
+                if tested >= 8.0 {
+                    Some(accepted / tested)
+                } else {
+                    None
+                }
+            })
             .unwrap_or(1.0)
     }
 }

@@ -40,33 +40,6 @@ impl Matrix {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn f16_matrix_row_decodes_to_f32() {
-        let enc = crate::exl3::f32_to_half;
-        let m = F16Matrix {
-            rows: 2,
-            cols: 3,
-            data: vec![enc(1.0), enc(2.0), enc(3.0), enc(-1.5), enc(0.0), enc(0.25)],
-        };
-        assert_eq!(m.row_f32(0), vec![1.0, 2.0, 3.0]);
-        assert_eq!(m.row_f32(1), vec![-1.5, 0.0, 0.25]);
-    }
-
-    #[test]
-    fn dot_requires_equal_lengths() {
-        assert_eq!(dot(&[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0]), 32.0);
-        let result = std::panic::catch_unwind(|| dot(&[1.0, 2.0], &[3.0]));
-        assert!(
-            result.is_err(),
-            "a length mismatch must not be silently truncated"
-        );
-    }
-}
-
 /// Dot product of two equal-length slices.
 #[inline(always)]
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -211,5 +184,32 @@ impl SharedPtr {
         unsafe {
             *self.0.add(off) += v;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f16_matrix_row_decodes_to_f32() {
+        let enc = crate::exl3::f32_to_half;
+        let m = F16Matrix {
+            rows: 2,
+            cols: 3,
+            data: vec![enc(1.0), enc(2.0), enc(3.0), enc(-1.5), enc(0.0), enc(0.25)],
+        };
+        assert_eq!(m.row_f32(0), vec![1.0, 2.0, 3.0]);
+        assert_eq!(m.row_f32(1), vec![-1.5, 0.0, 0.25]);
+    }
+
+    #[test]
+    fn dot_requires_equal_lengths() {
+        assert_eq!(dot(&[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0]), 32.0);
+        let result = std::panic::catch_unwind(|| dot(&[1.0, 2.0], &[3.0]));
+        assert!(
+            result.is_err(),
+            "a length mismatch must not be silently truncated"
+        );
     }
 }
