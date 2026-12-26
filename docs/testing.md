@@ -188,10 +188,115 @@ These are initial sublayer acceptance bounds, not a decoder-wide tolerance.
 Report any mismatch before changing the implementation; do not loosen these
 bounds to pass an observed run. Keep the architecture unregistered until the
 separate real-checkpoint prefill, decode, continuation, and tokenizer gates
-pass. The new capture and Rust replay should follow the existing expert
-fixture pattern; do not present the commands above as running this new gate.
+pass. **The full fused-intermediate capture is not implemented or passed.** The
+fixture-only Rust component replay accepts only the separate-component
+schema below; full-gate capture and provenance checks still need work.
+Model-free routing and SwiGLU unit tests in
+`src/model/qwen4_moe.rs` run in the default suite, but do not establish parity.
+
+A development-only diagnostic capture observes the real
+upstream fused decode input, router buffers, and final output for two token
+histories. It cannot observe the individual experts or shared contribution and
+therefore **cannot satisfy this gate or be consumed by the full replay**:
+
+```sh
+# CUDA oracle environment; point to the source root used by the installed package.
+EXLLAMA_UPSTREAM_ROOT=/path/to/pinned-exllamav3 \
+  python tests/qwen4_upstream_moe_block.py "$QWEN4_CHECKPOINT" "$FIXTURES/qwen4-moe-diagnostic.json"
+```
+
+The diagnostic checks four relevant Python source files against the pin and
+records the extension digest, but does not verify the entire source tree,
+extension provenance, or checkpoint shard hashes. Independently verify those
+before using it. It requires the fused routed decode path and fails without
+writing a fixture if that path or its buffers are unavailable. Two runs on the
+RTX 5060 Ti produced identical artifacts; see the
+[recorded results](../IMPROVEMENT_PLAN.md#architecture-assessment-against-the-new-scope).
+
+Replay only the router (not the full MoE sublayer) with the same checkpoint:
+
+```sh
+EXLLAMA_QWEN4_MODEL="$QWEN4_CHECKPOINT" \
+EXLLAMA_QWEN4_MOE_DIAGNOSTIC="$FIXTURES/qwen4-moe-diagnostic.json" \
+  cargo test --locked --release qwen4_real_moe_routing_diagnostic -- \
+  --ignored --nocapture --test-threads=1
+```
+
+This test checks the captured fp32 logits, exact selected expert IDs and fp16
+routing weights against the component thresholds above. It verifies the local
+config hash, not the checkpoint shard hashes; compare those separately. A
+routing-only pass does not validate any expert output, accumulation, or full
+MoE parity.
+
+For the separate-component diagnostic, capture upstream's real fused final
+output and routing alongside independently executed upstream single-expert and
+shared-gate paths. These component values are **not fused-path intermediates**;
+the script checks their reconstruction against the actual fused final output.
+It checks a subset of source hashes, not all source, extension provenance, or
+checkpoint shard hashes. Both capture and replay require the same pinned
+checkpoint; verify its hashes independently.
+
+```sh
+EXLLAMA_UPSTREAM_ROOT=/path/to/pinned-exllamav3 \
+  python tests/qwen4_upstream_moe_components.py "$QWEN4_CHECKPOINT" "$FIXTURES/qwen4-components.json"
+
+# Host F32 with dequantized projections; no CUDA or Python in this replay.
+EXLLAMA_QWEN4_MODEL="$QWEN4_CHECKPOINT" \
+EXLLAMA_QWEN4_MOE_COMPONENTS="$FIXTURES/qwen4-components.json" \
+  cargo test --locked --release qwen4_real_moe_components_diagnostic -- \
+  --ignored --nocapture --test-threads=1
+
+# Repeat with native packed EXL3 projections instead of full dequantization.
+EXLLAMA_QWEN4_PACKED_MOE=1 EXLLAMA_QWEN4_MODEL="$QWEN4_CHECKPOINT" \
+EXLLAMA_QWEN4_MOE_COMPONENTS="$FIXTURES/qwen4-components.json" \
+  cargo test --locked --release qwen4_real_moe_components_diagnostic -- \
+  --ignored --nocapture --test-threads=1
+```
+
+A diagnostic pass does not establish parity for the fused per-slot
+intermediates, all experts or a complete decoder. See the
+[recorded results and remaining gate](../IMPROVEMENT_PLAN.md#architecture-assessment-against-the-new-scope).
 
 ## Additional Rust fixtures
+
+### Qwen4 GDN scalar operation fixtures
+
+`cargo test --locked qwen4_gdn` replays the small checked-in BF16 convolution
+and recurrent-state fixtures without a model, CUDA or Python. These cover
+only their declared single-token geometries, not the complete GDN mixer.
+The [fixture notes](../tests/golden/qwen4_gdn_README.md) record the upstream
+revision, predeclared bounds, hashes, host and remaining limitations. To
+regenerate, use a development-only pinned upstream CUDA environment and fresh
+output paths:
+
+```sh
+EXLLAMA_UPSTREAM_ROOT=/path/to/pinned-exllamav3 \
+  python tests/qwen4_upstream_gdn_fixture.py /tmp/qwen4-gdn-recurrence.json
+EXLLAMA_UPSTREAM_ROOT=/path/to/pinned-exllamav3 \
+  python tests/qwen4_upstream_gdn_f16_fixture.py /tmp/qwen4-gdn-recurrence-f16.json
+EXLLAMA_UPSTREAM_ROOT=/path/to/pinned-exllamav3 \
+  python tests/qwen4_upstream_gdn_conv_fixture.py /tmp/qwen4-gdn-conv.json
+```
+
+Compare artifacts and source/binary provenance before replacing a checked-in
+fixture; a new fixture needs independently declared criteria.
+
+For the real-checkpoint first-row mixer diagnostic, see the
+[predeclared criteria and fixture notes](../tests/golden/qwen4_gdn_mixer_README.md).
+The following command is **expected to fail** the exact BF16 convolution-state
+criterion on the current draft. It does not enable Qwen4 dispatch:
+
+```sh
+EXLLAMA_QWEN4_GDN_SUBSET=/path/to/gdn-subset \
+EXLLAMA_QWEN4_GDN_FIXTURE=/path/to/gdn-mixer-0.json \
+EXLLAMA_QWEN4_GDN_PROJECTION=/path/to/gdn-projection-0.json \
+  cargo test --locked --release qwen4_real_gdn_mixer_first_row -- \
+  --ignored --nocapture --test-threads=1
+```
+
+The projection environment variable is optional. The diagnostic currently
+pins exact artifact hashes and compares only the first of ten captured rows;
+it is not a full-mixer or decoder parity gate.
 
 ### Hugging Face tokenizer parity
 

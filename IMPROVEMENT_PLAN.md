@@ -101,9 +101,9 @@ revision; kernel imports retain their own [source pins](third_party/exllamav3/RE
 | --- | --- | --- |
 | Dense Qwen3.5 model and layer assembly | `exllamav3/architecture/qwen3_5.py`: `Qwen3_5BaseModel` | [`Qwen35`](src/model/qwen35.rs), [`GpuRunner`](src/gpu.rs), and [`model::load_with_kv`](src/model/mod.rs); `decoder_baseline_contract`, `cuda_real_eager_decoder_baseline`, and `cuda_matched_decode_benchmark` with [`qwen35_upstream_decode_bench.py`](tests/qwen35_upstream_decode_bench.py). |
 | Qwen4 MoE model and layer assembly | `exllamav3/architecture/qwen4_exp.py`: `Qwen4ExpModel`, `build_qwen4_block` | [`qwen4_fixture.rs`](src/model/qwen4_fixture.rs) is metadata-only. Full-logit oracle: [`qwen4_upstream_oracle.py`](tests/qwen4_upstream_oracle.py). No Rust full-model replay yet. |
-| Qwen4 routed and shared experts | `build_qwen4_block` → upstream `BlockSparseMLP` and its shared expert path | Reuse [`exl3.rs`](src/exl3.rs) checkpoint/packed primitives. Current `qwen4_real_expert_matches_upstream` checks one `down_proj` against [`qwen4_upstream_expert.py`](tests/qwen4_upstream_expert.py); routing and combined output replay are not implemented. |
+| Qwen4 routed and shared experts | `build_qwen4_block` → upstream `BlockSparseMLP` and its shared expert path | Reuse [`exl3.rs`](src/exl3.rs) checkpoint/packed primitives. Test-only routing and separate-component diagnostic replay exist; the actual fused per-slot intermediate capture and integrated decoder remain unimplemented. See the [diagnostic results](#architecture-assessment-against-the-new-scope). |
 | Qwen4 PLE and residual mixing | `Qwen4ExpModel` → upstream `PLELayer` and `GatedResidual` | Staged [`qwen4_ngram.rs`](src/model/qwen4_ngram.rs), [`exl3.rs`](src/exl3.rs) `NgramTable`, and [`qwen4_hyper.rs`](src/model/qwen4_hyper.rs); small references in [`tests/golden/`](tests/golden/) and `qwen4_real_ngram_lookup_matches_upstream`. No full PLE/residual integration. |
-| Qwen4 attention and recurrence | `build_qwen4_block` → `Attention` with `QSAIndexer` or `GatedDeltaNet` | Qwen3.5 has lower-level attention/GDN operations; no Qwen4 QSA, index cache, or integrated recurrence replay. Do not treat Qwen3.5 state layout as a Qwen4 fixture. |
+| Qwen4 attention and recurrence | `build_qwen4_block` → `Attention` with `QSAIndexer` or `GatedDeltaNet` | [`qwen4_gdn.rs`](src/model/qwen4_gdn.rs) stages test-only state, scalar convolution and recurrence; synthetic CUDA fixtures are replayed. No Qwen4 QSA, index cache or integrated GDN mixer. Do not treat Qwen3.5 state layout as a Qwen4 fixture. |
 
 Use the [upstream capture and replay procedure](docs/testing.md#upstream-parity-fixtures)
 for new rows. Each decoder needs model-free Rust tests and real-checkpoint
@@ -150,6 +150,205 @@ results. Cargo and archive packaging are structurally native; a clean
 no-Python/PyTorch/Triton CUDA build and launch still need verification. The
 shipped FLA PTX does not call Triton at runtime, but its documented regeneration
 uses Triton; inventory it as kernel maintenance debt, not a runtime dependency.
+A subsequent static audit found no direct Python/PyTorch/Triton use in product
+Rust or Cargo's default feature set. FLA regeneration uses Python and Triton,
+while CI's release-retention test and publication preflight/pruning also use
+Python; these are not product runtime dependencies. This is not a transitive
+build-script or runtime-linkage audit and does not replace clean isolated
+build, archive and device-launch checks.
+
+The initial proposed Qwen4 MoE capture was reviewed and **does not qualify**:
+it repeated synthetic rows and reconstructed routing and aggregation instead
+of observing the upstream block; its expert-output precision also differed
+from upstream. It was replaced with a diagnostic that observes actual upstream
+fused decode inputs, routing buffers and final outputs, but cannot observe
+per-expert outputs or the shared contribution. The complete sublayer gate
+remains open; a diagnostic capture is not a full-component oracle.
+
+**Qwen4 routing-only diagnostic:** on the RTX 5060 Ti, the pinned upstream
+source and EXL3-v2 pilot produced 10 actual layer-0 decode rows after 3-token
+prefills of two histories; all 10 had distinct routing patterns and the
+smallest top-k cutoff margin was 0.00097847. Two fresh-process captures were
+byte-identical (SHA-256
+`e73395bc802ffc55ee5685602794a5fdc261a0e4ff6cfcebd3786eb05f494fe6`).
+The host artifacts and scripts are under
+`C:\\Users\\fakez\\exllama-ab\\qwen4-moe-diagnostic`. Upstream used
+`BlockSparseMLP.bc.run_bszN_routed`, fp16 inputs/weights, fp32 router logits
+and output; extension SHA-256
+`c231080685ca439a93c35bc4ce2f8996ce43ccf21450534f9aa7d743fe2b7def`.
+The host Rust release test `qwen4_real_moe_routing_diagnostic` replayed the
+captured fp16 inputs through the local CPU fp32 router and passed the
+predeclared score and weight bounds with all expert IDs in order identical;
+maximum score error was 0.000017166138 and maximum weight error 0.000061035156.
+The replay log is `rust-routing.log` in the artifact directory. The capture
+script SHA-256 was `ee7090e14d7afc8ee6b97e46904a4039e96844d31a73dffcf3837918179ba92a`,
+Rust `src/exl3.rs` SHA-256 was `594210ed1681209f39205fd1133588b2f1cd730543412de80b25ac66406aa9a0`,
+and the test executable SHA-256 was
+`4250abe6a0d5691fe1d0b04472a45e0287de14e7b8b9c7a911b8c54765e9c6ea`.
+The config hash matched the pinned pilot. After the runs, a new full SHA-256
+audit of both model shards and the ngram sidecar matched the checkpoint hashes
+recorded below (`checkpoint-hashes.txt` in the artifact directory); the
+capture itself records only shard sizes. Four Python source files were
+verified against the pin; the entire checkout and extension provenance were
+not reverified. This validates only these routing rows, not expert or combined
+outputs, GPU Rust routing, or the full block.
+
+**Qwen4 separate-component diagnostic:** the same 10 histories were captured
+in two fresh upstream processes using the real fused routing and final output,
+plus separate calls to upstream `run_single_expert` and the shared-expert and
+sigmoid-gate paths. Both files were byte-identical (SHA-256
+`1386261a9e57213959b24e794d2be02f3bf5b91084bee663f3e015bc0d6c1003`).
+The independently assembled upstream component outputs agreed with the fused
+output at worst max absolute error 0.00144196 and worst row RMS 0.000386382,
+within the predeclared component bounds. Fused inputs, routing and outputs
+were bit-identical to the earlier uninstrumented diagnostic, so the extra
+calls did not visibly alter these histories. Rust host diagnostics against
+those separate paths passed both full dequantized F32 weights and native
+packed `QuantLinear` (original EXL3, no requantization). For the packed run,
+worst per-row maximum absolute errors were 0.004422069 for an expert,
+0.000509501 for the gated shared output and 0.000275590 for the fused combined
+output; corresponding worst row RMS errors were 0.000762609, 0.000024726 and
+0.000028156. All selected IDs matched. These are correctness diagnostics,
+not performance comparisons. The rows selected 58 of 256 experts, each with
+2.5-bpw `mul1` gate/up/down; the shared projections are 5-bpw `mul1`.
+Artifacts and `rust-components-{dense2,packed}.log` are in the host diagnostic
+directory above. Capture script SHA-256
+`93387efc0cb708b936b99f91fcff1d8226eef26da2c611137606cc1f6a5f9fa9`;
+measured Rust `src/exl3.rs` SHA-256
+`b0e5fbbc5528b06b32181031b1d54b4d687015113a7bb291e868da3e5ce98806`,
+`src/model/qwen4_moe.rs`
+`4de8de9edd0a46adf5bf1d73295db5e2a9007e84a9f73d0cb5fa5d7f367944c3`,
+and test binary
+`8a2214e8c5731ea75f325ecf9f3c0af2e705972a2e3a5e285622715067f33a58`.
+The independently executed experts are **not** observed per-slot fused
+intermediates; these results neither qualify the fused component gate nor
+validate all experts, another backend, or a full Qwen4 decoder. For a full gate, instrument both generic and dp4a fused merge
+paths with caller-owned trace buffers, check the active dispatch, and verify
+trace-on/off and pristine pinned outputs before comparing the actual fused
+intermediates. The pilot also exposed existing production fp32→fp16 rounding
+differences for negative zero and values between 65504 and 65520. A test-only
+IEEE conversion is used for these Qwen4 diagnostics, with model-free boundary
+tests; a separate PyTorch CPU/CUDA cast probe agreed at 65504, 65505, 65519,
+65520 and their tested negative counterparts. The production converter was
+left unchanged pending its own upstream parity/regression gate.
+
+**Staged Qwen4 GDN recurrence:** test-only state ownership and scalar
+post-convolution recurrence now have model-free geometry, reset, snapshot and
+continuation tests. A predeclared synthetic screen uses two steps from the
+pinned upstream CUDA recurrence on RTX 5060 Ti (one key head, two value heads,
+32×16 state, BF16 Q/K/V and beta, FP32 state and log decay). Two fresh captures
+were byte-identical; the committed fixture has SHA-256
+`4c67913c97224a7faa645a4b4c4ccbc9133cd33068df2a3c88069846122e64a7`.
+The Rust scalar screen passed with maximum output error 0.000166025 and state
+error 0.000000015, and its own snapshot/restore continuation was exact. A
+separate predeclared FP16 recurrent-storage screen passed with maximum output
+error 0.000166301 and state error 0.000000238; the two fresh upstream artifacts
+were identical (SHA-256
+`e43989ab306652e1d8326710a31c99eeb792b0bcd5bcc131e322da47cbd2b5cf`).
+The test-only state emulates FP16 storage by rounding an F32 array on each
+store; it is not yet a compact production cache. A separate predeclared
+two-step BF16 causal-convolution screen (96 channels,
+width 4, nonzero starting state) matched upstream CUDA outputs and state bits
+exactly; two upstream captures had identical SHA-256
+`5d6b3cad827e64f789342e7ea715a45033dbd7e1e56efaa5383476a70c064297`.
+See [`tests/golden/qwen4_gdn_README.md`](tests/golden/qwen4_gdn_README.md) for
+criteria, source and limitations. Neither screen is a full GDN mixer/decoder
+parity result; the captured CUDA extension is identified by hash but its
+source-to-binary provenance was not independently verified. For the next
+mixer slice, two fresh upstream captures of the actual layer-0 GDN input,
+output, and before/after state over 10 real decode steps were byte-identical
+(SHA-256 `fbe3712a1d3e5419809918dcca23571103351e647568f221769db20c0d70a886`);
+within-history state continuity was exact. See the
+[real-mixer fixture notes](tests/golden/qwen4_gdn_mixer_README.md). An
+experimental CPU first-row mixer replay using a byte-preserving layer-0 tensor
+extract failed the predeclared exact BF16 convolution-state criterion:
+758 of 32,768 state entries differed. In that run, output max absolute error
+was 0.006408811 and recurrent-state max absolute error was 0.004882812; both
+were within their respective provisional elementwise bounds. After correcting
+the test-only replay to use the upstream fused conv epilogue's unrounded FP32
+projection and BF16 beta conversion, a second first-row run still had exactly
+758 bit mismatches (max convolution-state absolute error 0.0625), while
+recurrent-state and output maximum absolute errors were 0.000854492 and
+0.001735479, respectively, with zero numeric-bound violations. The input state
+was identical, but the other nine rows were not replayed. The diagnostic uses
+an independently re-read byte-for-byte tensor subset, not the full model
+loader. Do not waive the state mismatch or promote this draft. Additional
+replay/instrumentation is needed before a parity claim.
+
+A follow-up attribution probe evaluated the same captured FP16 input through
+pinned upstream standalone `exl3_gemm` with the original 5-bpw `mul1` QKV
+payload. Its BF16-rounded output exactly matched all 8,192 new samples in the
+fused mixer's captured convolution state. Two fresh probe outputs were
+byte-identical (SHA-256
+`6306d7286245b32eea4da4680efcf5ded63a812816a1405e496d37a473477d0e`).
+The local packed CPU QKV differed from that standalone upstream FP32 output
+by maximum 0.001110077, RMS 0.000225347; 758/8,192 BF16-rounded outputs
+were different. The reference's rounded values had zero mismatches against
+the actual fused state, so those 758 are exactly the observed new-state
+mismatches for this row. This localizes the failure to the QKV projection
+boundary, not the state shift, but does not yet establish its numerical cause.
+The standalone path is not a trace of fused FP32 intermediates. Before
+attributing this error to an operation, screen all 65,536 mul1 codewords for
+the upstream FP32 affine value versus the current CPU FP16-rounded codebook;
+report the maximum difference and differing count. That codebook screen
+isolates a possible arithmetic difference, not kernel dispatch, reduction
+order, or the causal contribution to the real projection error. The screen
+found 62,516/65,536 differing codewords with maximum absolute difference
+0.000976562. The upstream FP32 GEMV applies its affine correction after a
+slice accumulation, whereas the CPU packed path expands FP16-rounded codebook
+weights before accumulation. This is a plausible contributor, not a proven
+cause: the actual probe's kernel dispatch, slice count and contribution of
+reduction order still need isolated measurement. Next, as an attribution-only
+control, capture the same standalone projection in fresh processes with
+`EXL3_FP32_GEMV=0`, compare it to the default and to the captured fused BF16
+state, and record the selected return tag and settings. This does not change
+the upstream oracle or the predeclared mixer gate. A further control forces
+`EXL3_FP32_GEMV=2` and disables INT8; compare its full FP32 vector to the
+default to test whether that path could explain the default result, without
+claiming kernel identity solely from equal values. To isolate one numerical
+factor, also run a test-only CPU packed projection that changes only the
+per-weight mul1 decode from FP16-rounded to the upstream FP32 affine value,
+keeping the CPU transform and tile reduction order unchanged; compare both
+CPU projections to the same frozen upstream output and BF16 state. This is
+not a port of upstream's slice-wise fused reduction and will not be promoted.
+
+The disabled-FP32/disabled-INT8 control returned tag 3 and differed from the
+default standalone FP32 vector by max 0.001920700 and RMS 0.000376870; it
+had 1,082 BF16 mismatches against the fused state. Two fresh controls had
+identical SHA-256
+`90719fc34076474ce45cc74e65236a6f643b2b16809748df7408aae59207b44e`.
+The forced-FP32/disabled-INT8 control returned tag 0 and exactly matched the
+default vector, consistent with (but not profiler proof of) FP32 dispatch.
+Its artifact SHA-256 is
+`e98ecc84a803a31bcce4232791333bce2d497b22441bdd557fdf313d6e45a9d4`.
+The CPU affine-codebook-only probe reduced the first-row FP32 error versus
+upstream from max 0.001110077/RMS 0.000225347 to max 0.000003815/RMS
+0.000000588; BF16 mismatches fell from 758 to 5 of 8,192. This isolates
+per-weight codebook rounding as a major contributor for this row, but the
+remaining five mismatches and upstream slice/FMA reduction remain unverified.
+The actual production CPU path is unchanged, and the first-row gate still
+fails with 758 mismatches. A process-scoped PyTorch/CUPTI profile of the same
+standalone probe captured `exl3_gemv_fp32_kernel<5,true>` with grid 128 and
+block 128; 8,192 outputs imply 64 128-column blocks, hence two K slices for
+that invocation. The profiled and unprofiled FP32 vectors were exactly equal.
+The host trace SHA-256 is
+`a2ab0b5714343e9a4458c8f09e2e07952737d869392fcc8f028b3479b1021e4d`;
+the trace wrapper SHA-256 is
+`3601378adc810de1f7209ba412060dd946f3cd7d38ca271835149349e5bfc7b1`.
+The trace is standalone only, not proof of the full mixer's dispatch, and
+the extension's source-to-binary provenance remains unverified. Next reproduce
+the two-slice upstream arithmetic in a test-only probe and compare against
+the frozen projection; validate all rows/backends before considering any
+promotion. The source-ordered test-only K=5, two-slice replay subsequently
+failed its exact diagnostic target: maximum FP32 error 0.000005722, RMS
+0.000000517, 4/8,192 BF16 mismatches and 7,572/8,192 FP32-bit mismatches.
+The affine-only control had 5 BF16 mismatches. Neither approximation was
+promoted, and the original mixer still has 758 mismatches. See the
+[probe notes](tests/golden/qwen4_gdn_fp32_projection_probe.md). Probe script
+SHA-256 `f3fcaccf48c3f9f7fcee067278791db9fb7c243bd92c2466ef9fa29fcc5d1ae6`;
+its two JSON artifacts are in the host diagnostic directory above. The
+first-row Rust diagnostic and unmodified threshold still fail; no defaults or
+production dispatch changed.
 
 ## Current state
 
@@ -179,7 +378,7 @@ uses Triton; inventory it as kernel maintenance debt, not a runtime dependency.
 
 | Workstream | Next step | What would justify moving forward |
 | --- | --- | --- |
-| [Upstream compatibility](#first-milestone-versioned-compatibility-matrix) | Use matrix v1 to capture and replay the first Qwen4 routed/shared expert block; audit Python/PyTorch/Triton use in parallel. | Repeatable upstream parity checks and a demonstrated port/update workflow without unrelated runtime changes. |
+| [Upstream compatibility](#first-milestone-versioned-compatibility-matrix) | Instrument and validate actual fused Qwen4 MoE per-slot intermediates; continue the staged GDN state port and dependency-boundary verification. | Repeatable upstream parity checks and a demonstrated port/update workflow without unrelated runtime changes. |
 | [Qwen3.5 decode and VRAM](#upstream-aligned-qwen35-decode-benchmark-driven-port-plan) | **Main performance priority.** Measure projections, launch gaps, and allocations against pinned upstream with matched boundaries. Keep non-MTP work independent. | Reproducible decode gain with output checks and GPU/host memory accounting; no promotion based on a hot-weight microbenchmark alone. |
 | [Qwen4 decoder pilot](#upstream-aligned-architecture-and-import-roadmap) | In parallel, integrate and validate the missing decoder components against pinned upstream. | Real-weight operation and end-to-end parity, including continuation, before production dispatch. |
 | [Packed MTP verification](#mtp-scan-prototype--on-hold) | **Prototype on hold:** the test-only recurrent scan failed its predeclared real-input state gate. Avoid further near-tie investigation without a concrete hypothesis. | Prefix/state correctness first; matched performance and broader packed/eager parity before changing defaults. |

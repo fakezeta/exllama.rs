@@ -113,6 +113,20 @@ pub(crate) fn f32_to_half(v: f32) -> u16 {
     (if neg { 0x8000u16 } else { 0 }) | (((e + 15) as u16) << 10) | (m as u16)
 }
 
+/// Test-only IEEE FP16 conversion for the staged Qwen4 diagnostics. The
+/// production converter retains its existing behavior until separately gated.
+#[cfg(test)]
+pub(crate) fn diagnostic_f32_to_half(v: f32) -> u16 {
+    if v == 0.0 {
+        return if v.is_sign_negative() { 0x8000 } else { 0 };
+    }
+    let a = v.abs();
+    if (65504.0..65520.0).contains(&a) {
+        return if v.is_sign_negative() { 0xfbff } else { 0x7bff };
+    }
+    f32_to_half(v)
+}
+
 /// fp16 addition (emulate __hadd: compute in f32, round to fp16).
 #[inline]
 fn half_add(a: u16, b: u16) -> u16 {
@@ -1928,6 +1942,147 @@ impl QuantLinear {
         t
     }
 
+    /// Isolate the FP16-codebook rounding factor for a developer diagnostic.
+    /// Retains CPU tile reduction order; it is not the upstream GEMV kernel.
+    #[cfg(test)]
+    pub(crate) fn diagnostic_mul1_affine(&self, input: &[f32]) -> Result<Vec<f32>, String> {
+        if self.cb != Codebook::Mul1 || input.len() != self.k {
+            return Err("diagnostic requires matching mul1 projection input".into());
+        }
+        let trellis = self
+            .trellis
+            .as_ref()
+            .ok_or("diagnostic needs packed trellis")?;
+        let mut rotated = vec![0.0f32; self.k];
+        self.transform_input(input, &mut rotated);
+        let mut output = vec![0.0f32; self.n];
+        let mut tile = [0.0f32; 256];
+        for tn in 0..self.tiles_n {
+            for tk in 0..self.tiles_k {
+                let offset = (tk * self.tiles_n + tn) * self.words_per_tile;
+                unpack_tile_impl(
+                    &trellis[offset..offset + self.words_per_tile],
+                    self.k_bits_int,
+                    self.k_half,
+                    self.cb,
+                    |idx, _| {
+                        let x = u32::from(idx).wrapping_mul(0x83dc_d12d);
+                        let sum = (x & 255) + ((x >> 8) & 255) + ((x >> 16) & 255) + (x >> 24);
+                        ((sum as i32 - 510) as f32).mul_add(0.006_767_273, -0.001_815_795_9)
+                    },
+                    |dst, value| tile[dst] = value,
+                );
+                for c in 0..16 {
+                    let mut acc = 0.0f32;
+                    for r in 0..16 {
+                        acc += tile[r * 16 + c] * rotated[tk * 16 + r];
+                    }
+                    output[tn * 16 + c] += acc;
+                }
+            }
+        }
+        self.transform_output(&mut output);
+        Ok(output)
+    }
+
+    /// Replay the profiled single-row K=5 mul1 FP32 GEMV with two K slices.
+    /// This is a fixture-specific diagnostic, never used by inference.
+    #[cfg(test)]
+    pub(crate) fn diagnostic_fp32_gemv_k5_split2(&self, input: &[f32]) -> Result<Vec<f32>, String> {
+        if self.k != 2048
+            || self.n != 8192
+            || self.k_bits_int != 5
+            || self.k_half
+            || self.cb != Codebook::Mul1
+            || input.len() != self.k
+        {
+            return Err(
+                "FP32 GEMV diagnostic requires the profiled 2048x8192 K=5 mul1 shape".into(),
+            );
+        }
+        let trellis = self
+            .trellis
+            .as_ref()
+            .ok_or("diagnostic needs packed trellis")?;
+        let mut rotated = vec![0.0f32; self.k];
+        for (i, dst) in rotated.iter_mut().enumerate() {
+            *dst = input[i] * self.suh[i];
+        }
+        for chunk in 0..16 {
+            hadamard128(&mut rotated, chunk * 128, 1, 0.088_388_35);
+        }
+        let mut affine = [0.0f32; 2];
+        for (slice, aff) in affine.iter_mut().enumerate() {
+            let mut warp_sums = [0.0f32; 4];
+            for (warp, warp_sum) in warp_sums.iter_mut().enumerate() {
+                let mut lanes = [0.0f32; 32];
+                for ch in (warp..8).step_by(4) {
+                    for (lane, sum) in lanes.iter_mut().enumerate() {
+                        let base = (slice * 8 + ch) * 128 + lane * 4;
+                        *sum += ((rotated[base] + rotated[base + 1]) + rotated[base + 2])
+                            + rotated[base + 3];
+                    }
+                }
+                for mask in [16, 8, 4, 2, 1] {
+                    let old = lanes;
+                    for lane in 0..32 {
+                        lanes[lane] = old[lane] + old[lane ^ mask];
+                    }
+                }
+                *warp_sum = lanes[0];
+            }
+            *aff =
+                -0.001_815_795_9 * (((warp_sums[0] + warp_sums[1]) + warp_sums[2]) + warp_sums[3]);
+        }
+        let mut partials = vec![vec![0.0f32; self.n]; 2];
+        let mut tile = [0.0f32; 256];
+        for tn in 0..self.tiles_n {
+            for slice in 0..2 {
+                let mut accum = [[0.0f32; 4]; 16];
+                for tk in slice * 64..(slice + 1) * 64 {
+                    let offset = (tk * self.tiles_n + tn) * self.words_per_tile;
+                    unpack_tile_impl(
+                        &trellis[offset..offset + self.words_per_tile],
+                        5,
+                        false,
+                        self.cb,
+                        |idx, _| {
+                            let v = u32::from(idx).wrapping_mul(0x83dc_d12d);
+                            let sum = (v & 255) + ((v >> 8) & 255) + ((v >> 16) & 255) + (v >> 24);
+                            (sum as i32 - 510) as f32
+                        },
+                        |dst, value| tile[dst] = value,
+                    );
+                    for col in 0..16 {
+                        for (lane, sum) in accum[col].iter_mut().enumerate() {
+                            for row in [2 * lane, 2 * lane + 1, 2 * lane + 8, 2 * lane + 9] {
+                                *sum = rotated[tk * 16 + row].mul_add(tile[row * 16 + col], *sum);
+                            }
+                        }
+                    }
+                }
+                for col in 0..16 {
+                    let a = accum[col];
+                    let reduced = (a[0] + a[1]) + (a[2] + a[3]);
+                    partials[slice][tn * 16 + col] =
+                        0.006_767_273_f32.mul_add(reduced, affine[slice]);
+                }
+            }
+        }
+        let mut output: Vec<f32> = partials[0]
+            .iter()
+            .zip(&partials[1])
+            .map(|(&a, &b)| (0.0 + a) + b)
+            .collect();
+        for chunk in 0..64 {
+            hadamard128(&mut output, chunk * 128, 1, 0.088_388_35);
+        }
+        for (value, sign) in output.iter_mut().zip(&self.svh) {
+            *value *= sign;
+        }
+        Ok(output)
+    }
+
     fn transform_output(&self, row: &mut [f32]) {
         let scale = 1.0 / (128.0f32).sqrt();
         for blk in 0..self.n / 128 {
@@ -2054,6 +2209,49 @@ pub(crate) struct Checkpoint {
 }
 
 impl Checkpoint {
+    #[cfg(test)]
+    pub(crate) fn diagnostic_tensor(
+        &self,
+        name: &str,
+        dtype: &str,
+        shape: &[usize],
+    ) -> Result<Vec<f32>, String> {
+        let (_, tensor) = self
+            .shards
+            .tensor(name)
+            .ok_or_else(|| format!("missing {name}"))?;
+        if tensor.dtype != dtype || tensor.shape != shape {
+            return Err(format!("unexpected dtype or shape for {name}"));
+        }
+        self.shards
+            .f32(name)?
+            .ok_or_else(|| format!("cannot decode {name}"))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn diagnostic_linear(
+        &self,
+        name: &str,
+        k: usize,
+        n: usize,
+    ) -> Result<QuantLinear, String> {
+        let trellis = format!("{name}.trellis");
+        let (_, tensor) = self
+            .shards
+            .tensor(&trellis)
+            .ok_or_else(|| format!("missing {trellis}"))?;
+        if tensor.dtype != "I16"
+            || tensor.shape != [k / 16, n / 16, 80]
+            || !self.shards.has(&format!("{name}.mul1"))
+        {
+            return Err(format!("unexpected EXL3 layout for {name}"));
+        }
+        let linear = QuantLinear::from_shards(&self.shards, name)?;
+        if linear.in_features() != k || linear.out_features() != n {
+            return Err(format!("unexpected EXL3 dimensions for {name}"));
+        }
+        Ok(linear)
+    }
     pub(crate) fn open(dir: &Path, mtp: bool) -> Result<Self, String> {
         let mut shards = index_shards(dir)?;
         if mtp {
@@ -2578,6 +2776,398 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires EXLLAMA_QWEN4_MODEL and EXLLAMA_QWEN4_MOE_DIAGNOSTIC"]
+    fn qwen4_real_moe_routing_diagnostic() {
+        use crate::model::qwen4_moe::{apply, route};
+        use crate::tensor::Matrix;
+
+        let root = std::path::PathBuf::from(
+            std::env::var_os("EXLLAMA_QWEN4_MODEL").expect("EXLLAMA_QWEN4_MODEL"),
+        );
+        let path =
+            std::env::var_os("EXLLAMA_QWEN4_MOE_DIAGNOSTIC").expect("EXLLAMA_QWEN4_MOE_DIAGNOSTIC");
+        let fixture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            fixture["schema"],
+            "qwen4-upstream-moe-fused-decode-diagnostic-v1"
+        );
+        assert_eq!(
+            fixture["upstream_revision"],
+            "01194eba7a506a160ec9e05c8e172f2361a0b519"
+        );
+        const CONFIG_HASH: &str =
+            "afc073c4609dd6d178a7841559d4a9dd951bb7d6fca4d27b059ce47e2a18fb02";
+        assert_eq!(fixture["checkpoint"]["config_sha256"], CONFIG_HASH);
+        let mut digest = crate::kv_fingerprint::Sha256::new();
+        digest.update(&std::fs::read(root.join("config.json")).unwrap());
+        let config_hash = digest
+            .finish()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        assert_eq!(config_hash, CONFIG_HASH, "checkpoint config hash");
+        let hidden = fixture["hidden_size"].as_u64().unwrap() as usize;
+        let experts = fixture["num_experts"].as_u64().unwrap() as usize;
+        let k = fixture["num_experts_per_tok"].as_u64().unwrap() as usize;
+        assert_eq!((hidden, experts, k), (2048, 256, 8));
+        let shards = super::index_shards(&root).unwrap();
+        let name = "model.language_model.layers.0.mlp.gate.weight";
+        assert_eq!(shards.shape(name), Some([experts, hidden].as_slice()));
+        let router = Matrix::from_vec(experts, hidden, shards.f32(name).unwrap().unwrap());
+        let rows = fixture["rows"].as_array().unwrap();
+        assert!(rows.len() >= 8);
+        let mut histories = std::collections::HashSet::new();
+        let mut positions = std::collections::HashSet::new();
+        let mut patterns = std::collections::HashSet::new();
+        let mut max_score_error = 0f32;
+        let mut max_weight_error = 0f32;
+        for row in rows {
+            let history = row["history_index"].as_u64().unwrap();
+            let position = row["position"].as_u64().unwrap();
+            histories.insert(history);
+            assert!(
+                positions.insert((history, position)),
+                "duplicate history position"
+            );
+            assert_eq!(row["dtypes"]["input"], "torch.float16");
+            assert_eq!(row["dtypes"]["router_logits"], "torch.float32");
+            assert_eq!(row["dtypes"]["routing_weights"], "torch.float16");
+            let input = vec_from(&row["input"]);
+            assert_eq!(input.len(), hidden);
+            assert!(input.iter().all(|v| v.is_finite()));
+            let expected_logits = vec_from(&row["router_logits"]);
+            assert_eq!(expected_logits.len(), experts);
+            let logits = apply(&router, &input);
+            for (&actual, &reference) in logits.iter().zip(&expected_logits) {
+                assert!(actual.is_finite() && reference.is_finite());
+                let error = (actual - reference).abs();
+                max_score_error = max_score_error.max(error);
+                assert!(
+                    error <= 0.005 + 0.01 * reference.abs(),
+                    "router score error {error}"
+                );
+            }
+            let expected_ids: Vec<usize> = row["selected"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as usize)
+                .collect();
+            assert_eq!(expected_ids.len(), k);
+            patterns.insert(expected_ids.clone());
+            let (ids, weights) = route(&logits, k).unwrap();
+            assert_eq!(
+                ids, expected_ids,
+                "routing ids history={history} position={position}"
+            );
+            let expected_weights = vec_from(&row["routing_weights"]);
+            assert_eq!(expected_weights.len(), k);
+            for (&actual, &reference) in weights.iter().zip(&expected_weights) {
+                assert!(actual.is_finite() && reference.is_finite());
+                let error = (actual - reference).abs();
+                max_weight_error = max_weight_error.max(error);
+                assert!(
+                    error <= 0.001 + 0.01 * reference.abs(),
+                    "routing weight error {error}"
+                );
+            }
+        }
+        assert!(histories.len() >= 2 && patterns.len() >= 2);
+        eprintln!("Qwen4 routing-only diagnostic: {} rows, {} patterns, max score error {max_score_error}, max weight error {max_weight_error}; full MoE gate not assessed", rows.len(), patterns.len());
+    }
+
+    #[test]
+    #[ignore = "requires EXLLAMA_QWEN4_MODEL and EXLLAMA_QWEN4_MOE_COMPONENTS; diagnostic only"]
+    fn qwen4_real_moe_components_diagnostic() {
+        // These upstream components are run separately and are not the fused
+        // path's intermediates. This diagnostic can never approve the gate.
+        use crate::model::qwen4_moe::{apply, gated_activation, route, sigmoid};
+        use crate::tensor::Matrix;
+
+        enum TestLinear {
+            Dense(Matrix),
+            Packed(super::QuantLinear),
+        }
+        impl TestLinear {
+            fn forward(&self, x: &[f32]) -> Vec<f32> {
+                match self {
+                    Self::Dense(w) => apply(w, x),
+                    Self::Packed(w) => w.matmul(x, 1),
+                }
+            }
+        }
+
+        let root = std::path::PathBuf::from(
+            std::env::var_os("EXLLAMA_QWEN4_MODEL").expect("EXLLAMA_QWEN4_MODEL"),
+        );
+        let oracle =
+            std::env::var_os("EXLLAMA_QWEN4_MOE_COMPONENTS").expect("EXLLAMA_QWEN4_MOE_COMPONENTS");
+        let fixture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(oracle).unwrap()).unwrap();
+        assert_eq!(
+            fixture["schema"].as_str(),
+            Some("qwen4-upstream-moe-component-boundary-diagnostic-v1"),
+            "expected separately executed upstream component diagnostic"
+        );
+        assert_eq!(
+            fixture["upstream_revision"].as_str(),
+            Some("01194eba7a506a160ec9e05c8e172f2361a0b519"),
+            "fixture must identify the pinned upstream revision"
+        );
+        assert_eq!(
+            fixture["checkpoint"]["config_sha256"],
+            "afc073c4609dd6d178a7841559d4a9dd951bb7d6fca4d27b059ce47e2a18fb02"
+        );
+        let mut digest = crate::kv_fingerprint::Sha256::new();
+        digest.update(&std::fs::read(root.join("config.json")).unwrap());
+        assert_eq!(
+            digest
+                .finish()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+            "afc073c4609dd6d178a7841559d4a9dd951bb7d6fca4d27b059ce47e2a18fb02"
+        );
+        let hidden = fixture["hidden_size"].as_u64().unwrap() as usize;
+        let num_experts = fixture["num_experts"].as_u64().unwrap() as usize;
+        let k = fixture["num_experts_per_tok"].as_u64().unwrap() as usize;
+        assert_eq!((hidden, num_experts, k), (2048, 256, 8));
+        assert_eq!(fixture["layer"].as_u64(), Some(0));
+        let base = "model.language_model.layers.0.mlp";
+        let shards = super::index_shards(&root).unwrap();
+
+        let vec = |row: &serde_json::Value, key: &str| -> Vec<f32> {
+            row[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap() as f32)
+                .collect()
+        };
+        let plain = |name: &str, rows: usize, cols: usize| -> Matrix {
+            assert_eq!(
+                shards.shape(name).map(<[usize]>::to_vec),
+                Some(vec![rows, cols]),
+                "{name} shape"
+            );
+            Matrix::from_vec(rows, cols, shards.f32(name).unwrap().unwrap())
+        };
+        for suffix in [
+            "gate.bias",
+            "gate.e_score_correction_bias",
+            "shared_expert_gate.bias",
+        ] {
+            assert!(
+                !shards.has(&format!("{base}.{suffix}")),
+                "unsupported {suffix}"
+            );
+        }
+        let router_w = plain(&format!("{base}.gate.weight"), num_experts, hidden);
+        let shared_gate_w = plain(&format!("{base}.shared_expert_gate.weight"), 1, hidden);
+        let use_packed = std::env::var_os("EXLLAMA_QWEN4_PACKED_MOE").is_some();
+        let load = |prefix: &str| -> TestLinear {
+            assert!(
+                !shards.has(&format!("{prefix}.bias")),
+                "unsupported bias on {prefix}"
+            );
+            if use_packed {
+                TestLinear::Packed(super::QuantLinear::from_shards(&shards, prefix).unwrap())
+            } else {
+                let (weight, bias) = super::dequant_linear(&shards, prefix).unwrap();
+                assert!(bias.is_none(), "unsupported bias on {prefix}");
+                TestLinear::Dense(weight)
+            }
+        };
+        let forward_expert =
+            |gate: &TestLinear, up: &TestLinear, down: &TestLinear, input: &[f32]| {
+                let g = gate.forward(input);
+                let u = up.forward(input);
+                down.forward(&gated_activation(&g, &u))
+            };
+        let shared = (
+            load(&format!("{base}.shared_expert.gate_proj")),
+            load(&format!("{base}.shared_expert.up_proj")),
+            load(&format!("{base}.shared_expert.down_proj")),
+        );
+        let metrics =
+            std::cell::RefCell::new(std::collections::BTreeMap::<&'static str, (f32, f64)>::new());
+        let bound = |actual: &[f32],
+                     expected: &[f32],
+                     atol: f32,
+                     rtol: f32,
+                     rms_atol: Option<f32>,
+                     label: &'static str| {
+            assert!(!actual.is_empty(), "{label} is empty");
+            assert_eq!(actual.len(), expected.len(), "{label} length");
+            let mut max_abs = 0f32;
+            let mut sq = 0f64;
+            let mut ref_sq = 0f64;
+            for (a, b) in actual.iter().zip(expected) {
+                assert!(a.is_finite() && b.is_finite(), "{label}: non-finite value");
+                let d = (a - b).abs();
+                max_abs = max_abs.max(d);
+                assert!(
+                    d <= atol + rtol * b.abs(),
+                    "{label}: |{a} - {b}| = {d} exceeds {atol} + {rtol} * |ref|"
+                );
+                sq += (a - b) as f64 * (a - b) as f64;
+                ref_sq += *b as f64 * *b as f64;
+            }
+            let rms = (sq / actual.len() as f64).sqrt();
+            {
+                let mut metrics = metrics.borrow_mut();
+                let entry = metrics.entry(label).or_insert((0.0, 0.0));
+                entry.0 = entry.0.max(max_abs);
+                entry.1 = entry.1.max(rms);
+            }
+            if let Some(rms_atol) = rms_atol {
+                let ref_rms = (ref_sq / expected.len() as f64).sqrt();
+                assert!(
+                    rms <= rms_atol as f64 + 0.02 * ref_rms,
+                    "{label}: rms {rms} exceeds {rms_atol} + 0.02 * ref_rms {ref_rms}"
+                );
+            }
+        };
+
+        let rows = fixture["rows"].as_array().unwrap();
+        assert!(rows.len() >= 8, "need at least 8 fixture rows");
+        let mut positions = std::collections::HashSet::new();
+        let mut histories = std::collections::HashSet::new();
+        let mut routing_patterns = std::collections::HashSet::new();
+        for row in rows {
+            assert_eq!(row["dtypes"]["input"], "torch.float16");
+            assert_eq!(row["dtypes"]["router_logits"], "torch.float32");
+            assert_eq!(row["dtypes"]["routing_weights"], "torch.float16");
+            assert_eq!(row["dtypes"]["expert_outputs"], "torch.float32");
+            assert_eq!(row["dtypes"]["shared_output"], "torch.float32");
+            assert_eq!(row["dtypes"]["output"], "torch.float32");
+            let history = row["history_id"].as_str().expect("missing history_id");
+            let position = row["position"].as_u64().expect("missing position");
+            assert!(
+                positions.insert((history, position)),
+                "duplicate history position"
+            );
+            histories.insert(history);
+            let cutoff_margin = row["cutoff_margin"]
+                .as_f64()
+                .expect("missing cutoff margin");
+            assert!(
+                cutoff_margin.is_finite() && cutoff_margin >= 0.0,
+                "invalid cutoff margin"
+            );
+            let input = vec(row, "input");
+            assert_eq!(input.len(), hidden, "input width");
+            assert!(input.iter().all(|x| x.is_finite()), "non-finite input");
+            // Route on Rust-computed fp32 logits.
+            let logits = apply(&router_w, &input);
+            let expected_logits = vec(row, "router_logits");
+            bound(
+                &logits,
+                &expected_logits,
+                0.005,
+                0.01,
+                None,
+                "router_logits",
+            );
+            let (sel, weights) = route(&logits, k).unwrap();
+            let expected_sel: Vec<usize> = row["selected"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_u64().unwrap() as usize)
+                .collect();
+            assert_eq!(sel, expected_sel, "selected expert ids");
+            routing_patterns.insert(expected_sel);
+            let expected_weights = vec(row, "routing_weights");
+            bound(
+                &weights,
+                &expected_weights,
+                0.001,
+                0.01,
+                None,
+                "routing_weights",
+            );
+
+            // Routed experts, unweighted.
+            let mut combined = vec![0.0f32; hidden];
+            let expected_outputs = row["expert_outputs"].as_array().unwrap();
+            assert_eq!(expected_outputs.len(), k, "expert output count");
+            for (slot, (&eid, &w)) in sel.iter().zip(&weights).enumerate() {
+                let prefix = format!("{base}.experts.{eid}");
+                let out = forward_expert(
+                    &load(&format!("{prefix}.gate_proj")),
+                    &load(&format!("{prefix}.up_proj")),
+                    &load(&format!("{prefix}.down_proj")),
+                    &input,
+                );
+                bound(
+                    &out,
+                    &vec_from(&expected_outputs[slot]),
+                    0.02,
+                    0.02,
+                    Some(0.002),
+                    "expert_output",
+                );
+                for (c, v) in combined.iter_mut().zip(&out) {
+                    *c += w * v;
+                }
+            }
+            // Sigmoid-gated shared expert.
+            let z = crate::tensor::dot(&shared_gate_w.data, &input);
+            let gated: Vec<f32> = forward_expert(&shared.0, &shared.1, &shared.2, &input)
+                .into_iter()
+                .map(|v| v * sigmoid(z))
+                .collect();
+            assert!(
+                (z - row["shared_gate"].as_f64().unwrap() as f32).abs()
+                    <= 0.005 + 0.01 * row["shared_gate"].as_f64().unwrap().abs() as f32,
+                "shared gate value"
+            );
+            bound(
+                &gated,
+                &vec_from(&row["shared_output"]),
+                0.02,
+                0.02,
+                Some(0.002),
+                "shared_output",
+            );
+            for (c, v) in combined.iter_mut().zip(&gated) {
+                *c += v;
+            }
+            bound(
+                &combined,
+                &vec_from(&row["output"]),
+                0.02,
+                0.02,
+                Some(0.002),
+                "combined_output",
+            );
+        }
+        assert!(histories.len() >= 2, "need at least two histories");
+        assert!(
+            routing_patterns.len() >= 2,
+            "need multiple routing patterns"
+        );
+        eprintln!(
+            "Qwen4 separately executed component diagnostic completed for {} rows (packed={use_packed}); this is not an approval gate",
+            rows.len()
+        );
+        for (label, (max_abs, max_rms)) in metrics.into_inner() {
+            eprintln!("{label}: max_abs={max_abs:.9}, max_row_rms={max_rms:.9}");
+        }
+    }
+
+    fn vec_from(value: &serde_json::Value) -> Vec<f32> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_f64().unwrap() as f32)
+            .collect()
+    }
+
+    #[test]
     #[ignore = "requires EXLLAMA_QWEN4_MODEL checkpoint; reads shard headers only"]
     fn qwen4_real_shard_header_fixture() {
         let root = std::path::PathBuf::from(
@@ -2743,6 +3333,83 @@ mod tests {
     }
 
     #[test]
+    fn fp32_gemv_k5_lane_extraction_matches_tile_unpack() {
+        let mut seed = 123456789u32;
+        let mut packed = [0u16; 80];
+        for item in &mut packed {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *item = (seed >> 16) as u16;
+        }
+        let mut indices = [0u16; 256];
+        unpack_tile_impl(
+            &packed,
+            5,
+            false,
+            Codebook::Mul1,
+            |idx, _| idx,
+            |dst, idx| indices[dst] = idx,
+        );
+        let words: Vec<u32> = packed
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| u32::from(p[0]) | (u32::from(p[1]) << 16))
+            .collect();
+        let funnel = |lo: u32, hi: u32, shift: usize| -> u32 {
+            (((u64::from(hi) << 32) | u64::from(lo)) >> shift) as u32
+        };
+        for lane in 0..32 {
+            let i2 = ((40 * lane + 1319) >> 5) - 40;
+            let i1 = i2 - 1;
+            let i0 = if i1 != 0 { i1 - 1 } else { 39 };
+            let sh = (24usize.wrapping_sub(lane << 3)) & 31;
+            let lo = funnel(words[i2], words[i1], sh);
+            let mid = funnel(words[i1], words[i0], sh);
+            let m0 = funnel(lo, mid, 20);
+            let extracted = [
+                (m0 >> 15) as u16,
+                (m0 >> 10) as u16,
+                (m0 >> 5) as u16,
+                m0 as u16,
+                (lo >> 15) as u16,
+                (lo >> 10) as u16,
+                (lo >> 5) as u16,
+                lo as u16,
+            ];
+            for (j, value) in extracted.iter().enumerate() {
+                assert_eq!(
+                    *value,
+                    indices[tile_perm(lane * 8 + j)],
+                    "lane={lane} j={j}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mul1_half_codebook_differs_from_upstream_fp32_affine() {
+        // Diagnostic only: upstream exl3_gemv_fp32.cu uses this affine
+        // relation in FP32, whereas the ordinary mul1 codebook is rounded to
+        // FP16 per weight. This does not establish which kernel dispatched.
+        const INV: f32 = 0.006_767_273;
+        const RESID: f32 = -0.001_815_795_9;
+        let mut different = 0usize;
+        let mut max_abs = 0.0f32;
+        for idx in 0..=u16::MAX {
+            let x = u32::from(idx).wrapping_mul(0x83dc_d12d);
+            let sum = (x & 255) + ((x >> 8) & 255) + ((x >> 16) & 255) + (x >> 24);
+            let affine = ((sum as i32 - 510) as f32).mul_add(INV, RESID);
+            let decoded = half_to_f32(decode_mul1(idx));
+            assert!(affine.is_finite() && decoded.is_finite());
+            let error = (affine - decoded).abs();
+            different += usize::from(error != 0.0);
+            max_abs = max_abs.max(error);
+        }
+        eprintln!("mul1 codebook diagnostic: {different}/65536 differ, max_abs={max_abs:.9}");
+        assert!(different > 0);
+    }
+
+    #[test]
     fn decode_bits_lut_matches_codebooks() {
         // The f16 cache build must stay bit-identical to the reference
         // `decode()` now that it uses a LUT like the f32 path.
@@ -2764,6 +3431,23 @@ mod tests {
         for &b in &cases {
             assert_eq!(f32_to_half(half_to_f32(b)), b, "roundtrip {:x}", b);
         }
+    }
+
+    #[test]
+    fn diagnostic_f32_to_half_preserves_signed_zero() {
+        assert_eq!(super::diagnostic_f32_to_half(0.0), 0x0000);
+        assert_eq!(super::diagnostic_f32_to_half(-0.0), 0x8000);
+        assert_eq!(super::half_to_f32(0x8000).to_bits(), (-0.0f32).to_bits());
+    }
+
+    #[test]
+    fn diagnostic_f32_to_half_overflow_rounds_at_the_correct_midpoint() {
+        assert_eq!(super::diagnostic_f32_to_half(65504.0), 0x7bff);
+        assert_eq!(super::diagnostic_f32_to_half(65505.0), 0x7bff);
+        assert_eq!(super::diagnostic_f32_to_half(65519.0), 0x7bff);
+        assert_eq!(super::diagnostic_f32_to_half(65520.0), 0x7c00);
+        assert_eq!(super::diagnostic_f32_to_half(-65505.0), 0xfbff);
+        assert_eq!(super::diagnostic_f32_to_half(-65520.0), 0xfc00);
     }
 
     #[test]
