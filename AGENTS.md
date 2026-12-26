@@ -6,22 +6,17 @@ priorities or measured results change. Commit only when explicitly authorized.
 
 ## Project constraints
 
-- This is a Rust EXL3 inference server for the **Qwen3.5 text decoder**.
-  Other architectures are out of scope unless the user approves an expansion.
-  Multimodal checkpoints are supported via `--vision cpu|gpu` (`src/vision.rs`,
-  chat `image_url` parts); the vision tower is config-driven across the Qwen
-  vision family (Qwen3-VL / Qwen3.5 / Qwen4 towers, deepstack included —
-  expansion approved 2026-12-09). Video input on the Qwen3.5-VL path and
-  the Qwen3.5 MoE decoder variants (`Qwen3_5MoeModel`,
-  `Qwen3_5VLMoeModel`, `Qwen3_5MoeMTPModel`) are approved scope
-  expansions (2026-12-11), tracked as future work in the Priority 4
-  deferrals of [IMPROVEMENT_PLAN.md](IMPROVEMENT_PLAN.md); each needs its
-  own parity fixtures before scheduling. Qwen4 MoE text decoder support
-  (`Qwen4MoeForConditionalGeneration`) is also approved as the first
-  architecture pilot; its scope and parity gates are tracked in the plan. The MTP draft head runs via
-  `--mtp` (GPU preferred, CPU fallback with the selected decoder backend).
-  See the [vision setup instructions](README.md#still-image-input) for device
-  requirements and the startup fix in v0.13.0.
+- Build a **native Rust implementation of upstream ExLlamaV3 inference**.
+  Upstream model families and inference capabilities are in scope for phased
+  ports; scope is not a claim of shipped support. Keep the inference core
+  independent of HTTP; the existing server is a frontend, not the definition
+  of the engine. Dense Qwen3.5 remains the shipped baseline, and Qwen4 MoE is
+  the first additional decoder pilot. The [improvement plan](IMPROVEMENT_PLAN.md)
+  owns the support matrix, scheduling, and [approval gate](IMPROVEMENT_PLAN.md#approval-gate-parity-with-pinned-upstream).
+  Require parity with pinned upstream before approving a port, upstream
+  update, or experimental path for production. Specify fixtures and parity
+  criteria up front; the prior Rust path is a regression control, not the
+  compatibility oracle. Reject unsupported combinations clearly.
 - Keep HTTP, the default tokenizer/regex, PRNG, and dequantization std-only
   apart from JSON parsing through `serde_json`. The required crates are
   `serde_json`, `matrixmultiply`, `image` and `base64` (vision preprocessing);
@@ -34,12 +29,19 @@ priorities or measured results change. Commit only when explicitly authorized.
 - Treat [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3)
   as the reference for inference behavior, algorithms, and GPU kernels. Reuse
   upstream code where licensing and integration permit; otherwise port the same
-  approach to Rust or native GPU code. When porting upstream PyTorch tensor
-  operations, prefer equivalent Candle operations where applicable. Preserve
-  attribution when vendoring and document intentional divergences. Never require
-  Python or PyTorch to build or run the server. They may be used in opt-in
-  upstream comparisons, benchmarks, or development tooling that is not required
-  by the server build or runtime.
+  approach to Rust or native GPU code. Keep upstream-to-Rust module and
+  fixture mappings current. Prefer upstream component boundaries and shared
+  primitives where proven; adding a decoder should normally require a model
+  module, registration, and fixtures, not HTTP or scheduler changes. When
+  porting PyTorch tensor operations, prefer equivalent Candle operations where
+  applicable. Preserve
+  attribution when vendoring and document intentional divergences. Do not
+  depend on Python, PyTorch, or Triton to build, test by default, package the
+  inference binaries, or run the engine or server. Production kernels run as
+  native code; do not introduce a mandatory Python/Torch/Triton codegen or
+  kernel-regeneration step. Existing offline-generated artifacts may remain
+  while their native replacement or regeneration path is evaluated. Optional
+  external upstream oracles and developer tools are not product dependencies.
 - Keep EXL3 weights in their original format; do not requantize them without
   approval. CPU is the default build; GPU features opt in to device forwards.
 - New default tests must work in a fresh clone without downloaded models.

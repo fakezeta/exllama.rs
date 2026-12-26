@@ -1,12 +1,96 @@
 # Improvement Plan — exllama.rs
 
-exllama.rs is a native Rust inference server for Qwen3.5 EXL3 checkpoints.
-CPU is the default build; CUDA is opt-in. We use pinned upstream ExLlamaV3
-as a reference for behavior and performance, not as a runtime dependency.
+exllama.rs is a native Rust implementation of upstream ExLlamaV3 inference in
+progress. The shipped server supports dense Qwen3.5 EXL3 checkpoints today.
+CPU is the default build; CUDA is opt-in. Pinned upstream is the reference for
+compatibility, behavior, and performance, not a dependency.
 This document owns priorities, acceptance criteria, and benchmark evidence.
 See the [README](README.md) for usage, [testing guide](docs/testing.md) for
 validation, [architecture guide](docs/architecture.md) for internals, and
 [release notes](docs/archive/release-notes.md) for what shipped.
+
+## Project scope
+
+The goal is upstream inference compatibility, not just a Qwen3.5 server or
+kernel-by-kernel optimization. Port upstream checkpoint formats and model
+families, tokenizer and multimodal inputs, generation and sampling, and
+inference runtime capabilities such as cache management, grouped execution,
+graph replay and speculative decoding as applicable. Preserve original EXL3
+weights and the OpenAI-compatible server; keep HTTP and service policy separate
+from the Rust inference core. This does not require mirroring the Python API,
+copying the upstream module layout, or promising parity on every device.
+
+Python, PyTorch, and Triton must not be required for builds, default tests,
+binary packaging, or execution of the inference products. Use native GPU code
+and native toolchains or checked-in vetted artifacts. Inventory existing
+Triton-generated artifacts, provide a native replacement or regeneration
+route as they are revisited, and do not make a generator a product build step.
+Keep upstream oracle runs optional and isolated; replay stored reference
+fixtures in Rust where practical. Existing developer and repository automation
+scripts are separate from the inference product. For example, GitHub release
+publication currently uses a Python retention script after archive creation;
+that is not a binary build or runtime dependency. Audit these boundaries as
+part of the first milestone.
+
+### Approval gate: parity with pinned upstream
+
+For new ports, upstream updates, and promotion of experimental paths, pinned
+ExLlamaV3 is the approval oracle for the model/layout, feature, and backend
+combination being claimed. The previous Rust implementation is a regression
+control, not a substitute for upstream parity and not an independent bitwise
+requirement when upstream behaves differently. Performance cannot waive parity.
+Historical release decisions remain recorded; they do not establish parity or
+change existing defaults retroactively.
+
+Define the fixture matrix and pass criteria before evaluating the candidate:
+match checkpoint hashes, inputs, backend/device, precision, and generation
+settings; record intentional backend differences instead of calling mismatched
+runs parity. Require exact agreement for discrete behavior (e.g. tokenization,
+routing or cache indices where applicable, deterministic output IDs on parity
+fixtures). For floating-point outputs and state, require predeclared absolute
+and relative bounds where bitwise matching is not the upstream contract. Use
+fixed-history logits and continuation/state tests as well as end-to-end
+outputs. For sampling, compare sampler semantics and token decisions with
+controlled draws where applicable; identical seed integers alone do not match
+RNG streams. If a criterion fails, keep the path unapproved and document the
+failure. Do not waive it after the run by relabeling differences as rounding.
+Run Rust regression tests separately and document any deliberate compatibility
+changes. A backend or feature combination without evidence stays unvalidated.
+
+The experimental 2B MCG head GEMM is not approved by this gate: existing
+upstream probes cover only a few activations, and the sampled divergence
+replay compared against the prior Rust path, not upstream. Re-evaluate only
+with matched upstream evidence and predeclared criteria, not timing alone.
+
+### Maintainability gate: make upstream changes easy to carry
+
+Keep a versioned upstream-to-Rust map keyed by architecture ID, upstream module
+or kernel, and local implementation and fixtures. Follow upstream's component
+boundaries and terminology where useful, and record divergences, provenance,
+and local patches near the port. Factor checkpoint loading, packed projections,
+attention and state primitives into shared components only where real ports
+prove the seam. A new architecture should normally add its model module,
+registration, and fixtures without changing HTTP or scheduling; common changes
+should update the shared component once, not patch each port separately.
+
+Exercise this workflow with one independent upstream fix and the Qwen4 MoE
+pilot. The exit evidence is a reviewable upstream diff and local touch list,
+replays using shared parity tooling, and a documented pin-update and rollback
+procedure. If either exercise needs broad unrelated edits or one-off test
+infrastructure, fix the specific boundary before scaling the porting program.
+
+### First milestone: versioned compatibility matrix
+
+Inventory the pinned upstream revision by exact architecture ID,
+checkpoint/layout, feature, and backend. Mark rows shipped, staged, deferred,
+or not yet assessed, with fixture and hardware requirements. Start with dense Qwen3.5 regression coverage
+and the Qwen4 MoE eager decoder pilot; add later rows in measured tranches, not
+by enabling unvalidated variants. Each decoder needs model-free Rust tests and
+real-checkpoint load, prefill, decode, and continuation parity before production
+dispatch. Record intentional numerical differences and validate acceleration
+separately. Verify supported build and default-test paths without the three
+excluded tools, and keep benchmarks and backend claims separate from functional
+parity. Later upstream changes enter via reviewed pin updates.
 
 ## Current state
 
@@ -36,6 +120,7 @@ validation, [architecture guide](docs/architecture.md) for internals, and
 
 | Workstream | Next step | What would justify moving forward |
 | --- | --- | --- |
+| [Upstream compatibility](#project-scope) | Inventory pinned upstream, map upstream modules to Rust, and audit Python/PyTorch/Triton use. | A versioned compatibility matrix, repeatable upstream parity checks, and a demonstrated port/update workflow without unrelated runtime changes. |
 | [Qwen3.5 decode and VRAM](#upstream-aligned-qwen35-decode-benchmark-driven-port-plan) | **Main performance priority.** Measure projections, launch gaps, and allocations against pinned upstream with matched boundaries. Keep non-MTP work independent. | Reproducible decode gain with output checks and GPU/host memory accounting; no promotion based on a hot-weight microbenchmark alone. |
 | [Qwen4 decoder pilot](#upstream-aligned-architecture-and-import-roadmap) | In parallel, integrate and validate the missing decoder components against pinned upstream. | Real-weight operation and end-to-end parity, including continuation, before production dispatch. |
 | [Packed MTP verification](#mtp-scan-prototype--on-hold) | **Prototype on hold:** the test-only recurrent scan failed its predeclared real-input state gate. Avoid further near-tie investigation without a concrete hypothesis. | Prefix/state correctness first; matched performance and broader packed/eager parity before changing defaults. |
@@ -184,7 +269,7 @@ the measurements do not establish a serving speedup.
 Keep the Rust server and existing `Decoder` contract. Treat upstream as a
 pinned reference for checkpoint semantics and kernels, not as the runtime.
 Preserve the CPU-default build, original EXL3 weights, and model-free default
-tests; Python/PyTorch are opt-in reference or development tooling only.
+tests. Follow the [native dependency boundary](#project-scope) for every port.
 See [AGENTS.md](AGENTS.md) and the [porting guide](docs/architecture.md#porting-an-upstream-text-architecture).
 
 1. **Freeze the Qwen3.5 baseline.** Record revision, checkpoint hashes,
@@ -261,7 +346,7 @@ See [AGENTS.md](AGENTS.md) and the [porting guide](docs/architecture.md#porting-
    It is a real source import, distinct from the lifecycle fix above. Synthetic
    CUDA and real 27B QKV parity tests pass; the serial CUDA suite passed
    47 tests, 8 ignored. It is not a full upstream GEMV port or a default.
-4. **Pilot one approved text family.** Pinned-source reconnaissance at
+4. **Pilot one additional text family.** Pinned-source reconnaissance at
    upstream `01194eba7a506a160ec9e05c8e172f2361a0b519` (2026-12-17;
    source audit only, not a component import):
    - `exllamav3/architecture/qwen4_exp.py`, SHA-256
@@ -372,14 +457,14 @@ See [AGENTS.md](AGENTS.md) and the [porting guide](docs/architecture.md#porting-
      Upstream license file SHA-256 at the source revision:
      `27a32b6263fcd96c79d3beeecf221c4366780bdf15ad51986f48650bd7369bff`.
 
-   Audit exact architecture IDs, upstream
-   source, real checkpoint headers and fixture/device availability before
-   selecting Inkling 2 Mini, Qwen4 or another candidate. Existing Qwen4 tower
-   scope is not decoder approval. Start with load, eager prefill/decode and
-   continuation parity; prefer CPU-first when feasible, otherwise explicitly
-   gate unavailable backends. Add batching, graphs, speculation and chat or
-   vision behavior separately. Exit when the pilot requires no HTTP or
-   scheduler changes and unsupported combinations fail clearly.
+   Audit exact architecture IDs, upstream source, real checkpoint headers,
+   and fixture/device availability before scheduling further families. Vision
+   tower support does not establish text decoder support. Start with load,
+   eager prefill/decode and continuation parity; prefer CPU-first when
+   feasible, otherwise explicitly gate unavailable backends. Add batching,
+   graphs, speculation and chat or vision behavior separately. Exit when
+   the pilot requires no HTTP or scheduler changes and unsupported
+   combinations fail clearly.
 5. **Extract what both families actually share.** Reuse EXL3 loading,
    projections, attention or state machinery where the second port proves
    the interface. Do not build a universal layer graph in advance. Keep the
@@ -387,7 +472,7 @@ See [AGENTS.md](AGENTS.md) and the [porting guide](docs/architecture.md#porting-
    if so, treat the layout change as a separate port with persistence,
    rollback, recapture and performance gates.
 
-Owner decisions before scheduling: pilot family and support matrix, import
+Still to decide as relevant: supported combinations in the matrix, import
 cadence, acceptable benchmark regressions, and migration vs invalidation of
 incompatible SSD state.
 
@@ -495,6 +580,100 @@ known-good fallback until each replacement passes its gates.
   `c231080685ca439a93c35bc4ce2f8996ce43ccf21450534f9aa7d743fe2b7def`.
   Artifacts `mcg-2b-projection-screen` and `mcg-2b-upstream-kernel-trace`;
   diagnostic `tests/qwen35_mcg_dispatch_trace.py`.
+
+  **Post-v0.22.0 matched decode screen:** on the RTX 5060 Ti (driver
+  621.14), the release-validation CUDA test binary from `1985ca0` was run
+  against pinned upstream `01194eba7a506a160ec9e05c8e172f2361a0b519`.
+  The test executable SHA-256 was
+  `923d88cafc41ba8a8470e77fb8f376a38e05df22a314d5cf21655af9e8d3a38e`;
+  its identity comes from `release-0.22.0/serial-cuda.log`, not a fresh
+  rebuild. A separate clean-source build was stopped during lengthy CUDA
+  dependency compilation; it did not supply the measured binary. Both paths
+  used the same 32 prompt IDs, 64 teacher-forced steps, full-logit host
+  readback, context 1024, FP16 recurrent state, and graph-disabled settings
+  (`EXL3_GRAPHS=0`, `EXL3_BC_GDN=0`, `EXL3_BC_ATTN=0`, Rust eager). This
+  explicitly disables upstream BC components and should not be compared as
+  upstream default graph performance. Rust used FP16 packed activations.
+  One instrumented eight-step trace and two monitored fresh-process controls
+  per model and implementation completed; the 2B also had three unmonitored
+  fresh-process controls per implementation. The trace collector reported zero
+  dropped records. These are direct-decode results, not serving benchmarks.
+
+  On `qwen3.5_2_4bpw`, the three **unmonitored** last-56 Rust rates were
+  44.47/47.08/45.45 tok/s versus upstream 81.02/85.30/93.94. On
+  `qwen3.8_27B_3bpw`, the two monitored last-56 Rust rates were 20.74/20.71
+  versus upstream 26.00/25.94. First-step initialization was excluded; for
+  example 27B Rust's first decode took about 8 s. The separate memory
+  sampling and CUPTI runs must not be interpreted as unperturbed timings.
+  All 64 2B predicted IDs matched across the unmonitored controls, the two
+  monitored controls and trace in each implementation, and across the first
+  monitored controls. Position-6
+  full-logit max/RMS Rust-versus-upstream differences were 0.03906/0.00671;
+  within each implementation the profiled and first control logits were
+  identical. On 27B, Rust's second control and trace disagreed with its first
+  control at predicted index 6, and the first Rust/upstream controls differed
+  at index 23. Position-6 max/RMS Rust/upstream difference was 0.52539/0.07305;
+  Rust profile versus first control max was 0.02344. These are fixed-history
+  predictions, not autoregressive parity, and variation prevents an exact
+  parity claim or attribution to profiling.
+
+  Rust's **exact MCG head dispatch was confirmed** on 2B: eight
+  `mcg6_exact_head_dot` activities summed to 90.94 ms over the trace, versus
+  7.65 ms for eight upstream 6-bpw head GEMM activities. They differ in
+  arithmetic and output; the fast GEMM remains a numerically different opt-in,
+  not a replacement justified by this trace. The same trace recorded
+  Rust/upstream 5,048/2,816 kernels and 203,120/41,888 CUDA API activities;
+  Rust recorded 6,728 async allocations and 13,456 event creations. On 27B the
+  respective counts were 13,336/7,968 kernels, 544,056/113,304 API activities,
+  17,824 Rust async allocations and 35,648 event creations. Upstream reported
+  no driver memory records in either trace; that does not prove no framework
+  allocations. CUPTI affected 2B's measured eight-step window: first
+  control/profile was 20.28/29.51 ms per token Rust and 12.86/17.42 upstream;
+  for 27B it was 48.27/49.59 and 38.52/39.29. Kernel durations may overlap
+  and API counts do not establish causal wall-time costs.
+
+  As a **bounded gap diagnostic**, merging recorded kernel intervals between
+  the first kernel start and last kernel end gave 108.38/98.36 ms without a
+  recorded kernel for Rust/upstream on 2B and 55.21/28.31 ms on 27B, across
+  the eight profiled steps. These spans include step boundaries, full-logit
+  transfers and unrecorded GPU work; the collector lacks per-step timestamps,
+  stream identities and memcpy/memset activities. They are not GPU-idle or
+  launch-starvation measurements. Separate process-tree memory screens sampled
+  whole-GPU peaks Rust/upstream 2213/1393 MiB on 2B and 15239/13839 MiB on
+  27B; maximum sampled process-tree private memory was 3116/4532 MiB and
+  16401/18372 MiB respectively. Sampling can miss peaks; summed process-tree
+  working sets can double-count shared pages. Other monitored 2B runs sampled
+  upstream at 1441 MiB and 27B at 13989 MiB. Upstream's complete device/host
+  placement was not independently audited in these runs, so the GPU-memory
+  difference is not an allocation-by-allocation comparison. No allocator
+  high-water or comparable full allocation timeline was measured.
+
+  **Decision:** keep all defaults unchanged. The exact head is still the
+  dominant identified 2B kernel, but its faster existing GEMM alternative has
+  already failed sampled-parity promotion. The large Rust allocation/event
+  counts persist after the head change and scale to 27B, so the next bounded
+  non-MTP experiment should attribute their call sites and lifetimes, then
+  test reuse for one safely owned scratch/output allocation if justified.
+  Prove cross-stream/instance isolation, graph and async lifetime safety, and
+  absence of stale partials before repeated matched direct and serving A/Bs;
+  do not infer a speedup from counts or broaden the head promotion gate. Add
+  per-step activity/copy/stream instrumentation before claiming launch gaps.
+  Artifacts and drivers are on the host under `v022-post-head-profile`,
+  `v022-post-head-profile-27b`, `v022-post-head-unmonitored`, and
+  `v022-post-head-memory[-27b]`; the monitored upstream host-memory numbers
+  from the first profiling driver measured only the Python launcher and must
+  not be used. The later memory driver samples the whole child process tree.
+  The 2B safetensors SHA-256 was
+  `66d1f5e12a97b9c6d937ad7ba7888785f8a3f23728274f0a833f6b8d0de9caa9`;
+  the 27B shard hashes were
+  `3d2f6b629497e42bbe9d39aa91b29be25cfba61a4a3f8115936f5e96a03decf0` and
+  `54e93ae93c2701f8a01e520335af98761e5d00a5db63b5dd023d1af1b95d4d33`.
+  The 2B config/tokenizer hashes match the frozen baseline above; 27B
+  config/tokenizer SHA-256s were
+  `aa3d90898bfaf408f5f4534353c1b9024b96e3e60392018b2ea0e9c482cbc062` and
+  `0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3`.
+  Selected run settings are in the host metadata; upstream extension SHA-256 was
+  `c231080685ca439a93c35bc4ce2f8996ce43ccf21450534f9aa7d743fe2b7def`.
 
   **2B whole-forward CUPTI and head candidate:** a development-only CUPTI DLL
   captured the same eight teacher-forced decode steps in pinned upstream and
@@ -2244,19 +2423,19 @@ CUDA hardware, verify repeated quantized MTP target-graph replay with
 changing positions, accepted/rejected prefixes, and wrap/extent boundaries;
 compare against the non-graphed direct path and retain guarded fallback.
 
-### Deferred / out of scope
+### Deferred work and constraints
 
-- **Tensor-parallel multi-GPU and ROCm** (D2): the validation host is a
-  single RTX 5060 Ti; neither can be validated there and TP has a large
-  blast radius. Revisit only with hardware and approval.
+- **Tensor-parallel multi-GPU and ROCm** (D2): not scheduled. The validation
+  host is a single RTX 5060 Ti; neither can be validated there and TP has a
+  large blast radius. Revisit as separate work with suitable hardware and
+  explicit scheduling approval.
 - New general-purpose dependencies without approval (AGENTS.md).
 - Requantizing EXL3 weights: prohibited without approval.
 - **Tracked for a future plan (deferred 2026-12-11):** video input for
   Qwen3.5-VL (upstream's `qwen3_vl.py` video path; still-image support
   stays) and the Qwen3.5 MoE variants (`Qwen3_5MoeModel`,
-  `Qwen3_5VLMoeModel`, `Qwen3_5MoeMTPModel`). The AGENTS.md scope
-  expansion was recorded on 2026-12-11; each item still needs its own
-  parity fixtures before scheduling.
+  `Qwen3_5VLMoeModel`, `Qwen3_5MoeMTPModel`). Each item still needs
+  its own parity fixtures before scheduling.
 
 ---
 

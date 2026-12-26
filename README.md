@@ -1,6 +1,6 @@
 # exllama.rs
 
-A minimal Rust inference server for [ExLlamaV3 (EXL3)](https://github.com/turboderp-org/exllamav3) quantized models, focused on dense Qwen3.5 text generation and optional still-image input. It serves an OpenAI-compatible HTTP API with streaming SSE support.
+exllama.rs is a native Rust implementation of [ExLlamaV3 inference](https://github.com/turboderp-org/exllamav3), developed toward upstream compatibility without Python, PyTorch, or Triton dependencies. The current release supports dense Qwen3.5 EXL3 checkpoints with optional still-image input and serves an OpenAI-compatible HTTP API with streaming SSE. See the [roadmap](IMPROVEMENT_PLAN.md#project-scope) for what is planned rather than shipped.
 
 The server uses `serde_json` for JSON and `matrixmultiply` for linear algebra (optionally `candle` for GPU). The HTTP server, default tokenizer, regex engine, PRNG, and EXL3 dequantizer remain handwritten. A [Hugging Face tokenizer backend](#tokenizer-backends) is opt-in and needs no Python runtime.
 
@@ -16,7 +16,7 @@ The server uses `serde_json` for JSON and `matrixmultiply` for linear algebra (o
 
 ## Requirements
 
-- Rust 1.88+ (edition 2021; `rust-version` is declared in `Cargo.toml`). No external toolchain or Python runtime needed. Default build uses only pure-Rust crates (no system BLAS/GPU SDK). CI builds and tests on Linux (x86_64 + ARM64), macOS ARM64 and Windows x86_64 on every push/PR.
+- Rust 1.88+ (edition 2021; `rust-version` is declared in `Cargo.toml`). Python, PyTorch, and Triton are not needed to build or run the server. The default CPU build needs no system BLAS or GPU SDK; optional GPU builds have [backend-specific requirements](#compute-backends). CI builds and tests on Linux (x86_64 + ARM64), macOS ARM64 and Windows x86_64 on every push/PR.
 - An EXL3-quantized Qwen3.5 model directory containing:
   - `config.json`
   - `model.safetensors` or sharded `model-*.safetensors` (+ `model.safetensors.index.json`)

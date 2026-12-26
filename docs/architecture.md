@@ -150,6 +150,15 @@ not aliases that run arbitrary models through the Qwen decoder.
 
 ### Porting an upstream text architecture
 
+The Rust inference core implements checkpoint and runtime behavior; the HTTP
+server consumes it through `Decoder`. Use [pinned upstream parity](../IMPROVEMENT_PLAN.md#approval-gate-parity-with-pinned-upstream)
+as the approval gate. Map upstream config, layer, and kernel entry points to
+Rust modules and shared parity fixtures; record any deliberate divergence. Keep
+model-specific changes local to the model module, registration, and fixtures
+unless the port demonstrates a concrete missing shared primitive. Do not copy
+upstream's Python API or require its runtime or kernel generators for builds or
+default tests.
+
 1. Start from its upstream config and module graph. Add a module under
    `src/model/` for the config, raw tensor names, forward, and sequence state.
    Reuse EXL3 decoding and CPU math. Don't alias an architecture unless its
@@ -162,7 +171,8 @@ not aliases that run arbitrary models through the Qwen decoder.
    validate every lane, including shared weights and state compatibility,
    before mutating any lane. The engine retains the singleton fallback.
 3. Test config/layout and multi-choice snapshot restore with synthetic tensors,
-   then compare real-model greedy output or logits against upstream. Verify
+   then check real-model prefill and continuation logits and deterministic
+   output IDs against pinned upstream using predeclared criteria. Verify
    tokenizer compatibility independently. `hf-tokenizer` supports more
    tokenizer pipelines than the default Qwen-style BPE backend, but does not
    guarantee parity for custom tokenizer code or every checkpoint.
