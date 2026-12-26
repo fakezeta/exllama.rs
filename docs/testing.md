@@ -77,6 +77,122 @@ include `/tmp/qwen35/tokenizer.json`, `/tmp/unstable_tok.json`, and
 `/tmp/unstable_prefix.bin` plus `/tmp/unstable_layer0.bin`. API smoke scripts
 against a running server are [documented separately](../tests/README.md).
 
+## Upstream parity fixtures
+
+Use the [compatibility matrix](../IMPROVEMENT_PLAN.md#first-milestone-versioned-compatibility-matrix)
+to select the upstream revision, checkpoint, and exact support row. Keep the
+oracle in a separate development environment. The Rust side reads exported
+fixtures; it must not import or launch Python, PyTorch, or Triton.
+
+1. **Freeze the inputs and criteria.** Record the upstream and Rust revisions,
+   exact architecture ID, checkpoint revision and SHA-256s (config, tokenizer,
+   weight shards and sidecars), tensor names, shapes, dtypes, input IDs or
+   activation tensors, and the settings that affect dispatch. Include device,
+   driver, toolchain/extension version, cache/context, graph and offload flags,
+   and the exact capture and replay commands. Set pass criteria before running
+   the candidate. Keep reference outputs immutable and record their hashes.
+2. **Capture in upstream; replay in Rust.** Export full values for the tested
+   boundary, not just argmax, checksums, or a few tensor slices. Verify captured
+   precision and dispatch and repeat the upstream capture in a fresh process
+   to detect reference variability. Replay the same inputs in a Rust-only
+   fixture; reject misaligned metadata, shapes and nonfinite values. Cargo's
+   default tests use small committed fixtures; run real weights and CUDA
+   checks opt-in, on an otherwise idle device, with `--test-threads=1`.
+3. **Report separately.** Record exact discrete matches, first mismatch,
+   maximum absolute and RMS error, and failures of the declared bounds. Keep
+   upstream parity, Rust-only regressions, and performance measurements
+   separate. A successful component probe does not qualify a decoder, a new
+   backend, or a changed execution mode.
+
+### Reproduce the existing Qwen4 expert fixture
+
+On the oracle host, activate the pinned ExLlamaV3 environment from the matrix
+and use the pinned Qwen4 checkpoint. On the Rust host, use the same checkpoint
+and the resulting JSON. The commands below use POSIX shell syntax; on Windows
+set the same environment variables in the shell before invoking each command.
+Use fresh output paths; these scripts can overwrite existing files.
+
+```sh
+# Oracle environment (CUDA, pinned ExLlamaV3)
+python tests/qwen4_upstream_expert.py "$QWEN4_CHECKPOINT" "$FIXTURES/qwen4-expert.json"
+
+# Rust replay (host F32; no Python or CUDA required for this step)
+EXLLAMA_QWEN4_MODEL="$QWEN4_CHECKPOINT" \
+EXLLAMA_QWEN4_EXPERT_ORACLE="$FIXTURES/qwen4-expert.json" \
+  cargo test --locked --release qwen4_real_expert_matches_upstream -- \
+  --ignored --nocapture --test-threads=1
+
+# Separate upstream-only full-model capture; no integrated Rust replay yet
+EXL3_GRAPHS=0 python tests/qwen4_upstream_oracle.py \
+  "$QWEN4_CHECKPOINT" "$FIXTURES/qwen4-full-logits.json"
+```
+
+The existing expert gate compares one real layer-0 expert `down_proj` against
+upstream FP16 (max absolute error strictly below `0.02`). It is not a router or
+MoE-block test.
+
+### Reproduce the dense Qwen3.5 fixed-history probe
+
+Use the same dense checkpoint on both sides and start with no diagnostic
+profile or kernel overrides. This is the graph-disabled comparison, not
+upstream's default graph behavior. Run each arm serially on an idle CUDA host.
+
+```sh
+EXL3_GRAPHS=0 EXL3_BC_GDN=0 EXL3_BC_ATTN=0 \
+MATCHED_RECURRENT_DTYPE=f16 MATCHED_LOGITS_INDEX=6 \
+  python tests/qwen35_upstream_decode_bench.py \
+  "$QWEN35_CHECKPOINT" "$FIXTURES/qwen35-upstream.json"
+
+EXLLAMA_CUDA_GRAPH=0 EXLLAMA_PACKED_FP16_ACTIVATIONS=1 EXLLAMA_BATCHED_PREFILL=1 \
+MATCHED_RECURRENT_DTYPE=f16 MATCHED_LOGITS_INDEX=6 MATCHED_DECODE_STEPS=64 \
+EXLLAMA_BASELINE_MODEL="$QWEN35_CHECKPOINT" \
+EXLLAMA_BASELINE_OUTPUT="$FIXTURES/qwen35-rust.json" \
+  cargo test --locked --release --features gpu-cuda cuda_matched_decode_benchmark -- \
+  --ignored --nocapture --test-threads=1
+```
+
+Compare the artifacts' `prompt`, probe index, and settings before comparing
+all predicted `ids` and the full `probe_logits` vector at index 6. These
+predictions are teacher-forced, not autoregressive; a single probe vector is a
+diagnostic, not full-logit parity over all 64 steps. The separate
+[eager baseline](#eager-decoder-baseline) is a Rust-only regression control.
+
+### First Qwen4 routed/shared expert gate
+
+**Planned fixture, not implemented or passed.** Gate the layer-0 MoE sublayer,
+from the input to upstream `BlockSparseMLP` through its routed-plus-shared
+output, before the enclosing transformer block's residual mixing. Use the
+matrix's pinned real checkpoint. Inventory and check the tensor layouts for
+router, routed experts, and shared expert/gate before running. Freeze at least
+eight real activation rows from at least two fixed token histories; retain the
+exact sublayer inputs and token positions and use those tensors in both arms
+so preceding attention or residual math cannot affect the comparison. Include
+multiple routing patterns and record the cutoff margin and actual routing
+order. Add small model-free routing and shared-expert tests independently.
+
+For every real row, export upstream router scores before selection, selected
+expert IDs and the weights as applied, each selected expert's projected
+output before mixture weighting, the shared contribution after its gate, and
+the final combined output. Record the dtype at each boundary, and compare the
+Rust values at the same boundaries, with the same output cast. Apply the
+following initial component-screen criteria before examining Rust results:
+
+| Check | Pass rule (per row) |
+| --- | --- |
+| Tensor metadata and routing | Exact shapes and finite values; exact selected expert IDs and count. Align weights by expert ID; require the same order wherever the upstream contract uses it. Ties are not a post-run exception. |
+| Router scores | Every value satisfies `abs(actual - reference) <= 0.005 + 0.01 * abs(reference)`. |
+| Applied routing weights | Every value satisfies `abs(actual - reference) <= 0.001 + 0.01 * abs(reference)`. |
+| Routed expert outputs, gated shared contribution, and combined output | Every value satisfies `abs(actual - reference) <= 0.02 + 0.02 * abs(reference)`, and `RMS(actual - reference) <= 0.002 + 0.02 * RMS(reference)` for each output vector. |
+
+These are initial sublayer acceptance bounds, not a decoder-wide tolerance.
+Report any mismatch before changing the implementation; do not loosen these
+bounds to pass an observed run. Keep the architecture unregistered until the
+separate real-checkpoint prefill, decode, continuation, and tokenizer gates
+pass. The new capture and Rust replay should follow the existing expert
+fixture pattern; do not present the commands above as running this new gate.
+
+## Additional Rust fixtures
+
 ### Hugging Face tokenizer parity
 
 The opt-in test `real_tokenizer_parity` checks fixed token IDs and incremental

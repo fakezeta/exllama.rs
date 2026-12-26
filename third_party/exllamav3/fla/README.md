@@ -21,9 +21,10 @@ only that layout's modules. The server still uses 32-token prefill chunks.
 | 48 | 27B |
 | 64 | 122B-A10B and 397B-A17B geometry only |
 
-The 64-value-head bundle does not enable MoE checkpoints. The decoder still
-accepts only the existing dense architecture; for example, the 35B-A3B's
-32-value-head geometry is packaged too, but its decoder is out of scope.
+Packaging a value-head geometry does not enable MoE checkpoints. For example,
+the Qwen3.5 35B-A3B's 32-value-head geometry is packaged, but its MoE decoder
+is not implemented. See the [compatibility matrix](../../../IMPROVEMENT_PLAN.md#first-milestone-versioned-compatibility-matrix)
+for decoder status.
 
 ## Regenerate
 

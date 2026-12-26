@@ -81,16 +81,75 @@ infrastructure, fix the specific boundary before scaling the porting program.
 
 ### First milestone: versioned compatibility matrix
 
-Inventory the pinned upstream revision by exact architecture ID,
-checkpoint/layout, feature, and backend. Mark rows shipped, staged, deferred,
-or not yet assessed, with fixture and hardware requirements. Start with dense Qwen3.5 regression coverage
-and the Qwen4 MoE eager decoder pilot; add later rows in measured tranches, not
-by enabling unvalidated variants. Each decoder needs model-free Rust tests and
-real-checkpoint load, prefill, decode, and continuation parity before production
-dispatch. Record intentional numerical differences and validate acceleration
-separately. Verify supported build and default-test paths without the three
-excluded tools, and keep benchmarks and backend claims separate from functional
-parity. Later upstream changes enter via reviewed pin updates.
+**Matrix v1.** Upstream oracle: ExLlamaV3
+[`01194eba7a506a160ec9e05c8e172f2361a0b519`][exl3-oracle]. Rust evidence
+baseline: `124018d` and the v0.22.0 CUDA artifacts cited below. This is a
+starter matrix, not an inventory of everything upstream supports. A shipped
+row describes availability; only the evidence column describes parity.
+
+| Exact architecture ID | Checkpoint / path | Status | Evidence and limits |
+| --- | --- | --- | --- |
+| `Qwen3_5ForConditionalGeneration`, `Qwen3_5ForCausalLM` | Dense Qwen3.5, CPU eager | Shipped | `decoder_baseline_contract` exercises synthetic hybrid prefill, decode and continuation. Real-checkpoint upstream CPU parity was not assessed here. The tokenizer has independent fixtures. |
+| `Qwen3_5ForConditionalGeneration`, `Qwen3_5ForCausalLM` | Dense Qwen3.5, packed CUDA eager; 2B MCG and mixed-bitrate 27B | Shipped | Matched direct-decode probes on RTX 5060 Ti: 2B predicted IDs matched on the tested fixed history, logits differed; 27B predicted IDs differed. The real measurements qualify those checkpoints/settings only, not both loader IDs independently or every mode. See the [decode evidence](#upstream-aligned-qwen35-decode-benchmark-driven-port-plan). |
+| `Qwen4MoeForConditionalGeneration` | Qwen4 35B A3B EXL3-v2 16GB, checkpoint revision `6866645ee44b889c9a417d84dd586057f53d7ca3`; upstream CUDA, component-specific Rust replay | Staged; production dispatch disabled | Real shard headers, one expert projection, and a small PLE lookup fixture have passed their component checks; gated residuals have a synthetic oracle. Upstream full logits were captured; there is no integrated Rust decoder to compare against them. See the [pilot artifacts and hashes](#upstream-aligned-architecture-and-import-roadmap). |
+| `Qwen4MoeForConditionalGeneration` | Same checkpoint; batching, graphs, MTP and vision decoder integration | Deferred | Outside the first eager slice. Qwen-family vision tower support alone does not qualify this decoder. |
+
+**Source map v1** (paths in the upstream column are relative to the oracle
+revision; kernel imports retain their own [source pins](third_party/exllamav3/README.md)).
+
+| Component | Pinned upstream | Rust entry point and fixtures |
+| --- | --- | --- |
+| Dense Qwen3.5 model and layer assembly | `exllamav3/architecture/qwen3_5.py`: `Qwen3_5BaseModel` | [`Qwen35`](src/model/qwen35.rs), [`GpuRunner`](src/gpu.rs), and [`model::load_with_kv`](src/model/mod.rs); `decoder_baseline_contract`, `cuda_real_eager_decoder_baseline`, and `cuda_matched_decode_benchmark` with [`qwen35_upstream_decode_bench.py`](tests/qwen35_upstream_decode_bench.py). |
+| Qwen4 MoE model and layer assembly | `exllamav3/architecture/qwen4_exp.py`: `Qwen4ExpModel`, `build_qwen4_block` | [`qwen4_fixture.rs`](src/model/qwen4_fixture.rs) is metadata-only. Full-logit oracle: [`qwen4_upstream_oracle.py`](tests/qwen4_upstream_oracle.py). No Rust full-model replay yet. |
+| Qwen4 routed and shared experts | `build_qwen4_block` → upstream `BlockSparseMLP` and its shared expert path | Reuse [`exl3.rs`](src/exl3.rs) checkpoint/packed primitives. Current `qwen4_real_expert_matches_upstream` checks one `down_proj` against [`qwen4_upstream_expert.py`](tests/qwen4_upstream_expert.py); routing and combined output replay are not implemented. |
+| Qwen4 PLE and residual mixing | `Qwen4ExpModel` → upstream `PLELayer` and `GatedResidual` | Staged [`qwen4_ngram.rs`](src/model/qwen4_ngram.rs), [`exl3.rs`](src/exl3.rs) `NgramTable`, and [`qwen4_hyper.rs`](src/model/qwen4_hyper.rs); small references in [`tests/golden/`](tests/golden/) and `qwen4_real_ngram_lookup_matches_upstream`. No full PLE/residual integration. |
+| Qwen4 attention and recurrence | `build_qwen4_block` → `Attention` with `QSAIndexer` or `GatedDeltaNet` | Qwen3.5 has lower-level attention/GDN operations; no Qwen4 QSA, index cache, or integrated recurrence replay. Do not treat Qwen3.5 state layout as a Qwen4 fixture. |
+
+Use the [upstream capture and replay procedure](docs/testing.md#upstream-parity-fixtures)
+for new rows. Each decoder needs model-free Rust tests and real-checkpoint
+load, prefill, decode, and continuation parity before production dispatch.
+Add later upstream architectures in measured tranches and record unsupported
+combinations without implying parity. Verify product workflows without the
+three excluded tools; bring later upstream changes in via reviewed pin updates.
+
+[exl3-oracle]: https://github.com/turboderp-org/exllamav3/tree/01194eba7a506a160ec9e05c8e172f2361a0b519
+
+### Architecture assessment against the new scope
+
+Assessment baseline: Rust `124018d`, upstream oracle
+`01194eba7a506a160ec9e05c8e172f2361a0b519`. The server already accepts a
+model-owned `Decoder` and opaque sequence snapshots. Keep that boundary: a
+second eager decoder should not need HTTP or scheduler changes. Reuse the Rust
+safetensors/EXL3 loader and native projection operations. The inference core is
+currently an internal binary module, not a standalone public library, and some
+model/GPU helpers still call sampling code owned by `engine.rs`.
+
+The main porting gap is below `Decoder`. Pinned upstream Qwen3.5 and Qwen4
+compose shared layer modules and attach state by layer capability. Rust's
+`GpuWeights` is constructed from `Qwen35Config`, and its runner owns Qwen3.5
+forward traversal, state, and several specialized execution paths. **Reuse
+operations, not the Qwen3.5 runner.** Map Qwen4's upstream block boundaries and
+cache/state ownership explicitly; share a Rust module only when both ports
+actually need the same semantics. Do not copy upstream's dynamic Python
+machinery or restructure the whole GPU runner before the pilot proves a seam.
+
+The first maintainability deliverable is the upstream-to-Rust map and
+repeatable fixture replay for dense Qwen3.5 and the Qwen4 pilot. Existing
+provenance and drift results are spread across this plan, kernel notes, and
+host artifacts. Start the pilot executable path with the exact Qwen4 MoE
+config and one routed/shared expert block; extend the existing single-expert
+fixture to check router scores, selected IDs/weights, and the final block
+output. Then integrate QSA, gated residuals, GDN and PLE according to the
+pinned layer graph. Keep production dispatch disabled until real-checkpoint
+prefill and continuation, reset and snapshot, and tokenizer gates pass. Keep
+batching, graphs, MTP, and vision out of the first eager slice.
+
+Locked offline default and `gpu` tests passed locally (213 and 280 tests
+passed, 19 ignored in each). These are not real-CUDA or upstream parity
+results. Cargo and archive packaging are structurally native; a clean
+no-Python/PyTorch/Triton CUDA build and launch still need verification. The
+shipped FLA PTX does not call Triton at runtime, but its documented regeneration
+uses Triton; inventory it as kernel maintenance debt, not a runtime dependency.
 
 ## Current state
 
@@ -120,7 +179,7 @@ parity. Later upstream changes enter via reviewed pin updates.
 
 | Workstream | Next step | What would justify moving forward |
 | --- | --- | --- |
-| [Upstream compatibility](#project-scope) | Inventory pinned upstream, map upstream modules to Rust, and audit Python/PyTorch/Triton use. | A versioned compatibility matrix, repeatable upstream parity checks, and a demonstrated port/update workflow without unrelated runtime changes. |
+| [Upstream compatibility](#first-milestone-versioned-compatibility-matrix) | Use matrix v1 to capture and replay the first Qwen4 routed/shared expert block; audit Python/PyTorch/Triton use in parallel. | Repeatable upstream parity checks and a demonstrated port/update workflow without unrelated runtime changes. |
 | [Qwen3.5 decode and VRAM](#upstream-aligned-qwen35-decode-benchmark-driven-port-plan) | **Main performance priority.** Measure projections, launch gaps, and allocations against pinned upstream with matched boundaries. Keep non-MTP work independent. | Reproducible decode gain with output checks and GPU/host memory accounting; no promotion based on a hot-weight microbenchmark alone. |
 | [Qwen4 decoder pilot](#upstream-aligned-architecture-and-import-roadmap) | In parallel, integrate and validate the missing decoder components against pinned upstream. | Real-weight operation and end-to-end parity, including continuation, before production dispatch. |
 | [Packed MTP verification](#mtp-scan-prototype--on-hold) | **Prototype on hold:** the test-only recurrent scan failed its predeclared real-input state gate. Avoid further near-tie investigation without a concrete hypothesis. | Prefix/state correctness first; matched performance and broader packed/eager parity before changing defaults. |

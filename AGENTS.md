@@ -17,6 +17,28 @@ priorities or measured results change. Commit only when explicitly authorized.
   update, or experimental path for production. Specify fixtures and parity
   criteria up front; the prior Rust path is a regression control, not the
   compatibility oracle. Reject unsupported combinations clearly.
+- **Upstream-first porting and architecture.** Before designing an inference
+  change, inspect the pinned [ExLlamaV3](https://github.com/turboderp-org/exllamav3)
+  implementation and its call sites. Where upstream has an equivalent, its
+  code and architectural choices take precedence over a new local design.
+  Reuse upstream code directly where licensing and native integration permit;
+  otherwise port it faithfully to Rust or native GPU code. Preserve its
+  algorithms, component boundaries, data layouts, and state ownership where
+  applicable. Prefer equivalent Candle operations when porting PyTorch tensor
+  operations. Choose a different design only for a concrete constraint, such
+  as licensing, native dependencies, platform support, safety, or a measured
+  correctness or performance need. Document the reason, the smallest necessary
+  divergence, and how parity is checked. Preserve attribution when vendoring
+  and keep upstream-to-Rust source and fixture mappings current. A new decoder
+  should normally require a model module, registration, and fixtures, not HTTP
+  or scheduler changes.
+- Do not depend on Python, PyTorch, or Triton to build, test by default,
+  package the inference binaries, or run the engine or server. Production
+  kernels run as native code; do not introduce a mandatory Python/Torch/Triton
+  codegen or kernel-regeneration step. Existing offline-generated artifacts
+  may remain while their native replacement or regeneration path is evaluated.
+  Optional external upstream oracles and developer tools are not product
+  dependencies.
 - Keep HTTP, the default tokenizer/regex, PRNG, and dequantization std-only
   apart from JSON parsing through `serde_json`. The required crates are
   `serde_json`, `matrixmultiply`, `image` and `base64` (vision preprocessing);
@@ -26,22 +48,6 @@ priorities or measured results change. Commit only when explicitly authorized.
   approved on 2026-12-11 for the Priority 4 G2 constrained-decoding work;
   add it during implementation with `default-features = false` behind the
   project's own constraint trait.
-- Treat [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3)
-  as the reference for inference behavior, algorithms, and GPU kernels. Reuse
-  upstream code where licensing and integration permit; otherwise port the same
-  approach to Rust or native GPU code. Keep upstream-to-Rust module and
-  fixture mappings current. Prefer upstream component boundaries and shared
-  primitives where proven; adding a decoder should normally require a model
-  module, registration, and fixtures, not HTTP or scheduler changes. When
-  porting PyTorch tensor operations, prefer equivalent Candle operations where
-  applicable. Preserve
-  attribution when vendoring and document intentional divergences. Do not
-  depend on Python, PyTorch, or Triton to build, test by default, package the
-  inference binaries, or run the engine or server. Production kernels run as
-  native code; do not introduce a mandatory Python/Torch/Triton codegen or
-  kernel-regeneration step. Existing offline-generated artifacts may remain
-  while their native replacement or regeneration path is evaluated. Optional
-  external upstream oracles and developer tools are not product dependencies.
 - Keep EXL3 weights in their original format; do not requantize them without
   approval. CPU is the default build; GPU features opt in to device forwards.
 - New default tests must work in a fresh clone without downloaded models.
