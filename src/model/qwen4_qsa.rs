@@ -1,6 +1,12 @@
-//! Test-only QSA selection over already prepared FP16 values widened to f32.
+//! QSA block scoring and selection over already prepared FP16 values
+//! widened to f32.
 
-fn scores(q: &[f32], pooled: &[f32], heads: usize, dim: usize) -> Result<Vec<f32>, &'static str> {
+pub(crate) fn scores(
+    q: &[f32],
+    pooled: &[f32],
+    heads: usize,
+    dim: usize,
+) -> Result<Vec<f32>, &'static str> {
     if heads == 0
         || dim == 0
         || heads.checked_mul(dim) != Some(q.len())
@@ -36,7 +42,7 @@ fn scores(q: &[f32], pooled: &[f32], heads: usize, dim: usize) -> Result<Vec<f32
 }
 
 // Reference select_indices_ref for one logical row; no paged cache or padded inputs.
-fn select(
+pub(crate) fn select(
     scores: &[f32],
     position: usize,
     total_len: usize,

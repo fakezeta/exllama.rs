@@ -899,7 +899,7 @@ fn dtype_size(dtype: &str) -> Option<usize> {
 /// Staged streaming reader for an ExLlamaV3 quantized n-gram table. Qwen4
 /// dispatch is deliberately disabled until the complete decoder is validated.
 #[allow(dead_code)]
-struct NgramTable {
+pub(crate) struct NgramTable {
     file: SafeFile,
     shards: Vec<(usize, RawTensor)>,
     head_offsets: Vec<i64>,
@@ -912,7 +912,7 @@ struct NgramTable {
 
 #[allow(dead_code)]
 impl NgramTable {
-    fn open(path: &Path, prefix: &str) -> Result<Self, String> {
+    pub(crate) fn open(path: &Path, prefix: &str) -> Result<Self, String> {
         Self::from_file(read_safetensors(path)?, prefix)
     }
 
@@ -1027,7 +1027,7 @@ impl NgramTable {
     }
 
     /// Resolve a sequence of token IDs to concatenated PLE embeddings.
-    fn lookup(
+    pub(crate) fn lookup(
         &self,
         ids: &[i64],
         eos: i64,

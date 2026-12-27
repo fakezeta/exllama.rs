@@ -20,7 +20,7 @@
 //! so the first routed/shared expert gate can be checked against pinned
 //! upstream before any decoder integration.
 
-use crate::exl3::{diagnostic_f32_to_half as f32_to_half, half_to_f32};
+use crate::exl3::{f32_to_half, half_to_f32};
 use crate::tensor::Matrix;
 
 /// Round an f32 to the nearest fp16 and back, approximating upstream's fp16
@@ -71,6 +71,7 @@ pub(crate) fn route(logits: &[f32], k: usize) -> Result<(Vec<usize>, Vec<f32>), 
 }
 
 /// Apply a row-major `out x in` weight matrix to one input row.
+#[allow(dead_code)] // Fixture-only helper; production uses QuantLinear paths.
 pub(crate) fn apply(w: &Matrix, x: &[f32]) -> Vec<f32> {
     assert_eq!(x.len(), w.cols, "linear input width mismatch");
     w.data
@@ -90,6 +91,7 @@ pub(crate) fn gated_activation(gate: &[f32], up: &[f32]) -> Vec<f32> {
 }
 
 /// One gated expert: `down(silu(gate(x)) * up(x))`, output in fp32.
+#[allow(dead_code)] // Fixture-only helper; production uses QuantLinear paths.
 pub(crate) fn expert_forward(gate: &Matrix, up: &Matrix, down: &Matrix, x: &[f32]) -> Vec<f32> {
     let g = apply(gate, x);
     let u = apply(up, x);
@@ -99,6 +101,7 @@ pub(crate) fn expert_forward(gate: &Matrix, up: &Matrix, down: &Matrix, x: &[f32
 
 /// Gated shared-expert contribution: `sigmoid(shared_gate(x)) *
 /// shared_expert(x)`, where `shared_gate` is a single-row weight.
+#[allow(dead_code)] // Fixture-only helper; production uses QuantLinear paths.
 pub(crate) fn shared_contribution(
     gate_w: &Matrix,
     gate: &Matrix,

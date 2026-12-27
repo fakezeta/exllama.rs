@@ -1,19 +1,14 @@
 //! Architecture dispatch and the serving contract for text decoders.
 
 pub(crate) mod qwen35;
+pub(crate) mod qwen4;
 #[cfg(test)]
 mod qwen4_fixture;
-#[cfg(test)]
-mod qwen4_gdn;
-#[cfg(test)]
-pub(crate) mod qwen4_moe;
-#[cfg(test)]
-mod qwen4_qsa;
-// Staged primitives; Qwen4 dispatch stays disabled until the decoder is complete.
-#[allow(dead_code)]
+pub(crate) mod qwen4_gdn;
 mod qwen4_hyper;
-#[allow(dead_code)]
+pub(crate) mod qwen4_moe;
 pub(crate) mod qwen4_ngram;
+pub(crate) mod qwen4_qsa;
 
 use std::any::Any;
 use std::path::Path;
@@ -364,6 +359,27 @@ pub(crate) fn load_with_kv(
             rope_scale,
             recurrent_fp16,
         ),
+        "Qwen4MoeForConditionalGeneration" => {
+            if kv_pages.is_some() || kv_cache_quant != crate::kv_cache_quant::Mode::Fp16 {
+                return Err("Qwen4 MoE CPU decoder does not support paged or quantized KV".into());
+            }
+            if fingerprint_for_ssd {
+                return Err("Qwen4 MoE CPU decoder does not support KV SSD offload".into());
+            }
+            if rope_scale.is_some() {
+                return Err("Qwen4 MoE CPU decoder does not support --rope-scale".into());
+            }
+            qwen4::Qwen4::load(
+                dir,
+                &cfg,
+                arch,
+                context_size,
+                threads,
+                weight_mode,
+                draft_tokens,
+                vision,
+            )
+        }
         _ => Err(format!("unsupported model architecture `{arch}`")),
     }
 }

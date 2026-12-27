@@ -3410,17 +3410,14 @@ mod tests {
             load(path).err().unwrap(),
             "unsupported model architecture `Qwen3_5MoeForCausalLM`"
         );
-        // A selected pilot must still fail closed until its decoder exists;
-        // never route it through the superficially similar Qwen3.5 loader.
+        // Qwen4 dispatches to its own CPU decoder, never the Qwen3.5
+        // loader; a config without text_config fails closed there.
         fs::write(
             &config_path,
             r#"{"architectures":["Qwen4MoeForConditionalGeneration"]}"#,
         )
         .unwrap();
-        assert_eq!(
-            load(path).err().unwrap(),
-            "unsupported model architecture `Qwen4MoeForConditionalGeneration`"
-        );
+        assert_eq!(load(path).err().unwrap(), "missing text_config");
         for malformed in [r#"{}"#, r#"{"architectures":["A","B"]}"#] {
             fs::write(&config_path, malformed).unwrap();
             assert!(load(path)

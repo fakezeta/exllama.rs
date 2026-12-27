@@ -2,13 +2,14 @@
 //! See tests/golden/qwen4_gdn_README.md for the pinned source mapping.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RecurrentDtype {
+#[allow(dead_code)] // F32 variant exercised by the diagnostic fixtures.
+pub(crate) enum RecurrentDtype {
     F32,
     F16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Geometry {
+pub(crate) struct Geometry {
     slots: usize,
     key_heads: usize,
     value_heads: usize,
@@ -21,7 +22,7 @@ struct Geometry {
 }
 
 impl Geometry {
-    fn new(
+    pub(crate) fn new(
         slots: usize,
         key_heads: usize,
         value_heads: usize,
@@ -73,6 +74,7 @@ impl Geometry {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // Used by the diagnostic fixtures.
 struct Snapshot {
     geometry: Geometry,
     dtype: RecurrentDtype,
@@ -80,18 +82,19 @@ struct Snapshot {
     recurrent: Vec<f32>,
 }
 
-struct State {
-    geometry: Geometry,
-    dtype: RecurrentDtype,
-    conv_bf16: Vec<u16>,
-    recurrent: Vec<f32>,
+#[derive(Clone)]
+pub(crate) struct State {
+    pub(crate) geometry: Geometry,
+    pub(crate) dtype: RecurrentDtype,
+    pub(crate) conv_bf16: Vec<u16>,
+    pub(crate) recurrent: Vec<f32>,
 }
 
-fn bf16_to_f32(value: u16) -> f32 {
+pub(crate) fn bf16_to_f32(value: u16) -> f32 {
     f32::from_bits(u32::from(value) << 16)
 }
 
-fn f32_to_bf16(value: f32) -> u16 {
+pub(crate) fn f32_to_bf16(value: f32) -> u16 {
     let bits = value.to_bits();
     if value.is_nan() {
         return ((bits >> 16) as u16) | 0x0040;
@@ -109,8 +112,9 @@ fn zeroed<T: Default + Clone>(len: usize) -> Result<Vec<T>, String> {
     Ok(result)
 }
 
+#[allow(dead_code)] // Snapshot/restore/reset/conv_step serve the diagnostic fixtures.
 impl State {
-    fn new(geometry: Geometry, dtype: RecurrentDtype) -> Result<Self, String> {
+    pub(crate) fn new(geometry: Geometry, dtype: RecurrentDtype) -> Result<Self, String> {
         Ok(Self {
             geometry,
             dtype,
@@ -134,6 +138,7 @@ impl State {
             recurrent: self.recurrent[row..row + self.geometry.state_len].to_vec(),
         })
     }
+    #[cfg(test)]
     fn restore(&mut self, slot: usize, parity: usize, snapshot: &Snapshot) -> Result<(), String> {
         let row = self.row(slot, parity)?;
         if snapshot.geometry != self.geometry
@@ -201,7 +206,7 @@ impl State {
 
     // Inputs are post-convolution, gates are already formed; output is uncast f32.
     #[allow(clippy::too_many_arguments)] // Mirrors the independent upstream tensor inputs.
-    fn step(
+    pub(crate) fn step(
         &mut self,
         slot: usize,
         parity: usize,
@@ -250,7 +255,7 @@ impl State {
         // that state-store conversion.
         if self.dtype == RecurrentDtype::F16 {
             for value in &mut self.recurrent[row..row + geo.state_len] {
-                *value = crate::exl3::half_to_f32(crate::exl3::diagnostic_f32_to_half(*value));
+                *value = crate::exl3::half_to_f32(crate::exl3::f32_to_half(*value));
             }
         }
         Ok(output)
