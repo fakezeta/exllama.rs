@@ -103,7 +103,7 @@ revision; kernel imports retain their own [source pins](third_party/exllamav3/RE
 | Qwen4 MoE model and layer assembly | `exllamav3/architecture/qwen4_exp.py`: `Qwen4ExpModel`, `build_qwen4_block` | [`qwen4_fixture.rs`](src/model/qwen4_fixture.rs) is metadata-only. Full-logit oracle: [`qwen4_upstream_oracle.py`](tests/qwen4_upstream_oracle.py). No Rust full-model replay yet. |
 | Qwen4 routed and shared experts | `build_qwen4_block` → upstream `BlockSparseMLP` and its shared expert path | Reuse [`exl3.rs`](src/exl3.rs) checkpoint/packed primitives. Test-only routing and separate-component diagnostic replay exist; the actual fused per-slot intermediate capture and integrated decoder remain unimplemented. See the [diagnostic results](#architecture-assessment-against-the-new-scope). |
 | Qwen4 PLE and residual mixing | `Qwen4ExpModel` → upstream `PLELayer` and `GatedResidual` | Staged [`qwen4_ngram.rs`](src/model/qwen4_ngram.rs), [`exl3.rs`](src/exl3.rs) `NgramTable`, and [`qwen4_hyper.rs`](src/model/qwen4_hyper.rs); small references in [`tests/golden/`](tests/golden/) and `qwen4_real_ngram_lookup_matches_upstream`. No full PLE/residual integration. |
-| Qwen4 attention and recurrence | `build_qwen4_block` → `Attention` with `QSAIndexer` or `GatedDeltaNet` | [`qwen4_gdn.rs`](src/model/qwen4_gdn.rs) stages test-only state, scalar convolution and recurrence; synthetic CUDA fixtures are replayed. No Qwen4 QSA, index cache or integrated GDN mixer. Do not treat Qwen3.5 state layout as a Qwen4 fixture. |
+| Qwen4 attention and recurrence | `build_qwen4_block` → `Attention` with `QSAIndexer` or `GatedDeltaNet` | [`qwen4_gdn.rs`](src/model/qwen4_gdn.rs) stages test-only state, convolution and recurrence; [`qwen4_qsa.rs`](src/model/qwen4_qsa.rs) stages synthetic CPU scoring and selection. No QSA index cache, integrated attention or production GDN mixer. |
 
 Use the [upstream capture and replay procedure](docs/testing.md#upstream-parity-fixtures)
 for new rows. Each decoder needs model-free Rust tests and real-checkpoint
@@ -342,13 +342,42 @@ the frozen projection; validate all rows/backends before considering any
 promotion. The source-ordered test-only K=5, two-slice replay subsequently
 failed its exact diagnostic target: maximum FP32 error 0.000005722, RMS
 0.000000517, 4/8,192 BF16 mismatches and 7,572/8,192 FP32-bit mismatches.
-The affine-only control had 5 BF16 mismatches. Neither approximation was
-promoted, and the original mixer still has 758 mismatches. See the
+The affine-only control had 5 BF16 mismatches. A separate pinned upstream
+FP32 `had_r_128` probe exposed the reason the source-ordered replay was not
+exact: its shortened scale literal was one FP32 ULP above upstream's actual
+`0x3db504f3`. With that test-only constant corrected, all 2,048 input
+Hadamard values matched the separate upstream kernel bitwise and all 8,192
+standalone QKV FP32 outputs matched the profiled upstream vector bitwise for
+this row. Substituting that QKV replay into the first-row mixer passed its
+predeclared checks: zero convolution-state bit mismatches, recurrent maximum
+absolute error 0.000122070, output maximum absolute error 0.000517130. The
+separate Hadamard capture is not fused GEMV shared-memory instrumentation;
+the other nine rows, state continuation and complete decoder are not yet
+validated. The production CPU projection remains unchanged and still fails
+with 758 mismatches. A separately predeclared test-only candidate replay from
+each of the ten captured pre-states passed every row: zero BF16 convolution
+bit mismatches, zero recurrent/output bound violations, worst recurrent
+absolute error 0.000122070 and worst output absolute error 0.000517130. This
+is not by itself Rust carried-state continuation or prefill parity. A
+separately predeclared carried-state test then ran both five-token histories,
+feeding captured mixer inputs while carrying Rust state. All ten steps passed
+the same bounds and exact BF16 conv-state criterion; snapshot/restore after
+the first step reproduced all eight branch outputs and each corresponding
+convolution and recurrent Rust snapshot bitwise. This is fixed-input layer continuation, not a full-model continuation
+or prefill test. See the
 [probe notes](tests/golden/qwen4_gdn_fp32_projection_probe.md). Probe script
 SHA-256 `f3fcaccf48c3f9f7fcee067278791db9fb7c243bd92c2466ef9fa29fcc5d1ae6`;
 its two JSON artifacts are in the host diagnostic directory above. The
 first-row Rust diagnostic and unmodified threshold still fail; no defaults or
 production dispatch changed.
+
+**Staged Qwen4 QSA selection:** test-only scoring and logical token selection
+replay two model-free CPU fixtures from the pinned upstream reference methods,
+including a mixed-head ReLU case. The tests cover only already-prepared FP16
+queries and pooled keys, ratio 4, padding and logical selection; they reject
+ambiguous ties. Projection, pooling, RoPE, cache lifecycle, optimized CUDA
+selection and integrated attention remain unvalidated. See
+[`tests/golden/qwen4_qsa_README.md`](tests/golden/qwen4_qsa_README.md).
 
 ## Current state
 

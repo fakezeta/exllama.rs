@@ -7,6 +7,8 @@ mod qwen4_fixture;
 mod qwen4_gdn;
 #[cfg(test)]
 pub(crate) mod qwen4_moe;
+#[cfg(test)]
+mod qwen4_qsa;
 // Staged primitives; Qwen4 dispatch stays disabled until the decoder is complete.
 #[allow(dead_code)]
 mod qwen4_hyper;

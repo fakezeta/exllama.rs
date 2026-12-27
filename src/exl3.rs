@@ -1985,6 +1985,21 @@ impl QuantLinear {
         Ok(output)
     }
 
+    /// First FP32 transform used by the fixture-specific GEMV replay.
+    #[cfg(test)]
+    pub(crate) fn diagnostic_fp32_input_hadamard(&self, input: &[f32]) -> Result<Vec<f32>, String> {
+        if input.len() != self.k {
+            return Err("FP32 input Hadamard diagnostic shape mismatch".into());
+        }
+        let mut rotated: Vec<f32> = input.iter().zip(&self.suh).map(|(&x, &s)| x * s).collect();
+        // Match upstream's exact 0.088388347648f (0x3db504f3). A rounded
+        // decimal spelling of 0.08838835 is one FP32 ULP larger.
+        for chunk in 0..self.k / 128 {
+            hadamard128(&mut rotated, chunk * 128, 1, f32::from_bits(0x3db5_04f3));
+        }
+        Ok(rotated)
+    }
+
     /// Replay the profiled single-row K=5 mul1 FP32 GEMV with two K slices.
     /// This is a fixture-specific diagnostic, never used by inference.
     #[cfg(test)]
@@ -2004,13 +2019,7 @@ impl QuantLinear {
             .trellis
             .as_ref()
             .ok_or("diagnostic needs packed trellis")?;
-        let mut rotated = vec![0.0f32; self.k];
-        for (i, dst) in rotated.iter_mut().enumerate() {
-            *dst = input[i] * self.suh[i];
-        }
-        for chunk in 0..16 {
-            hadamard128(&mut rotated, chunk * 128, 1, 0.088_388_35);
-        }
+        let rotated = self.diagnostic_fp32_input_hadamard(input)?;
         let mut affine = [0.0f32; 2];
         for (slice, aff) in affine.iter_mut().enumerate() {
             let mut warp_sums = [0.0f32; 4];
@@ -2075,7 +2084,7 @@ impl QuantLinear {
             .map(|(&a, &b)| (0.0 + a) + b)
             .collect();
         for chunk in 0..64 {
-            hadamard128(&mut output, chunk * 128, 1, 0.088_388_35);
+            hadamard128(&mut output, chunk * 128, 1, f32::from_bits(0x3db5_04f3));
         }
         for (value, sign) in output.iter_mut().zip(&self.svh) {
             *value *= sign;
@@ -3384,6 +3393,15 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fp32_gemv_hadamard_scale_matches_upstream_bits() {
+        let upstream = 0.088_388_347_648_f64 as f32;
+        assert_eq!(upstream.to_bits(), 0x3db5_04f3);
+        assert_eq!(f32::from_bits(0x3db5_04f3), upstream);
+        // The tempting shorter decimal rounds one ULP higher.
+        assert_eq!(0.088_388_35_f32.to_bits(), 0x3db5_04f4);
     }
 
     #[test]
