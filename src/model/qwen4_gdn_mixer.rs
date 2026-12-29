@@ -166,6 +166,10 @@ fn diagnostic(root: &Path, fixture: &Path) -> Result<(), String> {
         "EXLLAMA_QWEN4_GDN_FP32_QKV",
         std::env::var_os("EXLLAMA_QWEN4_GDN_FP32_QKV"),
     )?;
+    let scan128 = enabled_option(
+        "EXLLAMA_QWEN4_GDN_SCAN128",
+        std::env::var_os("EXLLAMA_QWEN4_GDN_SCAN128"),
+    )?;
     if carried && !fp32_qkv {
         return Err("carried replay requires EXLLAMA_QWEN4_GDN_FP32_QKV=1".into());
     }
@@ -418,7 +422,7 @@ fn diagnostic(root: &Path, fixture: &Path) -> Result<(), String> {
                         .iter()
                         .map(|v| v.as_f64().map(|v| v as f32).ok_or("invalid Hadamard value"))
                         .collect::<Result<_, _>>()?;
-                    let actual = qkv.diagnostic_fp32_input_hadamard(&x)?;
+                    let actual = qkv.fp32_input_hadamard(&x)?;
                     if actual.len() != reference.len() || actual.is_empty() {
                         return Err("Hadamard output shape mismatch".into());
                     }
@@ -488,7 +492,7 @@ fn diagnostic(root: &Path, fixture: &Path) -> Result<(), String> {
                         );
                     }
                     if std::env::var_os("EXLLAMA_QWEN4_GDN_FP32_PROBE").is_some() {
-                        let replay = qkv.diagnostic_fp32_gemv_k5_split2(&x)?;
+                        let replay = qkv.fp32_gemv_k5_split2(&x)?;
                         finite(&replay)?;
                         let mut max_abs = 0.0f32;
                         let mut squared = 0.0f64;
@@ -525,7 +529,7 @@ fn diagnostic(root: &Path, fixture: &Path) -> Result<(), String> {
                 eprintln!(
                     "using test-only K=5 two-slice FP32 QKV replay; no production dispatch changed"
                 );
-                qkv.diagnostic_fp32_gemv_k5_split2(&x)?
+                qkv.fp32_gemv_k5_split2(&x)?
             } else {
                 qkv_values
             };
@@ -566,15 +570,9 @@ fn diagnostic(root: &Path, fixture: &Path) -> Result<(), String> {
                 history[3] = f32_to_bf16(qkv_values[channel]);
             }
             let cv: Vec<_> = conv_out.into_iter().map(bf16_to_f32).collect();
-            let core = state.step(
-                slot,
-                parity,
-                &cv[..2048],
-                &cv[2048..4096],
-                &cv[4096..],
-                &g,
-                &beta,
-            )?;
+            let step = if scan128 { State::step_scan128_unstored } else { State::step_unstored };
+            let core = step(state, slot, parity, &cv[..2048], &cv[2048..4096], &cv[4096..], &g, &beta)?;
+            state.finish_pass(slot, parity)?;
             let core: Vec<_> = core.into_iter().map(bf_trunc).collect();
             let mut gated = vec![0.0; 4096];
             for h in 0..32 {
@@ -706,6 +704,7 @@ fn mixer_enabled_options_reject_invalid_values() {
         "EXLLAMA_QWEN4_GDN_ALL_ROWS",
         "EXLLAMA_QWEN4_GDN_CARRIED",
         "EXLLAMA_QWEN4_GDN_FP32_QKV",
+        "EXLLAMA_QWEN4_GDN_SCAN128",
     ] {
         assert!(!enabled_option(name, None).unwrap());
         assert!(enabled_option(name, Some("1".into())).unwrap());

@@ -91,7 +91,7 @@ row describes availability; only the evidence column describes parity.
 | --- | --- | --- | --- |
 | `Qwen3_5ForConditionalGeneration`, `Qwen3_5ForCausalLM` | Dense Qwen3.5, CPU eager | Shipped | `decoder_baseline_contract` exercises synthetic hybrid prefill, decode and continuation. Real-checkpoint upstream CPU parity was not assessed here. The tokenizer has independent fixtures. |
 | `Qwen3_5ForConditionalGeneration`, `Qwen3_5ForCausalLM` | Dense Qwen3.5, packed CUDA eager; 2B MCG and mixed-bitrate 27B | Shipped | Matched direct-decode probes on RTX 5060 Ti: 2B predicted IDs matched on the tested fixed history, logits differed; 27B predicted IDs differed. The real measurements qualify those checkpoints/settings only, not both loader IDs independently or every mode. See the [decode evidence](#upstream-aligned-qwen35-decode-benchmark-driven-port-plan). |
-| `Qwen4MoeForConditionalGeneration` | Qwen4 35B A3B EXL3-v2 16GB, checkpoint revision `6866645ee44b889c9a417d84dd586057f53d7ca3`; upstream CUDA, component-specific Rust replay | CPU eager decoder landed (`src/model/qwen4.rs`); parity gates open | Single-sequence CPU forward over hyper-connection streams, GDN, QSA (dense below threshold, block-selected above), routed + shared MoE, PLE, and the final mixer, with snapshot/restore. GPU, vision, MTP, paged/quantized KV rejected. Synthetic end-to-end forward test passes; real-checkpoint prefill/decode/continuation parity against pinned upstream is still unverified, so this is not a production-readiness claim. See the [pilot artifacts and hashes](#upstream-aligned-architecture-and-import-roadmap). |
+| `Qwen4MoeForConditionalGeneration` | Qwen4 35B A3B EXL3-v2 16GB, checkpoint revision `6866645ee44b889c9a417d84dd586057f53d7ca3`; upstream CUDA, Rust packed CPU | Experimental decoder, production dispatch disabled; CPU ceiling recorded | Real-checkpoint teacher-forced replay matches 5/5 argmaxes but still fails the declared logit bound: **277 violations (35 / 61 / 5 / 121 / 55)** with the promoted default (FP32 GEMV qkv+z + scalar decode mix). Every remaining precision-staging suspect was measured and rejected; see the diagnostic below. Synthetic forward is not a parity gate. |
 | `Qwen4MoeForConditionalGeneration` | Same checkpoint; batching, graphs, MTP and vision decoder integration | Deferred | Outside the first eager slice. Qwen-family vision tower support alone does not qualify this decoder. |
 
 **Source map v1** (paths in the upstream column are relative to the oracle
@@ -100,10 +100,521 @@ revision; kernel imports retain their own [source pins](third_party/exllamav3/RE
 | Component | Pinned upstream | Rust entry point and fixtures |
 | --- | --- | --- |
 | Dense Qwen3.5 model and layer assembly | `exllamav3/architecture/qwen3_5.py`: `Qwen3_5BaseModel` | [`Qwen35`](src/model/qwen35.rs), [`GpuRunner`](src/gpu.rs), and [`model::load_with_kv`](src/model/mod.rs); `decoder_baseline_contract`, `cuda_real_eager_decoder_baseline`, and `cuda_matched_decode_benchmark` with [`qwen35_upstream_decode_bench.py`](tests/qwen35_upstream_decode_bench.py). |
-| Qwen4 MoE model and layer assembly | `exllamav3/architecture/qwen4_exp.py`: `Qwen4ExpModel`, `build_qwen4_block` | [`qwen4.rs`](src/model/qwen4.rs) implements the CPU eager assembly (streams, PLE, attention, MoE, final mixer) with a synthetic forward test. Full-logit oracle: [`qwen4_upstream_oracle.py`](tests/qwen4_upstream_oracle.py). Real-checkpoint replay against it is still open. |
-| Qwen4 routed and shared experts | `build_qwen4_block` → upstream `BlockSparseMLP` and its shared expert path | Reuse [`exl3.rs`](src/exl3.rs) checkpoint/packed primitives. Test-only routing and separate-component diagnostic replay exist; the actual fused per-slot intermediate capture and integrated decoder remain unimplemented. See the [diagnostic results](#architecture-assessment-against-the-new-scope). |
+| Qwen4 MoE model and layer assembly | `exllamav3/architecture/qwen4_exp.py`: `Qwen4ExpModel`, `build_qwen4_block` | [`qwen4.rs`](src/model/qwen4.rs) implements the test-only CPU eager assembly (streams, PLE, attention, MoE, final mixer). The real-checkpoint replay against [`qwen4_upstream_oracle.py`](tests/qwen4_upstream_oracle.py) fails the logit gate. |
+| Qwen4 routed and shared experts | `build_qwen4_block` → upstream `BlockSparseMLP` and its shared expert path | The test-only decoder uses [`exl3.rs`](src/exl3.rs) packed primitives. Separate-component diagnostic replay and actual fused routing-buffer captures exist; fused per-slot expert/shared intermediates and integrated parity remain open. See the [diagnostic results](#architecture-assessment-against-the-new-scope). |
 | Qwen4 PLE and residual mixing | `Qwen4ExpModel` → upstream `PLELayer` and `GatedResidual` | [`qwen4_ngram.rs`](src/model/qwen4_ngram.rs), [`exl3.rs`](src/exl3.rs) `NgramTable`, and [`qwen4_hyper.rs`](src/model/qwen4_hyper.rs) are wired into [`qwen4.rs`](src/model/qwen4.rs) (PLE state, dilated conv, gated-residual sites). Small references in [`tests/golden/`](tests/golden/) and `qwen4_real_ngram_lookup_matches_upstream`; integrated real-weight PLE parity is still open. |
 | Qwen4 attention and recurrence | `build_qwen4_block` → `Attention` with `QSAIndexer` or `GatedDeltaNet` | [`qwen4_gdn.rs`](src/model/qwen4_gdn.rs) state/recurrence and [`qwen4_qsa.rs`](src/model/qwen4_qsa.rs) scoring/selection are wired into [`qwen4.rs`](src/model/qwen4.rs): GDN mixer with BF16 conv state and FP16 recurrent state, QSA raw/pooled planes with dense-to-sparse threshold. Real-checkpoint mixer and sparse-attention parity gates remain open. |
+
+**Qwen4 real-checkpoint diagnostic (2026-12-27).** The host CUDA capture used
+`tests/qwen4_upstream_oracle.py`, SHA-256
+`fd1dd2c1ec26083a427966e070cbf96b2e4e0cd3c70aa01cae296e2844d4018`,
+config SHA-256 `afc073c4609dd6d178a7841559d4a9dd951bb7d6fca4d27b059ce47e2a18fb02`,
+and produced fixture SHA-256
+`8e4d77b4646da9c57b633f46be8a34f1ace0cd5e046747bc40acfa78a49776a7`.
+The host upstream source directory is named for pin
+`01194eba7a506a160ec9e05c8e172f2361a0b519` but has no Git metadata; source
+identity and extension build provenance are not independently verified. The
+loaded extension SHA-256 was
+`da90074701037d20973391f1d89ae314e3ea25ff2004d02dbb7f13b7a5023e36`.
+The packed CPU replay prefilled `[9419,11,1814]`, then teacher-forced
+`[0,198,64,65,66]`; recurrent storage was FP16. The predeclared logit gate was
+`abs(error) <= 0.01 + 0.02*abs(reference)`, plus exact argmax. Results by
+position 3–7 (Rust/upstream argmax, max absolute error, violating logits):
+`198/198, 4.494596, 241493`; `40/1919, 4.941631, 238942`;
+`13/283, 4.406951, 235923`; `5834/40183, 7.525794, 241161`;
+`727/727, 7.187126, 242410` (248,320 logits per row). This is a failure,
+not full upstream parity, and it does not isolate a cause. The preceding
+FP16-cache load exhausted host memory; packed loading succeeded. The fixture
+and run log are host-local under `C:\\Users\\fakez\\exllama-ab\\qwen4-oracle`
+and `C:\\Users\\fakez\\exllama-ab\\qwen4-parity.log` respectively.
+
+A subsequent experimental CPU replay corrected PLE current-token n-gram
+selection, convolution coefficient order and embedding rounding, shared
+per-head norm weights, hyperconnection FP16 boundaries, and two GDN storage
+conversions. With the same oracle and unchanged logit gate, argmaxes matched
+at all five positions, but the per-row logit violations were 21,025, 74,569,
+93,897, 6,968, and 137,244, with maximum absolute errors 0.084092, 0.160722,
+0.214194, 0.055773, and 0.479903. The gate **still fails**. A separately
+predeclared layer-stream screening trace passed the upstream trace-on/off
+logit control and Rust trace-on/off bitwise logit control; position 3 first
+exceeded its screening bound at layer 18 (one stream value). Maximum stream
+error grew from 0.000303 at layer 0 to 0.004700 at layer 13 and 0.013176 at
+layer 18. These comparisons accumulate prior differences and do not locate
+an individual operation. Upstream trace SHA-256
+`4526e25efb1031d4e0b519ce2e7dfcc10adabce1278761dba769fe19066a9bc9`;
+Rust trace SHA-256
+`9df9867310564fefa6ed63c36cd23b6e373b232795dae0b705aff2ef5a36a60d`.
+The upstream capture verified four source-file hashes, not the whole source or
+extension provenance. Details and criteria: [`qwen4_layer_trace_README.md`](tests/golden/qwen4_layer_trace_README.md).
+
+An optional follow-up captured actual `run_bszN_routed` output buffers from
+all decode layers, with upstream trace-on/off logits bitwise identical and
+Rust trace-on/off logits bitwise identical. The earliest ordered expert-ID
+mismatch was position 3, layer 22 (the same selected set, with two entries
+swapped). The earliest selected-set mismatch was position 4, layer 24;
+ordered-ID mismatch counts across positions 3–7 were 3, 7, 7, 4, 14 and
+set mismatch counts were 0, 2, 2, 0, 6. These are carried-history observations,
+not comparisons on identical isolated router inputs. Upstream router trace
+SHA-256 `5b103b0a7b1c5e56aedd4628b3a64a0c5a7db6aaa3e20504d33d57705dabf129`;
+Rust router trace SHA-256
+`96357c2fdda61b3742f48fa2de4a00974edf8f709fb7c7cba5ef2b04cb49831d`.
+The earlier `routing_fn` interception captured no calls because this workload
+uses the fused route; it was rejected, not treated as an oracle.
+
+A separate test-only `EXLLAMA_QWEN4_GDN_FP32_QKV=1` replay applied the
+fixture-specific K=5, two-slice QKV projection to all compatible GDN layers.
+Against the same upstream oracle it matched all five argmaxes but had
+19,927, 89,302, 97,107, 7,760 and 174,654 logit-bound violations, with maximum
+absolute errors 0.078791, 0.186881, 0.212133, 0.055113 and 0.560655. This is
+not an improvement of the full gate and does not establish that the profiled
+layer-0 kernel or its reduction order applies to other layers or prefill.
+The replay remains diagnostic-only; normal packed QKV is unchanged.
+
+A traced actual batched prefill (exact trace-on/off subsequent decode logits)
+showed that position 1 first exceeds the same stream screening bound after
+layer 12: 1,107 of 8,192 stream elements, max absolute error 0.115100384;
+layer 11 max error was 0.001015246 with zero violations. The capture omits
+the upstream terminal partial prefill block 39. Upstream prefill trace
+SHA-256 `835776e68f8d2d31c2b98ef5698e335dcc8d8c0f936538907a41dcd2c8627767`,
+Rust trace `4414c58f10caa86bd99cc6facb76c13a3a63c64bebd630bb22ef1de99133d89d`;
+Rust's trace-on/off decode logits matched bitwise. At layer 12, actual GDN
+input/output and MoE input passed their stage screens; MoE output failed with
+898 of 6,144 elements beyond the declared bound and max error 0.0748576522.
+The fused router selected expert 190 upstream versus 83 in Rust for prefill
+position 1; other slots/order also differed. On all four **exact upstream**
+router inputs, an independent Rust matrix/routing screen matched the ordered
+expert IDs and the previously declared numeric bounds; position 1's upstream
+cutoff margin was 0.000950813, and worst score error across rows was 0.000012398.
+This indicates the integrated selection is sensitive to preceding numerical
+input differences; it does not isolate those differences or validate fused
+expert outputs. Layer-12 upstream routed stage trace SHA-256
+`d3688e4beb6577ca2dc90706b45f11cf97f640dd15e151599cf95e95863ca4d6`;
+Rust `09f11b35485baffee2aba71e2e7a4e1c4b1ad99f66329544c88650608ab7739a`.
+The source-identity and extension-provenance limitations above still apply.
+
+A subsequent exploratory change rounded the hyperconnection `(1 + norm)`
+table to FP16, as in the upstream fused path, but retained the scalar reference
+reduction order. It did not pass the gate: logit violations rose from 333,703
+to 391,917 across the five rows, and layer-12 prefill MoE output still failed.
+The change was reverted; it did not reproduce the fused implementation and
+its result does not invalidate upstream's actual weight conversion.
+
+A same-stream layer-12 hyperconnection capture (SHA-256
+`a6b0a45fbc363f6179921dd7bbcd489f682963087e255716b8aa880969fe7d88`)
+passed the trace-on/off logit control. On these exact inputs, the scalar
+reference had 717/693/686 FP16 bit mismatches for the three prefill rows and
+153 for decode (2,048 elements each); rounding just the norm table gave
+681/672/652 for prefill and 2 for decode. The pinned small-row CUDA mixer
+selects a distinct MMA path at three rows on Blackwell. Its FP16 normalized
+stream and FP16 low-rank SiLU staging, modeled with scalar dot products,
+reduced prefill mismatches to 4/10/10 and did not hit the exact diagnostic
+target (all variants passed the numeric bound). That staging is not the
+single-row decode contract. The experimental `EXLLAMA_QWEN4_HYPER_MMA_STAGING=1`
+path applies the precision boundaries only to 3–8-row chunks; it does not
+emulate NVIDIA accumulation or approve any dispatch. On the fixed-history
+replay this variant still matched 5/5 argmaxes but had 368,086 logit-bound
+violations (baseline 333,703). The layer-12 stage trace still selected the
+wrong expert set at prefill position 1 and had 895 MoE output violations
+(baseline 898). Do not promote the variant.
+
+On the exact captured upstream layer-12 MoE inputs, Rust's packed decoder
+MoE passed its combined-output bound on all four rows (worst absolute/RMS
+errors 0.000381522/0.000106601), with ordered IDs and routing weights passing.
+Fixture SHA-256 `a82acc65b87c11079309855fe26a500768112fd1eca3f6f2632c65e811ebda69`.
+Replaying the **whole layer-12 stage sequence** from the three upstream
+layer-11 stream stacks, with Rust's own carried GDN state and without forcing
+any router inputs or IDs, also passed the stage and ordered-ID screens in
+both scalar and MMA-staging variants. For prefill position 1, the baseline
+MoE max error dropped from about 0.07486 in the integrated trace to
+0.000089169 with the upstream entry streams. This localizes an essential
+contribution to the observed fork to drift carried in from earlier blocks;
+it does not identify which earlier operation accounts for that drift or
+establish exact GDN state parity. Next isolate the prefill inputs and
+recurrent/attention storage boundaries before layer 12, rather than tuning
+router tolerances or forcing upstream expert IDs in the decoder.
+
+A later source audit compared every Git-tracked file under `exllamav3/`
+from the clean local pinned checkout with the host's revision directory:
+699/699 raw SHA-256 matches and no extra source files of the scanned code
+types. The audit manifest SHA-256 was
+`7463b16ef151224a327a0b456be7a7ce8ea36d5ceb2722abf981486d7b966fe2`.
+This verifies the directory's scanned contents at audit time, not that the
+loaded extension binary was built from them.
+
+A follow-up changed the Rust GDN recurrent store cadence to once per
+`advance` pass (FP32 across tokens, with one FP16 store at the end), matching
+pinned `gdn.cu::state_st`, and rounded head output through FP16 before
+returning it to the caller. It also skipped the unused combine-less mixer on
+no-logits rows. The packed CPU history and CUDA oracle were unchanged. This
+intermediate build matched all five argmaxes, with logit-bound violations
+`279, 162, 57, 87, 211` (796 total vs. the previous 333,703) and row maximum
+absolute errors `0.023438, 0.023926, 0.019531, 0.019531, 0.031250`. It still
+failed the unchanged bound. This run measures the changes together; it does
+not isolate their effects. The log is `qwen4-state-head.log` in the host
+`exllama-ab` directory. A model-free test distinguishes a single end-of-pass
+round from rounding each token and checks the unrounded output against the
+FP32-state reference.
+
+The follow-up Rust precision candidates stage eager attention in FP16,
+model the pinned short-row PLE reduction and convolution order, and move
+packed routed-expert rounding after the down-input Hadamard. Matched runs
+on the unchanged five-row oracle, all with 5/5 argmaxes, measured:
+
+| Rust staged variant | Logit-bound violations (positions 3–7) | Total |
+| --- | --- | ---: |
+| State/head baseline, rerun | 279 / 162 / 57 / 87 / 211 | 796 |
+| Dense eager attention only | 1,891 / 202 / 17 / 124 / 166 | 2,400 |
+| Short-row PLE only | 21,021 / 73,720 / 95,719 / 6,952 / 174,501 | 371,913 |
+| Packed routed MoE only | 108,000 / 82,723 / 97,140 / 14,005 / 69,153 | 371,021 |
+| All three together | 53,328 / 89,406 / 98,115 / 7,916 / 137,696 | 386,461 |
+
+The three staging candidates remain opt-in in the test-only decoder
+(`EXLLAMA_QWEN4_CPU_STAGING=attention|ple|moe|all`). They model arithmetic
+boundaries, not the CUDA projection and reduction kernels. The combined
+run still selected a different expert set at layer 12, prefill position 1
+(897 MoE output violations, with a bitwise Rust trace-on/off control). The
+new sparse QSA staging and cutoff compaction have model-free tests only;
+the short history cannot exercise them. CUDA attention dispatch attribution
+was attempted again but the host had insufficient free VRAM; the eager-gate
+probe is not evidence that the cached fused gate uses that arithmetic.
+
+Two additional GDN controls on the state/head baseline kept all five
+argmaxes but failed the same logit bound. `EXLLAMA_QWEN4_GDN_FP32_QKV=1`
+resulted in 183,805 violations (167 / 82,748 / 88,786 / 6,937 / 5,167).
+`EXLLAMA_QWEN4_GDN_SCAN128=1` models the four K-slices, normalization
+reduction, decay and scaling order of pinned `gdn.cu::scan_body_128` without
+emulating CUDA's `rsqrtf` or fast exp. It resulted in 2,472 violations
+(2,048 / 236 / 63 / 40 / 85). Neither replaces the baseline. With the
+fixture-specific FP32 QKV replay supplying the projection, the scan128
+variant did pass the earlier two-history layer-0 carried-state fixture:
+zero exact BF16 convolution discrepancies, zero recurrent/output bound
+violations, and eight bitwise Rust snapshot-branch replays. The worst
+recurrent/output errors were 0.000122070 / 0.000517130. This uses captured
+module inputs, and does not qualify the default packed projection or the
+full model's recurrence.
+
+The state/head baseline's downstream trace rerun reproduced all 796 logit
+violations, with bitwise Rust trace-on/off logits. On the existing upstream
+fused router capture, **all 200 decode layer/position pairs selected the
+same expert set**, versus ten set mismatches before the store-cadence fix.
+Eight pairs still differed in slot order (1/0/2/1/4 by position), so the
+ordered-ID gate remains open. The first stream-bound failure per position
+occurred at layers 26/26/29/26/25, versus layer 18 at position 3 before
+the fix. Trace SHA-256
+`272fc9c743a40f0bedc38b0633e56d622fa114dc968c51009bf5c873ab83b6d9`.
+Do not infer prefill router parity from this decode-only comparison.
+
+The eight ordered-ID mismatches are adjacent transpositions at
+`(position, layer)` `(3,29)`, `(5,11)`, `(5,33)`, `(6,21)`, `(7,9)`,
+`(7,22)`, `(7,29)`, and `(7,32)`. The layer trace now supports
+`--router-detail` (upstream) and `EXLLAMA_QWEN4_ROUTER_DETAIL=1` (Rust)
+to capture the FP16 router input and full FP32 router logits for every
+decode row. A fresh Rust detail trace completed with the usual 796 logit
+violations and bitwise trace-on/off logits; SHA-256
+`8e79b961cd9bffaa6c68d360507614fb3e5ca235823a611951fe1fa363369f12`.
+In that trace, every mismatched pair is a near tie: the Rust logit gaps
+for the swapped adjacent experts are at most 0.00263, while the Rust
+top-8 cutoff margins (8th minus 9th logit) are at least 0.00723. The
+upstream detail capture then completed after `basalt.exe` was stopped;
+its trace-on/off control was bitwise identical (max absolute error 0),
+and SHA-256
+`7be79ddebda44e3130c62eb0264df8d785d151e947041ed90fdfff01f88cbeb7`.
+Comparison reproduces exactly the same eight ordered-ID mismatches and
+zero expert-set differences. Router inputs are not exact: 1,755–1,917 of
+2,048 FP16 values differ at the eight rows, with maximum absolute input
+errors 0.00220–0.00781 and mean errors 0.00046–0.00139. All full router
+logits nevertheless satisfy the diagnostic bound (worst absolute error
+0.00495, zero violations). At every mismatched pair the upstream logit
+difference is positive (0.00037–0.00222) while Rust's is negative
+(−0.00263 to −0.00041); top-8 cutoff margins are positive on both sides
+(upstream 0.00537–0.04923, Rust 0.00723–0.05142). The remaining
+ordered-ID difference is therefore a near-tie sign flip driven by small
+router-input/logit differences, not a cutoff selection error. Inspection
+of pinned `routing.cu` confirms the tie rule is not the cause: Qwen4's
+fused `run_bszN_routed` uses `routing_std` with FP32 scores, computed by
+`routing_proj_f32` and selected by `routing_std_topk_kernel<float>` via
+`warp_topk_shared`. That kernel orders strictly by FP32 logit and, for
+exact ties, by lowest warp lane then lowest position in the lane. Rust
+`route()` implements the same comparator. The eight captured pairs are
+not exact ties in either trace, so their order follows each side's own
+small FP32 logit differences; fixing tie handling alone would not change
+them. The next attribution target is the FP16 router input and the
+FP32 router projection reduction order (`routing_gemv_rows<float>`
+upstream versus Rust `tensor::matmul_t`).
+
+The router-input ULP differences are attributed to the hyperconnection mix
+arithmetic, not to the final FP16 rounding (both sides round `mixed` once)
+or to the norm stage alone: for decode `R = 1`, upstream uses the scalar
+`gr_dots_decode_kernel`/`gr_finalize_decode_kernel` path (the MMA path
+starts at `R >= 3` on Blackwell), whose FMA-chain/warp-reduction order,
+`rmr`-in-combine placement, and `__expf` sigmoid differ from Rust's
+sequential `tensor::dot` mix. Stage-capture tooling for this is in place:
+`tests/qwen4_upstream_hyper_stage_trace.py` snapshots upstream `dots`,
+`post`, and `mixed` (plus pre/post-fold streams and the deferred residual)
+for the eight rows with a bitwise trace-on/off control, and
+`qwen4_mlp_hyper_stage_screen` replays Rust norm/down/up stages separately
+against them (`GatedResidual::mix_stages_default`, `combine_dots`,
+`finalize_from_t`, `upstream_decode_stages`). The upstream capture completed with a bitwise trace-on/off control;
+fixture `hyper-stage-trace-20261228.json` SHA-256
+`8a215005ef5db8419eb88fd75b7b13aa81d5180a4b2703f5cd6b616b41294e11`.
+The `qwen4_mlp_hyper_stage_screen` replay apportions the router-input
+FP16 differences (162–322 of 2048 per row for the Rust default mix): the
+norm stage is negligible (`rmr` relative error ≤ 8.4e-7), the down stage
+contributes (fixing `t` alone halves mismatches), and the finalize stage
+(up-dot FMA accumulation and weighted-sum order) accounts for most of the
+residual — finalize from captured `dots` reproduces upstream `mixed`
+within 0–2 FP16 mismatches, and the full upstream-form replay from
+pre-mix streams recovers 97–99% (3–10 mismatches). Implementing that
+arithmetic as `hyper_mix_decode` (FMA-chain dots, `rmr`-in-combine,
+folded previous apply, FP16-rounded norm table) behind
+`EXLLAMA_QWEN4_HYPER_DECODE`/`EXLLAMA_QWEN4_HYPER_FOLD` did **not**
+transfer to the integrated gate: with fold, violations rose from the
+legacy 796 to 437,333; without fold, position 3 improved (279→25) but
+positions 4–5 blew up (163,705 total). The downstream trace localizes
+the no-fold divergence to layer 24 at position 4 (streams within bound
+through layer 23, then max_abs 0.057), the same late-layer accumulation
+the legacy path shows at layers 25–29. The hyper mix is therefore not
+the integrated bottleneck; QSA/MoE drift dominates once streams cross
+the bound. The decode mix stays an opt-in diagnostic and the legacy
+scalar mix remains the default until the full-attention/MoE drift is
+attributed.
+
+Attribution at layers 23–24 (position 4, legacy default): full-attention
+internals (Q/K/V/gate, rope, FP16 cache, dispatch output, gate, o_proj)
+are all within the standard bound and attention/MoE contract the inherited
+input error (attn_input 0.0044 → attn_output 0.0020, moe_output 0.0011);
+the upstream capture's eager intermediates are diagnostic only (disabling
+BC changed logits by up to 0.023). GDN and MoE boundaries at layer 24 are
+within bound for every decode position 3–7. No single sublayer is the
+culprit: the 796 violations are cumulative stream drift, with the first
+post-block stream-bound failure in the legacy path at layer 25/26.
+Same-input replay at layer 26, position 4 (both `attn_hc` and `mlp_hc` sites)
+shows the hyperconnection mix and apply are faithful: mix `post` max_abs
+1.3e-5/2.6e-6 and `mixed` max_abs ~0.00095 (FP16-level, within bound);
+apply reproduces the next site's pre-mix streams to 2.4e-7 and post-block
+streams to 4.8e-7 given upstream inputs. The crossing is therefore
+cumulative drift in the incoming streams, not a layer-26 defect. The 796
+violations are diffuse across layers/components; closing the gate requires
+global fidelity work (GDN/MoE/attention staging), not a single-layer fix.
+
+Amplification profile (legacy default, all decode positions): full-attention
+layers never amplify (RMS amp 1.00–1.17); GDN layers amplify ~1.05–1.25,
+with layer 22 the worst (1.55–2.12) — but same-input replays at layers 22
+and 26 show sublayers and hyperconnection mix/apply all contract or stay
+faithful given upstream inputs. Error grows ~15%/layer from a small
+injection, so the gap is the per-layer error rate, not a defective layer.
+Phase 2 test: promoting the FP32-exact GEMV (with FP16 boundary staging)
+to the default regressed the gate from 796 to 163,559 violations — the
+two-slice reduction order is only approximately right beyond the captured
+layer-0 input, and the legacy dequantized matmul is closer on average.
+The FP32 GEMV stays opt-in. Closing the gate likely requires bit-faithful
+kernel reduction-order emulation (GEMV slice/warp order from
+`exl3_gemv_fp32.cuh`, not reverse-engineered from one fixture input) or
+GPU parity work, not further precision staging.
+
+Follow-up (2026-12-28): source inspection showed upstream decode does not
+use the standalone single-matrix FP32 GEMV the layer-0 fixture validated;
+`project_qkvz_sliced` runs qkv+z as one sliced multi-matrix `exl3_mgemm`
+with half input and FP32 output, and `pick_ksplit_wave` resolves to
+ksplit=2 for both kernels on this GPU. The replay was corrected to match
+those boundary semantics (half input, FP32 output), but the gate result
+was unchanged at 183,805 violations (167 / 82,748 / 88,786 / 6,937 /
+5,167) — identical per position to the earlier half-staged run. The
+replay's residual error therefore lies in the multi-matrix accumulation
+or carrier staging, not the boundaries. The corrected replay stays
+opt-in; the legacy dequantized matmul remains the default.
+
+Second follow-up (2026-12-28): the qkv-only replay was the problem —
+z stayed legacy while qkv was exact, and the gated norm amplified the
+mismatch. Generalizing the replay to z (2048→4096, same kernel
+structure) and forcing a clean rebuild gives 284 / 33 / 14 / 22
+violations for positions 3–6 (better than legacy in three of four),
+but position 7 blows up to 64,428 (max_abs 0.158). The replay is
+therefore correct for early decode; a late-decode divergence (likely
+one layer's carried GDN state or a layer whose qkv/z falls back) still
+needs localization via the layer trace under the FP32 flag.
+
+Third follow-up (2026-12-28): the FP32 layer trace localizes the
+position-7 blowup to layer 31, where the expert SET differs (upstream
+156 vs Rust 21); all other 199 rows match as sets (8 order-only
+transpositions). The (7, 31) router-input still differs in 1,792 of
+2,048 FP16 values (hyperconnection-mix drift), but router logits
+differ by at most 0.0043 — the cutoff margin flips (+0.0034 upstream
+vs −0.0002 Rust). The decode hyperconnection mix on top of the FP32
+GEMV still regresses (fold: 44 / 68,113 / 87,530 / 5,696 / 5,398;
+nofold worse), so it stays opt-in. Best config remains FP32 GEMV
+(qkv+z) + legacy mix: 284 / 33 / 14 / 22 / 64,428. The last suspect
+is the router projection's reduction order (`routing_gemv_rows<float>`
+vs Rust `tensor::matmul_t`).
+
+Fourth follow-up (2026-12-28): the router GEMV (kernel-order
+`routing_gemv_rows`) changes logits but not the (7, 31) selection —
+the flip is router-input drift, not projection order. Refining
+`upstream_decode_stages` to the exact reduction trees (thread-strided
+dots, nested-FMA sum-of-squares, lane-pair finalize) and gating the
+scalar decode mix to R == 1 (prefill uses the MMA/legacy path) gives
+35 / 61 / 5 / 121 / 55 with `HYPER_FOLD=0` (immediate apply) — total
+277, better than legacy 796. MMA staging for prefill regresses
+(1,221 / 68,907 / 89,759 / 6,130 / 4,432), so prefill stays on the
+legacy mix. Remaining diffuse error likely sits in the mix's
+rsqrtf/sigmoid approximations and the legacy b/a projections.
+
+Fifth follow-up (2026-12-28): the folded-apply regression was the
+FMA in the fold's `eff` computation. `upstream_decode_stages` folded
+with `ph.mul_add(yv, eff)`; switching to separate mul+add
+(`eff += ph * yv`, matching `hc_apply_kernel`) makes the fold gate
+bitwise identical to nofold (35 / 61 / 5 / 121 / 55). Both
+`HYPER_FOLD=1` and `=0` are now equivalent on the gate; fold stays
+opt-in pending the promotion decision. The fold model itself is
+internally consistent (unit test: `mixed` matches the default mix
+run on manually folded streams).
+
+Sixth follow-up (2026-12-28): CUDA intrinsic emulation in the decode
+mix does not help. A bit-hack + 2-Newton `rsqrtf` model (max error
+~100 ULP, vs the hardware's 2 ULP) regressed the gate to
+25 / 68,430 / 88,029 / 5,852 / 67,766; keeping accurate `rmr` but
+using a Taylor `__expf` for `sigmoidf_` improved positions 3-6
+(160 / 58 / 17 / 32) but blew position 7 to 63,998. Accurate
+`sqrt().recip()`/`exp()` are the best available models (the hardware
+`rsqrt.approx` initial-approximation table is microarchitecture-
+specific and not reproducible in software). The intrinsic models
+remain as tested diagnostic helpers in `qwen4_hyper.rs`. The
+remaining 277 violations are not from `rsqrtf`/`__expf`; the next
+suspects are the legacy b/a projections and the GDN conv.
+
+Seventh follow-up (2026-12-28): the b/a projections are not the
+fix either. Both kernel-order models (`ba_gemv_rows1` for
+`gdn_ba_gate_gemv_rows_kernel<1>` and `ba_gemv_warp` for the
+non-`vec16` variant) match a naive dot to 1 ULP on real weights,
+but regress the gate to 68k+ violations while the legacy sgemm
+stays at 35 / 61 / 5 / 121 / 55. The gate is chaotically sensitive
+to ULP-level b/a differences through the `beta` BF16 rounding and
+recurrence; the legacy accumulation lands closer than either warp
+model. Both models remain as tested diagnostics; b/a stays on
+`self.linear`.
+
+Eighth follow-up (2026-12-28): the fast-math gate is not the fix
+either. `beta_scale` is 1.0 for Qwen4 and `__float2bfloat16_rn`
+(RNE) matches `f32_to_bf16`, so the only differences are the
+`__expf` usages. A Taylor `expf_fast` for `_sigmoid_fast_exp` is
+bitwise identical after BF16 rounding (35 / 61 / 5 / 121 / 55),
+but the fast `softplus`/`__expf(a_log)` for `g` regresses to
+75 / 70,289 / 89,299 / 6,427 / 4,864 — the recurrence decay is
+sensitive enough that the accurate `exp()` wins. The accurate
+gate stays; `expf_fast` remains a tested diagnostic helper.
+
+Ninth follow-up (2026-12-28): the GDN conv is not the fix either.
+The Rust conv already matches upstream's `conv1d_update_kernel`
+(ascending-k FMA accumulation, BF16 history ring, RNE store, no
+bias in this checkpoint). The only difference is the activation:
+`_sigmoid_fast_exp` (fast `__expf`) vs the accurate sigmoid, which
+changed the gate to 59 / 136 / 5 / 102 / 99 (401 total, slightly
+worse than 277). The accurate activation stays.
+
+Tenth follow-up (2026-12-28): the recurrent scan is not the fix
+either. `step_scan128_unstored` (modeling `scan_body_128`'s four
+K-slices, normalization reduction, and decay order) on top of the
+best config (FP32 GEMV + decode mix) regresses to
+24 / 69,020 / 88,595 / 7,975 / 174,569. The scalar `step_unstored`
+with pass-level FP16 rounding stays; `scan128` remains opt-in.
+
+Eleventh follow-up (2026-12-28): the shared-expert staging is not
+the fix either. Upstream runs the shared expert through the same
+`exl3_moe_coop` kernel as the routed experts (single-slot launch),
+so the FP32-activation / FP16-after-transform staging was extended
+to it under `CPU_STAGING=moe`. On the best config it gives
+42 / 51 / 14 / 55 / 102 (264) vs 35 / 61 / 5 / 121 / 55 (277) —
+neutral, not a fix. The staging stays opt-in.
+
+Promotion (2026-12-28): the FP32 GEMV (qkv+z) and the scalar decode
+mix are now the decoder defaults (`EXLLAMA_QWEN4_GDN_FP32_QKV=0`
+or `EXLLAMA_QWEN4_HYPER_DECODE=0` restore the legacy paths).
+A flag-less host run reproduces exactly 35 / 61 / 5 / 121 / 55
+(277 total, all argmaxes correct). Production dispatch stays
+disabled until the gate reaches zero violations.
+
+Twelfth follow-up (2026-12-28): rounding is not the fix either.
+The `half` crate (already a GPU-only dependency) implements
+correctly-rounded IEEE round-to-nearest-even, the same algorithm
+upstream uses (`__float2half_rn`); there is no better deterministic
+rounding for matching upstream, and stochastic rounding would
+diverge from it. A broad sweep against the `half` crate found one
+real bug: the hand-rolled `f32_to_half` returned infinity for
+values in (65504, 65520) instead of max-finite (23 values). Fixed
+and pinned with `f32_to_half_matches_half_crate_over_broad_sweep`;
+the Qwen4 paths already used the correct `diagnostic_f32_to_half`
+and mixed values never approach the overflow range, so the gate
+is unchanged.
+
+CPU ceiling (2026-12-28): the 277-violation default is the
+recorded CPU ceiling. All twelve candidate precision-staging
+fixes (qkv/z GEMV boundary, b/a dot order, beta/g fast math,
+conv activation, recurrent scan order, MoE staging, decode-mix
+intrinsics, rounding) were measured against the five-row gate
+and none closes it; the remaining violations are diffuse
+ULP-level drift amplified by correctly-rounded FP16 stores.
+Precision-staging investigation is closed: no further staging
+variants will be tried on this path. Closing the gate requires
+a bit-faithful GPU port. Production dispatch stays disabled
+until the gate reaches zero violations.
+
+### Bit-faithful GPU port plan (Qwen4)
+
+The CPU decoder is a parity harness, not the shipping engine:
+its replays characterize the reduction orders (FP32 GEMV
+ksplit=2, decode-mix warp reductions, `scan_body_128` slices,
+`warp_topk_shared` tie rules) but cannot reproduce hardware
+`rsqrtf`/`__expf` approximation tables. The GPU port therefore
+reuses upstream device code verbatim (MIT) and compiles it to
+committed PTX loaded through Candle's custom-function loader —
+the same pattern as the vendored Qwen3.5 GEMV — so the kernels
+run as native code with no Python/Torch/Triton at build or run
+time. Occupancy-dependent launch parameters (`ksplit`, wide
+tiles, `gr_decode_mma_min_r`) resolve per device at runtime, as
+upstream does.
+
+| Upstream kernel (pinned `01194eba`) | Rust entry point | CPU replay fixture | Acceptance |
+| --- | --- | --- | --- |
+| `quant/exl3_gemv_fp32.cu`: `exl3_mgemm_fp32_kernel` (M=1 sliced multi-matrix) | `qwen4.rs` `gdn_forward` qkv+z | layer-0 all-rows + carried-state fixtures | Bitwise vs CPU replay on fixture weights; then five-row gate |
+| `quant/exl3_gemm.cu`: `fp_exl3_mgemm_kernel` | prefill qkv+z | (none yet) | Bitwise vs FP16-output reference trace |
+| `hc_mix.cu`: `gr_dots_decode_kernel`, `gr_finalize_decode_kernel`, `hc_apply_kernel`, FOLD_1/FOLD_TILED | `qwen4_hyper.rs` `upstream_decode_stages` | hyper-stage fixture (`qwen4-hyper-stage-trace-v1`) | Bitwise `mixed`/`post` vs captured `dots` replay |
+| `gdn.cu`: `scan_body_128`, `conv1d_update_kernel`, `gdn_ba_gemv_kernel` / `gdn_ba_gate_gemv_kernel` | `qwen4_gdn.rs` `step_scan128_unstored`, `qwen4.rs` conv | GDN mixer + conv fixtures | Bitwise conv state and recurrence vs CUDA oracle |
+| `quant/exl3_moe_coop.cu` (+ `_dp4a`) | `qwen4_moe.rs` `moe_forward` | MoE component fixtures | Same-input per-slot intermediates vs fused launch |
+| `routing.cu`: `routing_proj_f32`, `routing_std_topk_kernel` / `warp_topk_shared`, `routing_gemv_rows_kernel` | `qwen4_moe.rs` `route` / `routing_gemv_rows` | router-detail trace | Exact ordered IDs + FP32 logits vs upstream trace |
+| `ple.cu`: `ple_decode_fused_kernel` (+ MMA staging) | `qwen4.rs` `ple_forward` | PLE synthetic fixtures | Bitwise vs CPU fused-sums model |
+| `attention.cu`, `dsa_topk.cu` | `qwen4.rs` attention, `qwen4_qsa.rs` | QSA fixtures, attn-stage trace | Exact indices; FP16 cache bits vs trace |
+| `norm.cu`, `rope.cu`, `activation.cu`, `ngram.cu` | `qwen4.rs` norms/RoPE, `qwen4_ngram.rs` | synthetic fixtures | Bitwise vs CPU models |
+
+Phases, each gated before the next begins:
+
+1. **Vendor + PTX pipeline.** Vendor the device-only headers and
+   kernel `.cu` files needed by the first kernel into
+   `third_party/exllamav3/` (host-side libtorch/PyTorch plumbing
+   excluded, as with the GEMV tree), with a regeneration recipe
+   (`nvcc -ptx -arch=sm_80`) and committed PTX. First kernel:
+   `exl3_mgemm_fp32_kernel` for the qkv+z decode path.
+2. **Decode-path kernels.** `hc_mix` decode set (dots, finalize,
+   apply, FOLD), then `gdn.cu` scan/conv/ba. Each is accepted
+   against its CPU replay fixture before integration.
+3. **MoE + routing.** `exl3_moe_coop` (routed and shared
+   single-slot) and `routing.cu`; acceptance includes the
+   router-detail trace (exact ordered IDs, FP32 logit bound).
+4. **Prefill + remaining blocks.** `fp_exl3_mgemm_kernel`, PLE
+   MMA staging, attention/QSA, norms/RoPE, n-gram.
+5. **Integrated runner.** A Qwen4-specific GPU runner (not a
+   reuse of the Qwen3.5 `src/gpu.rs` runner): streams, GDN
+   state, QSA cache, PLE state, and spawn/reset/snapshot
+   semantics mirroring the CPU decoder. The five-row gate must
+   reach zero violations, followed by continuation, reset,
+   snapshot, and tokenizer/backend fixtures.
+6. **Dispatch.** Only after all gates pass: enable GPU dispatch
+   in `src/model/mod.rs`, keeping the CPU decoder as the
+   regression control.
+
+Non-goals: no kernel rewrites in CUDA from scratch where upstream
+device code exists; no PTX regeneration at build time; no
+promotion of a kernel on isolated-fixture evidence alone — the
+integrated gate decides.
 
 Use the [upstream capture and replay procedure](docs/testing.md#upstream-parity-fixtures)
 for new rows. Each decoder needs model-free Rust tests and real-checkpoint

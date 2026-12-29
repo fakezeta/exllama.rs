@@ -204,9 +204,27 @@ impl State {
         Ok(output)
     }
 
-    // Inputs are post-convolution, gates are already formed; output is uncast f32.
-    #[allow(clippy::too_many_arguments)] // Mirrors the independent upstream tensor inputs.
+    // Standalone single-token pass used by the component fixtures.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn step(
+        &mut self,
+        slot: usize,
+        parity: usize,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        g: &[f32],
+        beta: &[f32],
+    ) -> Result<Vec<f32>, String> {
+        let output = self.step_unstored(slot, parity, q, k, v, g, beta)?;
+        self.finish_pass(slot, parity)?;
+        Ok(output)
+    }
+
+    // Inputs are post-convolution and the output is uncast FP32. Keep
+    // recurrence in FP32 across the pass, even with an FP16 storage cache.
+    #[allow(clippy::too_many_arguments)] // Mirrors the independent upstream tensor inputs.
+    pub(crate) fn step_unstored(
         &mut self,
         slot: usize,
         parity: usize,
@@ -250,21 +268,175 @@ impl State {
                 }
             }
         }
-        // The upstream FP16 cache keeps F32 arithmetic through the token and
-        // rounds the recurrent row once on store. Output is computed before
-        // that state-store conversion.
-        if self.dtype == RecurrentDtype::F16 {
-            for value in &mut self.recurrent[row..row + geo.state_len] {
-                *value = crate::exl3::half_to_f32(crate::exl3::f32_to_half(*value));
+        Ok(output)
+    }
+
+    /// Scalar diagnostic for the 128x128 scan in pinned MIT-licensed
+    /// ExLlamaV3 `gdn.cu::scan_body_128`. Match the four K-slices and the
+    /// point at which decay and output scale are applied. Host rsqrt/exp
+    /// do not emulate the CUDA intrinsics.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_scan128_unstored(
+        &mut self,
+        slot: usize,
+        parity: usize,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        g: &[f32],
+        beta: &[f32],
+    ) -> Result<Vec<f32>, String> {
+        const D: usize = 128;
+        const S: usize = 32;
+        let geo = self.geometry;
+        let row = self.row(slot, parity)?;
+        if geo.key_dim != D
+            || geo.value_dim != D
+            || q.len() != geo.key_heads * D
+            || k.len() != q.len()
+            || v.len() != geo.value_heads * D
+            || g.len() != geo.value_heads
+            || beta.len() != geo.value_heads
+        {
+            return Err("invalid GDN scan128 geometry".into());
+        }
+        fn reduce<const N: usize>(mut lanes: [f32; N]) -> f32 {
+            let mut width = N / 2;
+            while width != 0 {
+                for i in 0..width {
+                    lanes[i] += lanes[i + width];
+                }
+                width /= 2;
+            }
+            lanes[0]
+        }
+        let normalize = |x: &[f32]| {
+            let partial: [f32; D / S] = std::array::from_fn(|s| {
+                reduce::<S>(std::array::from_fn(|i| {
+                    let a = x[s * S + i];
+                    a * a
+                }))
+            });
+            let scale = (reduce(partial) + 1e-6).sqrt().recip();
+            std::array::from_fn::<_, D, _>(|i| x[i] * scale)
+        };
+        let mut output = vec![0.0; v.len()];
+        for (h, out) in output.as_chunks_mut::<D>().0.iter_mut().enumerate() {
+            let kh = h / (geo.value_heads / geo.key_heads);
+            let q = normalize(&q[kh * D..(kh + 1) * D]);
+            let k = normalize(&k[kh * D..(kh + 1) * D]);
+            let decay = g[h].exp();
+            let base = row + h * D * D;
+            for (j, out) in out.iter_mut().enumerate() {
+                let mut memory = 0.0;
+                for (s, keys) in k.as_chunks::<S>().0.iter().enumerate() {
+                    let mut partial = 0.0;
+                    for (i, &key) in keys.iter().enumerate() {
+                        partial = key.mul_add(self.recurrent[base + (s * S + i) * D + j], partial);
+                    }
+                    memory += partial;
+                }
+                let delta = memory.mul_add(-decay, v[h * D + j]);
+                let mut total = 0.0;
+                for (s, (keys, queries)) in k
+                    .as_chunks::<S>()
+                    .0
+                    .iter()
+                    .zip(q.as_chunks::<S>().0)
+                    .enumerate()
+                {
+                    let mut partial = 0.0;
+                    for (i, (&key, &query)) in keys.iter().zip(queries).enumerate() {
+                        let st = &mut self.recurrent[base + (s * S + i) * D + j];
+                        *st = st.mul_add(decay, (key * delta) * beta[h]);
+                        partial = query.mul_add(*st, partial);
+                    }
+                    total += partial;
+                }
+                *out = total * (D as f32).sqrt().recip();
             }
         }
         Ok(output)
+    }
+
+    /// Mirror `state_st` in pinned upstream gdn.cu: FP16 storage rounds
+    /// once per forward pass, not once per token. Output is computed first.
+    pub(crate) fn finish_pass(&mut self, slot: usize, parity: usize) -> Result<(), String> {
+        let row = self.row(slot, parity)?;
+        if self.dtype == RecurrentDtype::F16 {
+            for value in &mut self.recurrent[row..row + self.geometry.state_len] {
+                *value = super::qwen4_moe::round_f16(*value);
+            }
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan128_matches_scalar_recurrence_with_carried_state() {
+        let geo = Geometry::new(1, 1, 2, 128, 128, 2, 0).unwrap();
+        let mut scalar = State::new(geo, RecurrentDtype::F32).unwrap();
+        let mut split = scalar.clone();
+        for step in 0..3 {
+            let q: Vec<f32> = (0..128)
+                .map(|i| ((i + step) % 17) as f32 * 0.03125 - 0.25)
+                .collect();
+            let k: Vec<f32> = (0..128)
+                .map(|i| ((i + 2 * step) % 13) as f32 * 0.0625 - 0.375)
+                .collect();
+            let v: Vec<f32> = (0..256)
+                .map(|i| ((i + 3 * step) % 19) as f32 * 0.015625 - 0.125)
+                .collect();
+            let old = scalar
+                .step_unstored(0, 0, &q, &k, &v, &[-0.1, -0.5], &[0.5, 0.625])
+                .unwrap();
+            let new = split
+                .step_scan128_unstored(0, 0, &q, &k, &v, &[-0.1, -0.5], &[0.5, 0.625])
+                .unwrap();
+            assert!(old.iter().zip(new).all(|(a, b)| (a - b).abs() < 1e-6));
+            assert!(scalar
+                .recurrent
+                .iter()
+                .zip(&split.recurrent)
+                .all(|(a, b)| (a - b).abs() < 1e-6));
+        }
+        assert!(split
+            .step_scan128_unstored(0, 0, &[], &[], &[], &[], &[])
+            .is_err());
+    }
+
+    #[test]
+    fn fp16_storage_rounds_once_per_pass_not_once_per_token() {
+        let geo = Geometry::new(1, 1, 1, 1, 1, 1, 0).unwrap();
+        let mut batched = State::new(geo, RecurrentDtype::F16).unwrap();
+        let mut fp32 = State::new(geo, RecurrentDtype::F32).unwrap();
+        let mut singleton = batched.clone();
+        let mut saw_rounding_difference = false;
+        for v in [1.0003, 0.0007, 0.12345] {
+            let run = |state: &mut State| {
+                state
+                    .step_unstored(0, 0, &[1.0], &[1.0], &[v], &[-0.1], &[0.5])
+                    .unwrap()
+            };
+            let out = run(&mut batched);
+            assert_eq!(out, run(&mut fp32));
+            saw_rounding_difference |= out
+                != singleton
+                    .step(0, 0, &[1.0], &[1.0], &[v], &[-0.1], &[0.5])
+                    .unwrap();
+        }
+        assert!(saw_rounding_difference);
+        assert_eq!(batched.recurrent, fp32.recurrent);
+        batched.finish_pass(0, 0).unwrap();
+        assert_eq!(
+            batched.recurrent[0],
+            crate::model::qwen4_moe::round_f16(fp32.recurrent[0])
+        );
+    }
 
     #[test]
     fn bf16_rounding_handles_ties_and_special_values() {

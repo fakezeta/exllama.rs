@@ -17,3 +17,50 @@ selection cutoffs. The pinned CPU reference fixture
 `3724aca3e0050b6b74df36db567b3fb4c7941920e308a0113287fcbd5ae70a41`;
 its Rust scores, masks and indices pass the same predeclared bounds. The JSON
 records Python executable and PyTorch extension binary hashes; these do not verify the entire PyTorch installation. Rust's fixture test checks all scores, masks and padded indices against this single synthetic CPU matrix. Handwritten checks are independent and are not oracle evidence. This screen does not qualify GPU kernels, non-FP16 inputs, other score/tie geometries, the decoder, or production dispatch.
+
+## Experimental cached eager decoder
+
+Separate from the CPU fixture replay, the experimental single-sequence decoder
+follows the pin's cached eager `modules/attn.py` and `modules/qsa_indexer.py`,
+`modules/attention_fn/qsa_triton.py`, and `exllamav3_ext/{rope,activation,dsa_topk}.cu`
+(with the half sigmoid in `activation_kernels.cuh`). On the dense side of
+that threshold the new Q/K and eager output-gate staging is opt-in via
+`EXLLAMA_QWEN4_CPU_STAGING=attention` (or `all`); the full-checkpoint gate
+has not qualified it. The sparse path itself is still experimental:
+
+- Q/K/V and indexer projection outputs cross FP16 boundaries; the output
+  projection remains FP32. Main Q/K use the BF16-weight branch arithmetic of
+  fused RMSNorm/RoPE: widen the stored weights without further quantizing,
+  apply the norm in FP32, round to FP16, rotate with FP32 sin/cos and store
+  FP16. The Rust vector loader does not retain the checkpoint dtype needed to
+  select the separate upstream FP16-weight norm branch.
+- Cached indexer query norm and pooled-key norm use an explicit FP16 weight
+  copy, then add the weight offset and normalize in FP32, and store FP16.
+  The query rotation uses FP32 sin/cos as in native RoPE. The pooled key uses
+  the FP16-rounded FP32 mean of the raw FP16 keys, and rotates the FP16 norm
+  output at the block start with FP16 coefficients and half arithmetic. Rust
+  recomputes complete pools on demand; it does not emulate paged plane writes.
+- The decoder's selector is separate from the CPU fixture selector. At FP32
+  score precision, native `dsa_topk` emits pools above the cutoff in input
+  order, then cutoff ties in input order up to the budget. This is not a
+  descending score sort. Rust follows the default eager score tiling and
+  candidate merge, expands the selected pools in that order, and appends the
+  incomplete tail at the full budget offset. The fixtures and their tie
+  rejection are unchanged.
+- Attention and the gated result cross distinct FP16 boundaries. The eager
+  sigmoid models half exp/add/reciprocal and half multiplication with host
+  arithmetic. Sparse P·V keeps an FP32 denominator and stages unnormalized
+  softmax numerators in FP16, but uses one global maximum instead of Triton's
+  tiled online reductions. CPU matmuls, reductions, transcendental functions
+  and RoPE contraction are not CUDA-exact. No simulated KV quantization,
+  graph/union kernel behavior, or sparse decoder parity is claimed. In
+  particular, the cached block-combine kernels may apply the gate in FP32
+  before the first output store, unlike the eager FP16 sigmoid path.
+
+The focused model-free tests distinguish native cutoff compaction from rank
+sorting, check a tie across score tiles, distinguish FP32 scores that would tie
+after FP16 conversion, and exercise the indexer pool's rounding stages. A
+future device capture should record raw and pooled keys, roped index queries,
+FP32 scores, selected token order, and pre/post-gate attention on fixed histories
+on both sides of the sparse threshold; this document does not establish a new
+parity bound.

@@ -76,8 +76,21 @@ pub(crate) fn f32_to_half(v: f32) -> u16 {
     }
     let neg = v < 0.0;
     let a = v.abs();
+    // Round-to-nearest-even overflow midpoint: values in (65504, 65520)
+    // round to max finite (0x7bff); only values >= 65520 round to
+    // infinity. Returning infinity above 65504 loses 23 values.
     if a > 65504.0 {
-        return if neg { 0xfc00 } else { 0x7c00 };
+        return if a >= 65520.0 {
+            if neg {
+                0xfc00
+            } else {
+                0x7c00
+            }
+        } else if neg {
+            0xfbff
+        } else {
+            0x7bff
+        };
     }
     if a < 6.103_515_6e-5 {
         // Subnormal: round mantissa / 2^-24 to nearest even.
@@ -1852,7 +1865,25 @@ impl QuantLinear {
         debug_assert_eq!(x.len(), k, "matmul input length mismatch");
         // 1. xr = H_k @ (x ⊙ suh), per 128-row block.
         self.transform_input(x, &mut xr[..k]);
+        self.matmul_rotated(&xr[..k], threads)
+    }
 
+    /// Model the FP16 store between the activation/Hadamard epilogue and
+    /// down projection in upstream's cooperative routed MoE kernels. The
+    /// packed dot still uses the CPU codebook and reduction order.
+    #[cfg(test)]
+    pub(crate) fn matmul_with_fp16_rotated_input(&self, x: &[f32], threads: usize) -> Vec<f32> {
+        assert_eq!(x.len(), self.k);
+        let mut xr = vec![0.0; self.k];
+        self.transform_input(x, &mut xr);
+        for v in &mut xr {
+            *v = half_to_f32(diagnostic_f32_to_half(*v));
+        }
+        self.matmul_rotated(&xr, threads)
+    }
+
+    fn matmul_rotated(&self, xr: &[f32], threads: usize) -> Vec<f32> {
+        let (k, n) = (self.k, self.n);
         // 2. t = W_hat^T @ xr.
         let mut t = vec![0.0f32; n];
         if let Some(what) = &self.what_f32 {
@@ -1985,9 +2016,11 @@ impl QuantLinear {
         Ok(output)
     }
 
-    /// First FP32 transform used by the fixture-specific GEMV replay.
-    #[cfg(test)]
-    pub(crate) fn diagnostic_fp32_input_hadamard(&self, input: &[f32]) -> Result<Vec<f32>, String> {
+    /// First FP32 transform used by the FP32 GEMV replay. The Qwen4
+    /// decoder is test-only until production dispatch is approved, so
+    /// this is unreachable from non-test builds for now.
+    #[allow(dead_code)]
+    pub(crate) fn fp32_input_hadamard(&self, input: &[f32]) -> Result<Vec<f32>, String> {
         if input.len() != self.k {
             return Err("FP32 input Hadamard diagnostic shape mismatch".into());
         }
@@ -2000,26 +2033,37 @@ impl QuantLinear {
         Ok(rotated)
     }
 
-    /// Replay the profiled single-row K=5 mul1 FP32 GEMV with two K slices.
-    /// This is a fixture-specific diagnostic, never used by inference.
-    #[cfg(test)]
-    pub(crate) fn diagnostic_fp32_gemv_k5_split2(&self, input: &[f32]) -> Result<Vec<f32>, String> {
+    /// Single-row K=5 mul1 FP32 GEMV with two K slices, modeling upstream
+    /// `exl3_mgemm_fp32_kernel` (Blackwell default: FP32-exact leads for
+    /// K >= 3). Qualified for the Qwen4 GDN qkv/z geometries only
+    /// (k=2048, n a multiple of 128, K=5, mul1); other shapes are
+    /// rejected. Callers half-round the input first and keep the FP32
+    /// output, matching upstream's sliced `project_qkvz_sliced` launch.
+    /// Unreachable from non-test builds until Qwen4 dispatch is
+    /// approved.
+    #[allow(dead_code)]
+    pub(crate) fn fp32_gemv_k5_split2(&self, input: &[f32]) -> Result<Vec<f32>, String> {
         if self.k != 2048
-            || self.n != 8192
+            || self.n == 0
+            || !self.n.is_multiple_of(128)
             || self.k_bits_int != 5
             || self.k_half
             || self.cb != Codebook::Mul1
             || input.len() != self.k
         {
             return Err(
-                "FP32 GEMV diagnostic requires the profiled 2048x8192 K=5 mul1 shape".into(),
+                "FP32 GEMV diagnostic requires k=2048, n a multiple of 128, K=5 mul1".into(),
             );
         }
         let trellis = self
             .trellis
             .as_ref()
             .ok_or("diagnostic needs packed trellis")?;
-        let rotated = self.diagnostic_fp32_input_hadamard(input)?;
+        static MARKER: std::sync::Once = std::sync::Once::new();
+        MARKER.call_once(|| {
+            eprintln!("FP32 GEMV replay active (half input, FP32 output, two K slices)");
+        });
+        let rotated = self.fp32_input_hadamard(input)?;
         let mut affine = [0.0f32; 2];
         for (slice, aff) in affine.iter_mut().enumerate() {
             let mut warp_sums = [0.0f32; 4];
@@ -2083,7 +2127,7 @@ impl QuantLinear {
             .zip(&partials[1])
             .map(|(&a, &b)| (0.0 + a) + b)
             .collect();
-        for chunk in 0..64 {
+        for chunk in 0..self.n / 128 {
             hadamard128(&mut output, chunk * 128, 1, f32::from_bits(0x3db5_04f3));
         }
         for (value, sign) in output.iter_mut().zip(&self.svh) {
@@ -3396,6 +3440,163 @@ mod tests {
     }
 
     #[test]
+    fn fp32_gemv_k5_split2_matches_legacy_matmul_within_codebook_rounding() {
+        // Random K=5 mul1 trellis at the GDN in_proj_qkv geometry. The
+        // FP32 GEMV replay and the legacy dequantized matmul compute the
+        // same function; they differ only by accumulation order and the
+        // legacy path's FP16-rounded mul1 codebook, so a systematic
+        // replay bug (wrong slice boundary, affine, or tile mapping)
+        // shows up as a much larger disagreement than codebook rounding.
+        let (tk, tn, wpt) = (128usize, 512usize, 80usize);
+        let mut trellis = vec![0u16; tk * tn * wpt];
+        let mut s = 0x9e3779b97f4a7c15u64;
+        for v in &mut trellis {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *v = (s >> 32) as u16;
+        }
+        let mut suh = vec![0.0f32; tk * 16];
+        let mut svh = vec![0.0f32; tn * 16];
+        for v in suh.iter_mut().chain(svh.iter_mut()) {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *v = 0.5 + ((s >> 33) as f32) / (1u32 << 31) as f32;
+        }
+        let ql = QuantLinear {
+            name: "synthetic".into(),
+            k: tk * 16,
+            n: tn * 16,
+            tiles_k: tk,
+            tiles_n: tn,
+            words_per_tile: wpt,
+            k_bits_int: 5,
+            k_half: false,
+            cb: Codebook::Mul1,
+            trellis: Some(trellis),
+            suh,
+            svh,
+            what_f16: None,
+            what_f32: None,
+        };
+        let mut x = vec![0.0f32; ql.k];
+        for v in &mut x {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(7);
+            *v = ((s >> 33) as f32) / (1u32 << 31) as f32 - 1.0;
+        }
+        let fp32 = ql.fp32_gemv_k5_split2(&x).expect("fp32 replay");
+        let legacy = ql.matmul(&x, 1);
+        let mut max_abs = 0.0f32;
+        let mut max_rel = 0.0f32;
+        for (a, b) in fp32.iter().zip(&legacy) {
+            let d = (a - b).abs();
+            max_abs = max_abs.max(d);
+            max_rel = max_rel.max(d / (b.abs().max(1.0)));
+        }
+        eprintln!("fp32 vs legacy: max_abs={max_abs:.6} max_rel={max_rel:.6}");
+        assert!(
+            max_abs < 0.05,
+            "fp32 replay disagrees with legacy matmul: {max_abs}"
+        );
+    }
+
+    #[test]
+    fn fp32_gemv_k5_split2_matches_naive_fp32_affine_reference() {
+        // Naive reference: decode every weight with the exact FP32
+        // mul1 affine (no per-slice K_INV/affine factoring), rotate
+        // input/output with hadamard128, plain sequential dot. The
+        // replay must agree to accumulation-order noise only.
+        let (tk, tn, wpt) = (128usize, 512usize, 80usize);
+        let mut trellis = vec![0u16; tk * tn * wpt];
+        let mut s = 0x123456789abcdefu64;
+        for v in &mut trellis {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *v = (s >> 32) as u16;
+        }
+        let mut suh = vec![0.0f32; tk * 16];
+        let mut svh = vec![0.0f32; tn * 16];
+        for v in suh.iter_mut().chain(svh.iter_mut()) {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *v = 0.5 + ((s >> 33) as f32) / (1u32 << 31) as f32;
+        }
+        let ql = QuantLinear {
+            name: "synthetic".into(),
+            k: tk * 16,
+            n: tn * 16,
+            tiles_k: tk,
+            tiles_n: tn,
+            words_per_tile: wpt,
+            k_bits_int: 5,
+            k_half: false,
+            cb: Codebook::Mul1,
+            trellis: Some(trellis),
+            suh: suh.clone(),
+            svh: svh.clone(),
+            what_f16: None,
+            what_f32: None,
+        };
+        let mut x = vec![0.0f32; ql.k];
+        for v in &mut x {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(7);
+            *v = ((s >> 33) as f32) / (1u32 << 31) as f32 - 1.0;
+        }
+        let got = ql.fp32_gemv_k5_split2(&x).expect("fp32 replay");
+        // Decode weights with the exact FP32 affine.
+        let trellis = ql.trellis.as_ref().unwrap();
+        let mut weight = vec![0.0f32; ql.k * ql.n];
+        let mut tile = [0.0f32; 256];
+        for t in 0..tk * tn {
+            unpack_tile_impl(
+                &trellis[t * wpt..t * wpt + wpt],
+                5,
+                false,
+                Codebook::Mul1,
+                |idx, _| {
+                    let v = u32::from(idx).wrapping_mul(0x83dc_d12d);
+                    let sum = (v & 255) + ((v >> 8) & 255) + ((v >> 16) & 255) + (v >> 24);
+                    ((sum as i32 - 510) as f32).mul_add(0.006_767_273_f32, -0.001_815_795_9)
+                },
+                |dst, value| tile[dst] = value,
+            );
+            let tk_i = t / tn;
+            let tn_i = t % tn;
+            for r in 0..16 {
+                for c in 0..16 {
+                    weight[(tk_i * 16 + r) * ql.n + tn_i * 16 + c] = tile[r * 16 + c];
+                }
+            }
+        }
+        let mut rotated: Vec<f32> = x.iter().zip(&suh).map(|(&a, &b)| a * b).collect();
+        for chunk in 0..16 {
+            hadamard128(&mut rotated, chunk * 128, 1, f32::from_bits(0x3db5_04f3));
+        }
+        let mut expected = vec![0.0f32; ql.n];
+        for j in 0..ql.n {
+            let mut acc = 0.0f32;
+            for i in 0..ql.k {
+                acc = rotated[i].mul_add(weight[i * ql.n + j], acc);
+            }
+            expected[j] = acc;
+        }
+        for chunk in 0..64 {
+            hadamard128(&mut expected, chunk * 128, 1, f32::from_bits(0x3db5_04f3));
+        }
+        for (value, sign) in expected.iter_mut().zip(&svh) {
+            *value *= sign;
+        }
+        let mut max_rel = 0.0f32;
+        for (a, b) in got.iter().zip(&expected) {
+            max_rel = max_rel.max((a - b).abs() / b.abs().max(1.0));
+        }
+        eprintln!("fp32 replay vs naive: max_rel={max_rel:.9}");
+        assert!(
+            max_rel < 1e-3,
+            "replay disagrees with naive FP32 affine: {max_rel}"
+        );
+    }
+
+    #[test]
     fn fp32_gemv_hadamard_scale_matches_upstream_bits() {
         let upstream = 0.088_388_347_648_f64 as f32;
         assert_eq!(upstream.to_bits(), 0x3db5_04f3);
@@ -3480,6 +3681,41 @@ mod tests {
         assert_eq!(f32_to_half(6.103_515_6e-5), 0x0400);
         // Half of the smallest subnormal rounds to zero (ties to even).
         assert_eq!(f32_to_half(2.0f32.powi(-25)), 0x0000);
+    }
+
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn f32_to_half_matches_half_crate_over_broad_sweep() {
+        // The hand-rolled RNE converter must agree with the `half` crate's
+        // correctly-rounded conversion on every finite FP32 value. The
+        // Qwen4 diagnostics rely on `diagnostic_f32_to_half` (which
+        // delegates here) matching upstream's `__float2half_rn`.
+        use half::f16;
+        let mut bad = Vec::new();
+        for bits in (0x0000_0000u32..=0x7f80_0000u32).step_by(0x100) {
+            let v = f32::from_bits(bits);
+            let mine = f32_to_half(v);
+            let theirs = f16::from_f32(v).to_bits();
+            if mine != theirs {
+                bad.push((v, mine, theirs));
+            }
+        }
+        // Dense sweep around the subnormal/normal boundary and the
+        // overflow midpoint, where rounding bugs hide.
+        for base in [6.103_515_6e-5f32, 65504.0, 65520.0, 1.0, 0.5] {
+            for delta in -4i32..=4 {
+                let v = f32::from_bits((base.to_bits() as i32 + delta) as u32);
+                let mine = f32_to_half(v);
+                let theirs = f16::from_f32(v).to_bits();
+                if mine != theirs {
+                    bad.push((v, mine, theirs));
+                }
+            }
+        }
+        for (v, mine, theirs) in bad.iter().take(10) {
+            eprintln!("mismatch v={v} mine={mine:#06x} half_crate={theirs:#06x}");
+        }
+        assert!(bad.is_empty(), "{} mismatches", bad.len());
     }
 
     #[test]
@@ -4137,6 +4373,27 @@ mod synthetic_tests {
         let mut scratch = vec![1234.5f32; ql.in_features() + 16];
         let got = ql.matmul_with_scratch(&x, &mut scratch, 1);
         assert_eq!(got, expect);
+    }
+
+    #[test]
+    fn cooperative_down_rounds_after_the_input_transform() {
+        let shards = synthetic_shards(Codebook::Mul1, true);
+        let linear = QuantLinear::from_shards(&shards, "synthetic").unwrap();
+        let x: Vec<_> = (0..linear.k)
+            .map(|i| (i % 31) as f32 * 0.02 - 0.3)
+            .collect();
+        let mut rotated = vec![0.0; linear.k];
+        linear.transform_input(&x, &mut rotated);
+        for v in &mut rotated {
+            *v = half_to_f32(diagnostic_f32_to_half(*v));
+        }
+        let staged = linear.matmul_with_fp16_rotated_input(&x, 1);
+        assert_eq!(staged, linear.matmul_rotated(&rotated, 1));
+        let rounded_before: Vec<_> = x
+            .iter()
+            .map(|&v| half_to_f32(diagnostic_f32_to_half(v)))
+            .collect();
+        assert_ne!(staged, linear.matmul(&rounded_before, 1));
     }
 
     #[test]

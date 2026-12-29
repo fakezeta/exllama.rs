@@ -3410,14 +3410,16 @@ mod tests {
             load(path).err().unwrap(),
             "unsupported model architecture `Qwen3_5MoeForCausalLM`"
         );
-        // Qwen4 dispatches to its own CPU decoder, never the Qwen3.5
-        // loader; a config without text_config fails closed there.
+        // Qwen4 must fail closed until its upstream parity gates pass.
         fs::write(
             &config_path,
             r#"{"architectures":["Qwen4MoeForConditionalGeneration"]}"#,
         )
         .unwrap();
-        assert_eq!(load(path).err().unwrap(), "missing text_config");
+        assert_eq!(
+            load(path).err().unwrap(),
+            "Qwen4 MoE dispatch disabled: upstream parity gates have not passed"
+        );
         for malformed in [r#"{}"#, r#"{"architectures":["A","B"]}"#] {
             fs::write(&config_path, malformed).unwrap();
             assert!(load(path)

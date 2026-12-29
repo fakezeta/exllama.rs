@@ -1,13 +1,19 @@
 //! Architecture dispatch and the serving contract for text decoders.
 
 pub(crate) mod qwen35;
+#[cfg(test)]
 pub(crate) mod qwen4;
 #[cfg(test)]
 mod qwen4_fixture;
+#[cfg(test)]
 pub(crate) mod qwen4_gdn;
+#[cfg(test)]
 mod qwen4_hyper;
+#[cfg(test)]
 pub(crate) mod qwen4_moe;
+#[allow(dead_code)]
 pub(crate) mod qwen4_ngram;
+#[cfg(test)]
 pub(crate) mod qwen4_qsa;
 
 use std::any::Any;
@@ -360,25 +366,7 @@ pub(crate) fn load_with_kv(
             recurrent_fp16,
         ),
         "Qwen4MoeForConditionalGeneration" => {
-            if kv_pages.is_some() || kv_cache_quant != crate::kv_cache_quant::Mode::Fp16 {
-                return Err("Qwen4 MoE CPU decoder does not support paged or quantized KV".into());
-            }
-            if fingerprint_for_ssd {
-                return Err("Qwen4 MoE CPU decoder does not support KV SSD offload".into());
-            }
-            if rope_scale.is_some() {
-                return Err("Qwen4 MoE CPU decoder does not support --rope-scale".into());
-            }
-            qwen4::Qwen4::load(
-                dir,
-                &cfg,
-                arch,
-                context_size,
-                threads,
-                weight_mode,
-                draft_tokens,
-                vision,
-            )
+            Err("Qwen4 MoE dispatch disabled: upstream parity gates have not passed".into())
         }
         _ => Err(format!("unsupported model architecture `{arch}`")),
     }
